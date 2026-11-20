@@ -15,6 +15,8 @@
           "luxtronik_correction_entity": "Luxtronik Target Correction Number (Optional)",
           "cooling_active_entity": "Passive Cooling Active Entity (Optional)",
           "weather_entity": "Weather Forecast Entity",
+          "cloud_coverage_entity": "Cloud Coverage Sensor Override (%, Optional)",
+          "solar_irradiance_entity": "Solar Irradiance / Pyranometer Sensor Override (W/m², Optional)",
           "always_on_weight": "Always-On Loops Hydraulic Weight",
           "nominal_hp_power_w": "Nominal Heat Pump Output (W)"
         }
@@ -50,7 +52,26 @@
           "manage_windows": "Manage Windows & Shutters",
           "manage_gains": "Manage Internal Heat Gains",
           "manage_couplings": "Manage Inter-Room Couplings",
+          "hub_settings": "Hub & Weather Entities",
           "tuning": "Optimizer & Safety Tuning"
+        }
+      },
+      "hub_settings": {
+        "title": "Hub & Weather Entities",
+        "description": "Update heat pump, outdoor, weather, or optional solar/cloud sensor overrides.",
+        "data": {
+          "hub_name": "Hub Name",
+          "compressor_entity": "Heat Pump Compressor Binary Sensor",
+          "hp_status_entity": "Heat Pump Status Sensor",
+          "hp_heat_output_entity": "Heat Pump Thermal Output Sensor",
+          "flow_in_entity": "Supply (Flow-In) Temperature Sensor",
+          "flow_out_entity": "Return (Flow-Out) Temperature Sensor",
+          "outdoor_temp_entity": "Outdoor Temperature Sensor",
+          "luxtronik_correction_entity": "Luxtronik Target Correction Number (Optional)",
+          "cooling_active_entity": "Passive Cooling Active Entity (Optional)",
+          "weather_entity": "Weather Forecast Entity",
+          "cloud_coverage_entity": "Cloud Coverage Sensor Override (%, Optional)",
+          "solar_irradiance_entity": "Solar Irradiance / Pyranometer Sensor Override (W/m², Optional)"
         }
       },
       "manage_zones": {
@@ -131,6 +152,8 @@
           "shgc": "Solar Heat Gain Coefficient (SHGC)",
           "shading_factor": "Fixed Shading Factor (0-1)",
           "overhang_cutoff_deg": "Overhang Sun Elevation Cutoff (°, 90 = none)",
+          "azimuth_min_deg": "Unobstructed Sun Azimuth Min (°, 0 = none)",
+          "azimuth_max_deg": "Unobstructed Sun Azimuth Max (°, 360 = none)",
           "shutter_entity": "Shutter Cover Entity (Optional)",
           "shutter_attenuation": "Shutter Solar Attenuation (0-1)",
           "daytime_expected_closure": "Daytime Expected Closure (0-1)"
@@ -154,6 +177,8 @@
           "shgc": "Solar Heat Gain Coefficient (SHGC)",
           "shading_factor": "Fixed Shading Factor (0-1)",
           "overhang_cutoff_deg": "Overhang Sun Elevation Cutoff (°, 90 = none)",
+          "azimuth_min_deg": "Unobstructed Sun Azimuth Min (°, 0 = none)",
+          "azimuth_max_deg": "Unobstructed Sun Azimuth Max (°, 360 = none)",
           "shutter_entity": "Shutter Cover Entity (Optional)",
           "shutter_attenuation": "Shutter Solar Attenuation (0-1)",
           "daytime_expected_closure": "Daytime Expected Closure (0-1)"

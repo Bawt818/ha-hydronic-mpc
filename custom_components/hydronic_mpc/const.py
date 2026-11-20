@@ -18,6 +18,9 @@ CONF_OUTDOOR_TEMP_ENTITY = "outdoor_temp_entity"
 CONF_LUXTRONIK_CORRECTION_ENTITY = "luxtronik_correction_entity"
 CONF_COOLING_ACTIVE_ENTITY = "cooling_active_entity"
 CONF_WEATHER_ENTITY = "weather_entity"
+CONF_CLOUD_COVERAGE_ENTITY = "cloud_coverage_entity"
+CONF_SOLAR_IRRADIANCE_ENTITY = "solar_irradiance_entity"
+CONF_HUB = "hub"
 
 # Topology collections stored in entry.data / entry.options
 CONF_ZONES = "zones"

@@ -41,6 +41,7 @@ async def async_setup_entry(
             HubDiagnosticSensor(coordinator, entry, "active_flow_fraction"),
             HubDiagnosticSensor(coordinator, entry, "rolling_mae"),
             HubDiagnosticSensor(coordinator, entry, "luxtronik_writes_today"),
+            HubDiagnosticSensor(coordinator, entry, "weather_forecast_status"),
         ]
     )
     async_add_entities(entities)
@@ -132,11 +133,15 @@ class HubDiagnosticSensor(CoordinatorEntity[HydronicMPCCoordinator], SensorEntit
             self._attr_device_class = SensorDeviceClass.TEMPERATURE
             self._attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
             self._attr_suggested_display_precision = 2
+        elif metric == "weather_forecast_status":
+            self._attr_name = "Weather Forecast Status"
+            self._attr_state_class = None
+            self._attr_entity_category = EntityCategory.DIAGNOSTIC
         else:
             self._attr_name = "Luxtronik Writes Last 24h"
 
     @property
-    def native_value(self) -> float | int | None:
+    def native_value(self) -> float | int | str | None:
         data = self.coordinator.data
         if not data:
             return None
@@ -144,4 +149,32 @@ class HubDiagnosticSensor(CoordinatorEntity[HydronicMPCCoordinator], SensorEntit
             return round(data.decision.active_flow_fraction * 100.0, 1)
         if self._metric == "rolling_mae":
             return round(self.coordinator.observer.rolling_mae_c, 3)
+        if self._metric == "weather_forecast_status":
+            return data.weather.status
         return data.luxtronik_writes_today
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        if self._metric != "weather_forecast_status":
+            return {}
+        data = self.coordinator.data
+        if not data:
+            return {}
+        w = data.weather
+        return {
+            "weather_entity": w.weather_entity,
+            "forecast_type": w.forecast_type,
+            "forecast_steps": w.forecast_steps,
+            "current_condition": w.current_condition,
+            "current_cloud_pct": round(w.current_cloud_pct, 1) if w.current_cloud_pct is not None else None,
+            "cloud_source": w.cloud_source,
+            "forecast_has_cloud_pct": w.forecast_has_cloud_pct,
+            "current_ghi_wm2": round(w.current_ghi_wm2, 1),
+            "outdoor_temp_c": round(w.outdoor_temp_c, 2),
+            "outdoor_temp_valid": w.outdoor_temp_valid,
+            "solar_override_entity": w.solar_override_entity,
+            "solar_override_wm2": (
+                round(w.solar_override_wm2, 1) if w.solar_override_wm2 is not None else None
+            ),
+            "last_error": w.last_error,
+        }

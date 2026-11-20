@@ -20,6 +20,8 @@ class WindowConfig:
     shgc: float = 0.50
     shading_factor: float = 1.0  # <1.0 for fixed external shading
     overhang_cutoff_deg: float = 90.0  # Sun elevation above which overhang blocks direct beam (90 = none)
+    azimuth_min_deg: float = 0.0  # Clockwise azimuth where side-wall/building shadow clears (0 = none)
+    azimuth_max_deg: float = 360.0  # Clockwise azimuth where side-wall/building shadow begins (360 = none)
     shutter_entity: str | None = None
     shutter_attenuation: float = 0.88  # Fraction of solar gain blocked when shutter closed
     daytime_expected_closure: float = 0.0  # Used at night when forecasting daytime sun
@@ -44,6 +46,8 @@ class WindowConfig:
             shgc=float(data.get("shgc", 0.50)),
             shading_factor=float(data.get("shading_factor", 1.0)),
             overhang_cutoff_deg=float(data.get("overhang_cutoff_deg", 90.0)),
+            azimuth_min_deg=float(data.get("azimuth_min_deg", 0.0)),
+            azimuth_max_deg=float(data.get("azimuth_max_deg", 360.0)),
             shutter_entity=data.get("shutter_entity") or None,
             shutter_attenuation=float(data.get("shutter_attenuation", 0.88)),
             daytime_expected_closure=float(data.get("daytime_expected_closure", 0.0)),

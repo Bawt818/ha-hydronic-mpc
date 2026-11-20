@@ -24,6 +24,7 @@ from homeassistant.helpers.selector import (
 )
 
 from .const import (
+    CONF_CLOUD_COVERAGE_ENTITY,
     CONF_COMPRESSOR_ENTITY,
     CONF_COOLING_ACTIVE_ENTITY,
     CONF_COUPLINGS,
@@ -32,9 +33,11 @@ from .const import (
     CONF_GAINS,
     CONF_HP_HEAT_OUTPUT_ENTITY,
     CONF_HP_STATUS_ENTITY,
+    CONF_HUB,
     CONF_HUB_NAME,
     CONF_LUXTRONIK_CORRECTION_ENTITY,
     CONF_OUTDOOR_TEMP_ENTITY,
+    CONF_SOLAR_IRRADIANCE_ENTITY,
     CONF_TUNING,
     CONF_WEATHER_ENTITY,
     CONF_WINDOWS,
@@ -211,6 +214,12 @@ class HydronicMPCConfigFlow(ConfigFlow, domain=DOMAIN):
                 vol.Optional(CONF_WEATHER_ENTITY): EntitySelector(
                     EntitySelectorConfig(domain="weather")
                 ),
+                _opt_entity_key(CONF_CLOUD_COVERAGE_ENTITY, None): EntitySelector(
+                    EntitySelectorConfig(domain="sensor")
+                ),
+                _opt_entity_key(CONF_SOLAR_IRRADIANCE_ENTITY, None): EntitySelector(
+                    EntitySelectorConfig(domain="sensor")
+                ),
                 vol.Required("always_on_weight", default=DEFAULT_ALWAYS_ON_WEIGHT): NumberSelector(
                     NumberSelectorConfig(min=0.5, max=30.0, step=0.5, mode=NumberSelectorMode.BOX)
                 ),
@@ -254,6 +263,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
 
     def _opts(self) -> dict[str, Any]:
         merged = {
+            CONF_HUB: copy.deepcopy(self.config_entry.options.get(CONF_HUB, {})),
             CONF_ZONES: copy.deepcopy(
                 self.config_entry.options.get(CONF_ZONES, self.config_entry.data.get(CONF_ZONES, []))
             ),
@@ -283,9 +293,77 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                 "manage_windows",
                 "manage_gains",
                 "manage_couplings",
+                "hub_settings",
                 "tuning",
             ],
         )
+
+    # ---------------- HUB & WEATHER ----------------
+    async def async_step_hub_settings(self, user_input: dict[str, Any] | None = None) -> Any:
+        opts = self._opts()
+        cur = dict(self.config_entry.data)
+        if isinstance(opts.get(CONF_HUB), dict):
+            cur.update(opts[CONF_HUB])
+
+        optional_entity_keys = (
+            CONF_HP_HEAT_OUTPUT_ENTITY,
+            CONF_FLOW_IN_ENTITY,
+            CONF_FLOW_OUT_ENTITY,
+            CONF_LUXTRONIK_CORRECTION_ENTITY,
+            CONF_COOLING_ACTIVE_ENTITY,
+            CONF_WEATHER_ENTITY,
+            CONF_CLOUD_COVERAGE_ENTITY,
+            CONF_SOLAR_IRRADIANCE_ENTITY,
+        )
+        if user_input is not None:
+            cleaned = dict(user_input)
+            for k in optional_entity_keys:
+                if not cleaned.get(k):
+                    cleaned[k] = None
+            opts[CONF_HUB] = cleaned
+            return self.async_create_entry(title="", data=opts)
+
+        schema = vol.Schema(
+            {
+                vol.Required(
+                    CONF_HUB_NAME, default=cur.get(CONF_HUB_NAME, DEFAULT_HUB_NAME)
+                ): TextSelector(),
+                _req_entity_key(
+                    CONF_COMPRESSOR_ENTITY, cur.get(CONF_COMPRESSOR_ENTITY)
+                ): EntitySelector(EntitySelectorConfig(domain="binary_sensor")),
+                _req_entity_key(
+                    CONF_HP_STATUS_ENTITY, cur.get(CONF_HP_STATUS_ENTITY)
+                ): EntitySelector(EntitySelectorConfig(domain="sensor")),
+                _opt_entity_key(
+                    CONF_HP_HEAT_OUTPUT_ENTITY, cur.get(CONF_HP_HEAT_OUTPUT_ENTITY)
+                ): EntitySelector(EntitySelectorConfig(domain="sensor")),
+                _opt_entity_key(
+                    CONF_FLOW_IN_ENTITY, cur.get(CONF_FLOW_IN_ENTITY)
+                ): EntitySelector(EntitySelectorConfig(domain="sensor")),
+                _opt_entity_key(
+                    CONF_FLOW_OUT_ENTITY, cur.get(CONF_FLOW_OUT_ENTITY)
+                ): EntitySelector(EntitySelectorConfig(domain="sensor")),
+                _req_entity_key(
+                    CONF_OUTDOOR_TEMP_ENTITY, cur.get(CONF_OUTDOOR_TEMP_ENTITY)
+                ): EntitySelector(EntitySelectorConfig(domain="sensor")),
+                _opt_entity_key(
+                    CONF_LUXTRONIK_CORRECTION_ENTITY, cur.get(CONF_LUXTRONIK_CORRECTION_ENTITY)
+                ): EntitySelector(EntitySelectorConfig(domain="number")),
+                _opt_entity_key(
+                    CONF_COOLING_ACTIVE_ENTITY, cur.get(CONF_COOLING_ACTIVE_ENTITY)
+                ): EntitySelector(EntitySelectorConfig(domain=["binary_sensor", "sensor"])),
+                _opt_entity_key(
+                    CONF_WEATHER_ENTITY, cur.get(CONF_WEATHER_ENTITY)
+                ): EntitySelector(EntitySelectorConfig(domain="weather")),
+                _opt_entity_key(
+                    CONF_CLOUD_COVERAGE_ENTITY, cur.get(CONF_CLOUD_COVERAGE_ENTITY)
+                ): EntitySelector(EntitySelectorConfig(domain="sensor")),
+                _opt_entity_key(
+                    CONF_SOLAR_IRRADIANCE_ENTITY, cur.get(CONF_SOLAR_IRRADIANCE_ENTITY)
+                ): EntitySelector(EntitySelectorConfig(domain="sensor")),
+            }
+        )
+        return self.async_show_form(step_id="hub_settings", data_schema=schema)
 
     # ---------------- ZONES ----------------
     async def async_step_manage_zones(self, user_input: dict[str, Any] | None = None) -> Any:
@@ -389,6 +467,12 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                 ),
                 vol.Required("overhang_cutoff_deg", default=float(d.get("overhang_cutoff_deg", 90.0))): NumberSelector(
                     NumberSelectorConfig(min=15, max=90, step=1, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required("azimuth_min_deg", default=float(d.get("azimuth_min_deg", 0.0))): NumberSelector(
+                    NumberSelectorConfig(min=0, max=360, step=1, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required("azimuth_max_deg", default=float(d.get("azimuth_max_deg", 360.0))): NumberSelector(
+                    NumberSelectorConfig(min=0, max=360, step=1, mode=NumberSelectorMode.BOX)
                 ),
                 _opt_entity_key("shutter_entity", d.get("shutter_entity")): EntitySelector(
                     EntitySelectorConfig(domain="cover")
@@ -697,12 +781,18 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                 vol.Required("mid_cycle_close_penalty", default=t["mid_cycle_close_penalty"]): NumberSelector(
                     NumberSelectorConfig(min=0.0, max=1.0, step=0.05, mode=NumberSelectorMode.BOX)
                 ),
+                vol.Required("mid_cycle_open_penalty", default=t["mid_cycle_open_penalty"]): NumberSelector(
+                    NumberSelectorConfig(min=0.0, max=1.0, step=0.05, mode=NumberSelectorMode.BOX)
+                ),
                 vol.Required("dew_point_guard_enabled", default=bool(t["dew_point_guard_enabled"])): BooleanSelector(),
                 vol.Required("dew_point_margin_c", default=t["dew_point_margin_c"]): NumberSelector(
                     NumberSelectorConfig(min=0.5, max=5.0, step=0.1, mode=NumberSelectorMode.BOX)
                 ),
                 vol.Required("max_luxtronik_writes_per_day", default=t["max_luxtronik_writes_per_day"]): NumberSelector(
-                    NumberSelectorConfig(min=0, max=12, step=1, mode=NumberSelectorMode.BOX)
+                    NumberSelectorConfig(min=0, max=24, step=1, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required("luxtronik_cooldown_hours", default=t["luxtronik_cooldown_hours"]): NumberSelector(
+                    NumberSelectorConfig(min=0.5, max=12.0, step=0.5, mode=NumberSelectorMode.BOX)
                 ),
             }
         )

@@ -132,6 +132,28 @@ def overhang_beam_factor(elevation_deg: float, overhang_cutoff_deg: float) -> fl
     return 1.0 - 0.85 * ((elevation_deg - (overhang_cutoff_deg - 15.0)) / 30.0)
 
 
+def side_shading_beam_factor(
+    azimuth_deg: float, az_min_deg: float = 0.0, az_max_deg: float = 360.0
+) -> float:
+    """Compute direct beam transmission between horizontal side obstructions (e.g. L-shaped wing).
+
+    Uses a 10°-wide linear penumbra ramp (±5° around az_min_deg / az_max_deg).
+    """
+    if az_min_deg <= 0.0 and az_max_deg >= 360.0:
+        return 1.0
+    f_min = (
+        1.0
+        if az_min_deg <= 0.0
+        else max(0.0, min(1.0, (azimuth_deg - (az_min_deg - 5.0)) / 10.0))
+    )
+    f_max = (
+        1.0
+        if az_max_deg >= 360.0
+        else max(0.0, min(1.0, ((az_max_deg + 5.0) - azimuth_deg) / 10.0))
+    )
+    return f_min * f_max
+
+
 def poa_irradiance(
     elevation_deg: float,
     azimuth_deg: float,
@@ -141,6 +163,8 @@ def poa_irradiance(
     dhi: float,
     ghi: float,
     overhang_cutoff_deg: float = 90.0,
+    az_min_deg: float = 0.0,
+    az_max_deg: float = 360.0,
 ) -> float:
     """Compute Plane-Of-Array irradiance (W/m^2) on a tilted/vertical window."""
     if elevation_deg <= 0.0:
@@ -150,7 +174,12 @@ def poa_irradiance(
     d_az = (azimuth_deg - win_azimuth_deg) * _DEG2RAD
 
     cos_inc = math.sin(el) * math.cos(tilt) + math.cos(el) * math.sin(tilt) * math.cos(d_az)
-    beam = dni * max(0.0, cos_inc) * overhang_beam_factor(elevation_deg, overhang_cutoff_deg)
+    beam = (
+        dni
+        * max(0.0, cos_inc)
+        * overhang_beam_factor(elevation_deg, overhang_cutoff_deg)
+        * side_shading_beam_factor(azimuth_deg, az_min_deg, az_max_deg)
+    )
     diffuse = dhi * 0.5 * (1.0 + math.cos(tilt))
     ground = 0.2 * ghi * 0.5 * (1.0 - math.cos(tilt))
     return max(0.0, beam + diffuse + ground)
@@ -200,6 +229,8 @@ def compute_zone_solar_watts(
             dhi,
             ghi_eff,
             overhang_cutoff_deg=win.overhang_cutoff_deg,
+            az_min_deg=win.azimuth_min_deg,
+            az_max_deg=win.azimuth_max_deg,
         )
         q_win = (
             win.area_m2

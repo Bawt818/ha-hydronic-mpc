@@ -15,6 +15,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .const import (
+    CONF_CLOUD_COVERAGE_ENTITY,
     CONF_COMPRESSOR_ENTITY,
     CONF_COOLING_ACTIVE_ENTITY,
     CONF_COUPLINGS,
@@ -23,9 +24,11 @@ from .const import (
     CONF_GAINS,
     CONF_HP_HEAT_OUTPUT_ENTITY,
     CONF_HP_STATUS_ENTITY,
+    CONF_HUB,
     CONF_HUB_NAME,
     CONF_LUXTRONIK_CORRECTION_ENTITY,
     CONF_OUTDOOR_TEMP_ENTITY,
+    CONF_SOLAR_IRRADIANCE_ENTITY,
     CONF_TUNING,
     CONF_WEATHER_ENTITY,
     CONF_WINDOWS,
@@ -56,6 +59,26 @@ _UNAVAILABLE = {"unavailable", "unknown", "none", ""}
 
 
 @dataclass
+class WeatherDiagnostics:
+    """Weather, cloud, and solar telemetry diagnostics exposed to HA."""
+
+    status: str
+    weather_entity: str | None
+    forecast_type: str
+    forecast_steps: int
+    current_condition: str | None
+    current_cloud_pct: float | None
+    cloud_source: str
+    forecast_has_cloud_pct: bool
+    current_ghi_wm2: float
+    outdoor_temp_c: float
+    outdoor_temp_valid: bool
+    solar_override_entity: str | None
+    solar_override_wm2: float | None
+    last_error: str | None = None
+
+
+@dataclass
 class CoordinatorData:
     """Latest snapshot exposed to all HA platform entities."""
 
@@ -64,6 +87,7 @@ class CoordinatorData:
     telemetry: TelemetrySnapshot
     timestamp_utc: datetime
     luxtronik_writes_today: int
+    weather: WeatherDiagnostics
 
 
 class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
@@ -77,7 +101,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             update_interval=timedelta(minutes=UPDATE_INTERVAL_MINUTES),
         )
         self.entry = entry
-        self.hub_name: str = entry.data.get(CONF_HUB_NAME, DEFAULT_HUB_NAME)
+        self.hub_name: str = str(self._hub_val(CONF_HUB_NAME, DEFAULT_HUB_NAME) or DEFAULT_HUB_NAME)
         self.system_config: SystemConfig = self._build_system_config()
 
         self.observer = CoupledThermalObserver(self.system_config)
@@ -126,6 +150,12 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             manufacturer="Hydronic Coupled MPC",
             model="Coupled UFH Zone Thermostat",
         )
+
+    def _hub_val(self, key: str, default: Any = None) -> Any:
+        hub_opts = self.entry.options.get(CONF_HUB, {})
+        if isinstance(hub_opts, dict) and key in hub_opts:
+            return hub_opts[key]
+        return self.entry.data.get(key, default)
 
     def _merged_section(self, key: str, default: Any) -> Any:
         if key in self.entry.options:
@@ -316,53 +346,107 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         return q_int
 
     async def _fetch_weather_forecast(
-        self, weather_entity: str | None, fallback_temp: float
-    ) -> tuple[list[ForecastStep], float | None, str | None]:
-        if not weather_entity:
-            return [], None, None
+        self,
+        weather_entity: str | None,
+        cloud_override_entity: str | None,
+        fallback_temp: float,
+    ) -> tuple[list[ForecastStep], float | None, str | None, dict[str, Any]]:
+        cloud_override = self._read_float(cloud_override_entity)
+        cur_cloud: float | None = None
+        cloud_source = "default"
+        if cloud_override is not None:
+            cur_cloud = max(0.0, min(100.0, cloud_override))
+            cloud_source = "override_entity"
 
-        w_state = self.hass.states.get(weather_entity)
-        cur_cond = str(w_state.state) if w_state and w_state.state not in _UNAVAILABLE else None
-        cur_cloud = None
-        if w_state and w_state.attributes:
+        w_state = self.hass.states.get(weather_entity) if weather_entity else None
+        w_unavail = w_state is None or str(w_state.state).lower() in _UNAVAILABLE
+        cur_cond = None if w_unavail else str(w_state.state)
+
+        if cur_cloud is None and w_state is not None and w_state.attributes:
             raw_cc = w_state.attributes.get("cloud_coverage")
             if raw_cc is not None:
                 try:
-                    cur_cloud = float(raw_cc)
+                    cur_cloud = max(0.0, min(100.0, float(raw_cc)))
+                    cloud_source = "weather_attribute"
                 except (TypeError, ValueError):
-                    cur_cloud = None
+                    pass
+
+        if cur_cloud is None and cur_cond is not None:
+            cloud_source = "condition_fallback"
 
         steps: list[ForecastStep] = []
-        try:
-            resp = await self.hass.services.async_call(
-                "weather",
-                "get_forecasts",
-                {"entity_id": weather_entity, "type": "hourly"},
-                blocking=True,
-                return_response=True,
-            )
-            fc_list = (resp or {}).get(weather_entity, {}).get("forecast", [])
-            for item in fc_list[:24]:
-                dt_raw = item.get("datetime")
-                if not dt_raw:
-                    continue
-                dt = datetime.fromisoformat(str(dt_raw).replace("Z", "+00:00"))
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                temp = item.get("temperature", fallback_temp)
-                cc = item.get("cloud_coverage", cur_cloud)
-                steps.append(
-                    ForecastStep(
-                        timestamp_utc=dt.astimezone(timezone.utc),
-                        outdoor_temp=float(temp),
-                        cloud_coverage_pct=float(cc) if cc is not None else None,
-                        weather_condition=item.get("condition", cur_cond),
-                    )
-                )
-        except Exception as err:
-            _LOGGER.debug("Weather forecast fetch failed (%s), using current state", err)
+        forecast_type = "none"
+        forecast_has_cloud_pct = False
+        last_error: str | None = None
 
-        return steps, cur_cloud, cur_cond
+        if weather_entity:
+            for ftype in ("hourly", "twice_daily", "daily"):
+                try:
+                    resp = await self.hass.services.async_call(
+                        "weather",
+                        "get_forecasts",
+                        {"entity_id": weather_entity, "type": ftype},
+                        blocking=True,
+                        return_response=True,
+                    )
+                    fc_list = (resp or {}).get(weather_entity, {}).get("forecast", [])
+                    if fc_list:
+                        parsed: list[ForecastStep] = []
+                        has_cc = False
+                        for item in fc_list[:24]:
+                            dt_raw = item.get("datetime")
+                            if not dt_raw:
+                                continue
+                            dt = datetime.fromisoformat(str(dt_raw).replace("Z", "+00:00"))
+                            if dt.tzinfo is None:
+                                dt = dt.replace(tzinfo=timezone.utc)
+                            temp = item.get("temperature", fallback_temp)
+                            cc = item.get("cloud_coverage")
+                            if cc is not None:
+                                has_cc = True
+                            parsed.append(
+                                ForecastStep(
+                                    timestamp_utc=dt.astimezone(timezone.utc),
+                                    outdoor_temp=float(temp),
+                                    cloud_coverage_pct=(
+                                        max(0.0, min(100.0, float(cc)))
+                                        if cc is not None
+                                        else cur_cloud
+                                    ),
+                                    weather_condition=item.get("condition", cur_cond),
+                                )
+                            )
+                        if parsed:
+                            steps = parsed
+                            forecast_type = ftype
+                            forecast_has_cloud_pct = has_cc
+                            last_error = None
+                            break
+                except Exception as err:
+                    last_error = str(err)
+                    _LOGGER.debug("Weather %s forecast fetch failed (%s)", ftype, err)
+
+        if not weather_entity:
+            status = "not_configured"
+        elif steps:
+            status = f"ok_{forecast_type}"
+        elif not w_unavail:
+            status = "current_only"
+        else:
+            status = "unavailable"
+
+        meta = {
+            "status": status,
+            "weather_entity": weather_entity,
+            "forecast_type": forecast_type,
+            "forecast_steps": len(steps),
+            "current_condition": cur_cond,
+            "current_cloud_pct": cur_cloud,
+            "cloud_source": cloud_source,
+            "forecast_has_cloud_pct": forecast_has_cloud_pct,
+            "last_error": last_error,
+        }
+        return steps, cur_cloud, cur_cond, meta
 
     async def _async_update_data(self) -> CoordinatorData:
         self._apply_runtime_zone_overrides()
@@ -376,13 +460,14 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._last_tick_ts = now_ts
 
         # Read Luxtronik & sensor telemetry
-        t_out = self._read_float(self.entry.data.get(CONF_OUTDOOR_TEMP_ENTITY))
-        if t_out is None:
-            t_out = 5.0
+        t_out_raw = self._read_float(self._hub_val(CONF_OUTDOOR_TEMP_ENTITY))
+        outdoor_temp_valid = t_out_raw is not None
+        t_out = t_out_raw if t_out_raw is not None else 5.0
 
-        weather_ent = self.entry.data.get(CONF_WEATHER_ENTITY)
-        forecast_steps, cur_cloud, cur_cond = await self._fetch_weather_forecast(
-            weather_ent, t_out
+        weather_ent = self._hub_val(CONF_WEATHER_ENTITY)
+        cloud_ent = self._hub_val(CONF_CLOUD_COVERAGE_ENTITY)
+        forecast_steps, cur_cloud, cur_cond, weather_meta = await self._fetch_weather_forecast(
+            weather_ent, cloud_ent, t_out
         )
 
         zone_temps = {z.id: self._read_float(z.temp_entity) for z in self.system_config.zones}
@@ -441,6 +526,15 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             current_sun_elevation_deg=cur_el,
             solar_multipliers=self.observer.solar_mult,
         )
+        solar_override_entity = self._hub_val(CONF_SOLAR_IRRADIANCE_ENTITY)
+        solar_override_wm2 = self._read_float(solar_override_entity)
+        effective_ghi_wm2 = ghi_now
+        if solar_override_wm2 is not None and solar_override_wm2 >= 0.0:
+            effective_ghi_wm2 = solar_override_wm2
+            if cur_el > 5.0 and ghi_now > 20.0:
+                scale = max(0.1, min(1.5, solar_override_wm2 / ghi_now))
+                q_sol_now = {zid: val * scale for zid, val in q_sol_now.items()}
+
         q_int_now = self._read_internal_gains()
 
         estimates_list = self.observer.predict_and_update(
@@ -472,12 +566,30 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         ]
         self.luxtronik_write_history = recent_writes
 
+        weather_diag = WeatherDiagnostics(
+            status=weather_meta["status"],
+            weather_entity=weather_meta["weather_entity"],
+            forecast_type=weather_meta["forecast_type"],
+            forecast_steps=weather_meta["forecast_steps"],
+            current_condition=weather_meta["current_condition"],
+            current_cloud_pct=weather_meta["current_cloud_pct"],
+            cloud_source=weather_meta["cloud_source"],
+            forecast_has_cloud_pct=weather_meta["forecast_has_cloud_pct"],
+            current_ghi_wm2=effective_ghi_wm2,
+            outdoor_temp_c=t_out,
+            outdoor_temp_valid=outdoor_temp_valid,
+            solar_override_entity=solar_override_entity,
+            solar_override_wm2=solar_override_wm2,
+            last_error=weather_meta["last_error"],
+        )
+
         return CoordinatorData(
             estimates=estimates,
             decision=decision,
             telemetry=telemetry,
             timestamp_utc=now_utc,
             luxtronik_writes_today=len(recent_writes),
+            weather=weather_diag,
         )
 
     async def _apply_decision(
