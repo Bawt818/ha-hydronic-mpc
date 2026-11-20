@@ -124,6 +124,9 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self.luxtronik_write_history: list[float] = []
         self._last_tick_ts: float | None = None
         self._tick_count: int = 0
+        self._heating_started_ts: float | None = None
+        self._shadow_valves: dict[str, bool] | None = None
+        self._shadow_last_change_ts: dict[str, float] = {}
         self._unsub_listeners: list[Callable[[], None]] = []
         self._debounce_handle: Any = None
 
@@ -166,11 +169,11 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         tuning = dict(self._merged_section(CONF_TUNING, {}))
         tuning.setdefault(
             "always_on_weight",
-            self.entry.data.get("always_on_weight", DEFAULT_ALWAYS_ON_WEIGHT),
+            self._hub_val("always_on_weight", DEFAULT_ALWAYS_ON_WEIGHT),
         )
         tuning.setdefault(
             "nominal_hp_power_w",
-            self.entry.data.get("nominal_hp_power_w", DEFAULT_NOMINAL_HP_POWER_W),
+            self._hub_val("nominal_hp_power_w", DEFAULT_NOMINAL_HP_POWER_W),
         )
         raw_cfg = {
             "latitude": getattr(self.hass.config, "latitude", 52.23),
@@ -245,8 +248,8 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
     def async_setup_listeners(self) -> None:
         """Subscribe to compressor & Luxtronik mode changes for snappy updates."""
         watch = [
-            self.entry.data.get(CONF_COMPRESSOR_ENTITY),
-            self.entry.data.get(CONF_HP_STATUS_ENTITY),
+            self._hub_val(CONF_COMPRESSOR_ENTITY),
+            self._hub_val(CONF_HP_STATUS_ENTITY),
         ]
         entities = [e for e in watch if e]
         if entities:
@@ -483,15 +486,24 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             raw_on = any(states_on)
             valve_open[z.id] = raw_on if z.normally_closed else (not raw_on)
 
-        comp_on = self._read_bool(self.entry.data.get(CONF_COMPRESSOR_ENTITY))
-        hp_status = self._read_str(self.entry.data.get(CONF_HP_STATUS_ENTITY), "no_request")
-        hp_heat_raw = self._read_float(self.entry.data.get(CONF_HP_HEAT_OUTPUT_ENTITY))
+        comp_on = self._read_bool(self._hub_val(CONF_COMPRESSOR_ENTITY))
+        hp_status = self._read_str(self._hub_val(CONF_HP_STATUS_ENTITY), "no_request")
+        hp_heat_raw = self._read_float(self._hub_val(CONF_HP_HEAT_OUTPUT_ENTITY))
         # Handle either kW or W sensor automatically
         hp_heat_w = (
             hp_heat_raw * 1000.0
             if (hp_heat_raw is not None and 0.1 < hp_heat_raw < 50.0)
             else hp_heat_raw
         )
+
+        is_heating_now = comp_on and hp_status.lower() == "heating"
+        if is_heating_now:
+            if self._heating_started_ts is None:
+                self._heating_started_ts = now_ts
+            heating_cycle_age_s: float | None = max(0.0, now_ts - self._heating_started_ts)
+        else:
+            self._heating_started_ts = None
+            heating_cycle_age_s = None
 
         telemetry = TelemetrySnapshot(
             timestamp_utc=now_utc,
@@ -501,22 +513,23 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             compressor_on=comp_on,
             hp_status=hp_status,
             hp_heat_output_w=hp_heat_w,
-            flow_in_temp=self._read_float(self.entry.data.get(CONF_FLOW_IN_ENTITY)),
-            flow_out_temp=self._read_float(self.entry.data.get(CONF_FLOW_OUT_ENTITY)),
+            flow_in_temp=self._read_float(self._hub_val(CONF_FLOW_IN_ENTITY)),
+            flow_out_temp=self._read_float(self._hub_val(CONF_FLOW_OUT_ENTITY)),
             outdoor_temp=t_out,
-            cooling_active=self._read_bool(self.entry.data.get(CONF_COOLING_ACTIVE_ENTITY)),
+            cooling_active=self._read_bool(self._hub_val(CONF_COOLING_ACTIVE_ENTITY)),
             shutter_closures=self._read_shutter_closures(),
             cloud_coverage_pct=cur_cloud,
             weather_condition=cur_cond,
             luxtronik_offset_k=self._read_float(
-                self.entry.data.get(CONF_LUXTRONIK_CORRECTION_ENTITY)
+                self._hub_val(CONF_LUXTRONIK_CORRECTION_ENTITY)
             ),
+            heating_cycle_age_s=heating_cycle_age_s,
         )
 
         cur_el, _ = solar_position(
             now_utc, self.system_config.latitude, self.system_config.longitude
         )
-        q_sol_now, _ = compute_zone_solar_watts(
+        q_sol_now, ghi_now = compute_zone_solar_watts(
             self.system_config,
             now_utc,
             cur_cloud,
@@ -542,18 +555,39 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         )
         estimates = {e.zone_id: e for e in estimates_list}
 
+        if self.shadow_mode:
+            if self._shadow_valves is None:
+                self._shadow_valves = dict(valve_open)
+            else:
+                for z in self.system_config.zones:
+                    self._shadow_valves.setdefault(z.id, valve_open.get(z.id, False))
+            opt_valves = self._shadow_valves
+            opt_last_change = self._shadow_last_change_ts
+        else:
+            self._shadow_valves = None
+            opt_valves = valve_open
+            opt_last_change = self.last_valve_change_ts
+
         decision = self.optimizer.decide(
             self.system_config,
             self.observer,
             telemetry,
             forecast_steps,
-            valve_open,
-            self.last_valve_change_ts,
+            opt_valves,
+            opt_last_change,
             now_ts,
             season_mode=self.season_mode,
             luxtronik_write_history=self.luxtronik_write_history,
             q_int_now=q_int_now,
         )
+
+        if self.shadow_mode:
+            for z in self.system_config.zones:
+                new_v = bool(decision.recommended_valves.get(z.id, False))
+                old_v = bool(opt_valves.get(z.id, False))
+                if new_v != old_v:
+                    self._shadow_last_change_ts[z.id] = now_ts
+            self._shadow_valves = dict(decision.recommended_valves)
 
         await self._apply_decision(decision, telemetry, now_ts)
 
@@ -623,7 +657,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 self.last_valve_change_ts[z.id] = now_ts
 
         # Optional bounded Luxtronik nudge
-        corr_entity = self.entry.data.get(CONF_LUXTRONIK_CORRECTION_ENTITY)
+        corr_entity = self._hub_val(CONF_LUXTRONIK_CORRECTION_ENTITY)
         if (
             self.luxtronik_nudge_enabled
             and corr_entity

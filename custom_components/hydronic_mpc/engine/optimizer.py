@@ -267,6 +267,7 @@ class HydronicMPCOptimizer:
         n_steps = len(t_out_h)
         steps_6h = min(n_steps, max(1, 360 // max(10, tuning.step_minutes)))
         dwell_s = tuning.min_dwell_minutes * 60.0
+        commit_steps = max(1, int(round(60.0 / max(10, tuning.step_minutes))))
 
         u_scales = [observer.u_out_scale.get(z.id, 1.0) for z in config.zones]
         cur_vec = [bool(current_valves.get(z.id, False)) for z in config.zones]
@@ -300,10 +301,18 @@ class HydronicMPCOptimizer:
         )
         is_heating_now = telemetry.compressor_on and telemetry.hp_status.lower() == "heating"
         max_ctrl_w = sum(z.hydraulic_weight for z in config.zones) or 1.0
+        total_house_w = tuning.always_on_weight + max_ctrl_w
         u_ctrl_eff = [z.u_out_wk * u_scales[i] for i, z in enumerate(config.zones)]
         u_ctrl_sum = sum(u_ctrl_eff)
         u_always = u_ctrl_sum * (tuning.always_on_weight / max(1.0, max_ctrl_w))
-        k_hp_feedback = 0.35 * tuning.nominal_hp_power_w
+        t_curve_ref = max(
+            21.5,
+            max((z.target_heat_c for z in config.zones if z.hvac_mode == "heat"), default=21.5),
+        )
+        cur_open_w = sum(z.hydraulic_weight for z, u in zip(config.zones, cur_vec) if u)
+        mid_cycle_mature = (
+            telemetry.heating_cycle_age_s is None or telemetry.heating_cycle_age_s >= 180.0
+        )
 
         cands = self._candidate_vectors(n, eligible, cur_vec)
 
@@ -326,22 +335,52 @@ class HydronicMPCOptimizer:
             end_op = peaks[:]
 
             for k in range(n_steps):
-                q_eq = max(0.0, u_always * (21.5 - t_out_h[k]))
-                open_w_k = 0.0
+                if k < commit_steps:
+                    u_k = cand
+                else:
+                    u_k = [
+                        cand[i]
+                        and (
+                            operative_temperature(
+                                ta[i],
+                                ts[i],
+                                config.zones[i].operative_alpha,
+                                rhs[i],
+                                tuning.rh_comfort_coeff,
+                            )
+                            < config.zones[i].target_heat_c + tuning.deadband_c
+                        )
+                        for i in range(n)
+                    ]
+
+                open_w_k = sum(z.hydraulic_weight for z, u in zip(config.zones, u_k) if u)
+                q_per_w = max(
+                    0.0,
+                    ((u_always + u_ctrl_sum) / max(1.0, total_house_w))
+                    * (t_curve_ref - t_out_h[k]),
+                )
+                q_curve = q_per_w * (tuning.always_on_weight + open_w_k)
+
                 deficit_num = 0.0
                 for i, z in enumerate(config.zones):
-                    if cand[i]:
-                        q_eq += max(0.0, u_ctrl_eff[i] * (z.target_heat_c - t_out_h[k]) - z.base_gain_w)
-                        open_w_k += z.hydraulic_weight
-                        deficit_num += z.hydraulic_weight * ((z.target_heat_c + 0.25) - ts[i])
+                    if u_k[i]:
+                        q_loss_i = max(0.0, u_ctrl_eff[i] * (t_curve_ref - t_out_h[k]))
+                        ts_eq_i = t_curve_ref + q_loss_i / max(10.0, z.g_sa_wk)
+                        deficit_num += z.hydraulic_weight * (ts_eq_i - ts[i])
 
-                if any_open:
-                    mean_slab_def = deficit_num / max(0.1, open_w_k)
+                if any(u_k):
+                    mean_slab_def = clamp(
+                        deficit_num / max(0.1, tuning.always_on_weight + open_w_k),
+                        -0.8,
+                        2.0,
+                    )
                     hp_w_fb = clamp(
-                        q_eq + k_hp_feedback * mean_slab_def, 0.0, tuning.nominal_hp_power_w
+                        q_curve + 0.15 * tuning.nominal_hp_power_w * mean_slab_def,
+                        0.55 * q_curve,
+                        tuning.nominal_hp_power_w,
                     )
                 else:
-                    hp_w_fb = clamp(q_eq, 0.0, 0.35 * tuning.nominal_hp_power_w)
+                    hp_w_fb = clamp(q_curve, 0.0, 0.35 * tuning.nominal_hp_power_w)
 
                 if k == 0 and is_heating_now:
                     actual_w = (
@@ -349,11 +388,11 @@ class HydronicMPCOptimizer:
                         if (telemetry.hp_heat_output_w and telemetry.hp_heat_output_w > 500.0)
                         else tuning.nominal_hp_power_w
                     )
-                    hp_w = max(hp_w_fb, 0.60 * actual_w)
+                    hp_w = max(hp_w_fb, 0.40 * actual_w)
                 else:
                     hp_w = hp_w_fb
 
-                q_ufh = compute_ufh_power_w(config, cand, hp_w)
+                q_ufh = compute_ufh_power_w(config, u_k, hp_w)
                 ta, ts, db = step_thermal_model(
                     config,
                     ta,
@@ -413,16 +452,15 @@ class HydronicMPCOptimizer:
                     cost += tuning.switch_penalty
                     if (now_ts - last_change_ts.get(z.id, 0.0)) < dwell_s:
                         cost += 0.35
-                    if telemetry.compressor_on and cur_vec[i] and not cand[i]:
-                        cur_op = operative_temperature(
-                            observer.t_air[i],
-                            observer.t_slab[i],
-                            z.operative_alpha,
-                            rhs[i],
-                            tuning.rh_comfort_coeff,
-                        )
-                        if max(cur_op, peaks[i]) < z.target_heat_c + tuning.hard_overheat_c:
+                    if is_heating_now and cur_vec[i] and not cand[i]:
+                        if max(cur_ops[i], peaks[i]) < z.target_heat_c + tuning.hard_overheat_c:
                             cost += tuning.mid_cycle_close_penalty
+                    if is_heating_now and mid_cycle_mature and (not cur_vec[i]) and cand[i]:
+                        if (
+                            cur_ops[i] > z.target_heat_c - 0.50
+                            and cur_open_w >= tuning.min_active_flow_weight
+                        ):
+                            cost += tuning.mid_cycle_open_penalty
 
             if cost < best_cost:
                 best_cost = cost

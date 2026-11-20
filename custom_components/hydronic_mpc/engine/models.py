@@ -189,6 +189,7 @@ class TuningConfig:
     min_dwell_minutes: int = 25
     switch_penalty: float = 0.04
     mid_cycle_close_penalty: float = 0.25
+    mid_cycle_open_penalty: float = 0.30
     hard_overheat_c: float = 0.8
     dew_point_guard_enabled: bool = False
     dew_point_margin_c: float = 1.5
@@ -275,6 +276,7 @@ class TelemetrySnapshot:
     cloud_coverage_pct: float | None = None
     weather_condition: str | None = None
     luxtronik_offset_k: float | None = None
+    heating_cycle_age_s: float | None = None
 
 
 @dataclass

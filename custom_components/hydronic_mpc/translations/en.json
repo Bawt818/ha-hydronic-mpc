@@ -271,9 +271,11 @@
           "min_flow_penalty": "Minimum Active Flow Penalty",
           "min_dwell_minutes": "Minimum Valve Dwell Time (minutes)",
           "mid_cycle_close_penalty": "Mid-Cycle Valve Close Penalty",
+          "mid_cycle_open_penalty": "Mid-Cycle Valve Open Penalty",
           "dew_point_guard_enabled": "Enable Emergency Dew-Point Valve Shutoff",
           "dew_point_margin_c": "Cooling Dew-Point Safety Margin (°C)",
-          "max_luxtronik_writes_per_day": "Max Luxtronik Writes per 24h"
+          "max_luxtronik_writes_per_day": "Max Luxtronik Writes per 24h",
+          "luxtronik_cooldown_hours": "Luxtronik Write Cooldown (hours)"
         }
       }
     }
