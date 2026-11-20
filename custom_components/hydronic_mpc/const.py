@@ -44,7 +44,39 @@ SEASON_COOLING = "cooling"
 SEASON_OFF = "off"
 SEASON_MODES = [SEASON_AUTO, SEASON_HEATING, SEASON_COOLING, SEASON_OFF]
 
-# Thermal mass presets for ConfigFlow zone creation
+# Floor finishes & thermal parameter estimation
+FLOOR_TYPES = ["tile", "mixed", "hardwood", "carpet"]
+FLOOR_G_SA_PER_M2: dict[str, float] = {
+    "tile": 10.5,
+    "mixed": 9.0,
+    "hardwood": 8.0,
+    "carpet": 5.5,
+}
+LEGACY_PRESET_AREA_M2: dict[str, float] = {
+    "small": 14.0,
+    "medium": 25.0,
+    "large": 75.0,
+}
+
+
+def compute_zone_thermal_params(
+    floor_area_m2: float,
+    floor_type: str = "hardwood",
+    covered_floor_pct: float = 0.0,
+) -> dict[str, float]:
+    """Estimate coupled 2-node thermal parameters from room area and floor finish."""
+    area = max(3.0, min(300.0, float(floor_area_m2)))
+    cov = max(0.0, min(90.0, float(covered_floor_pct)))
+    g_per_m2 = FLOOR_G_SA_PER_M2.get(floor_type, FLOOR_G_SA_PER_M2["hardwood"])
+    return {
+        "c_slab_mj_k": round(max(2.0, area * 0.42), 2),
+        "c_air_mj_k": round(max(1.0, area * 0.14), 2),
+        "g_sa_wk": round(max(30.0, area * g_per_m2 * (1.0 - 0.5 * cov / 100.0)), 1),
+        "u_out_wk": round(max(4.0, 4.0 + 0.32 * area), 1),
+    }
+
+
+# Thermal mass presets kept for backward compatibility
 THERMAL_MASS_PRESETS: dict[str, dict[str, float]] = {
     "small": {
         "c_slab_mj_k": 8.0,

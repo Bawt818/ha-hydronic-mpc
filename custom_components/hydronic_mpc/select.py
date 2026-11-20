@@ -4,11 +4,10 @@ from __future__ import annotations
 from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN, SEASON_MODES
+from .const import SEASON_MODES
 from .coordinator import HydronicMPCCoordinator
 
 
@@ -32,10 +31,7 @@ class SeasonModeSelect(CoordinatorEntity[HydronicMPCCoordinator], SelectEntity):
     def __init__(self, coordinator: HydronicMPCCoordinator, entry: ConfigEntry) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{entry.entry_id}_season_mode"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, entry.entry_id)},
-            name=coordinator.hub_name,
-        )
+        self._attr_device_info = coordinator.hub_device_info()
 
     @property
     def current_option(self) -> str:

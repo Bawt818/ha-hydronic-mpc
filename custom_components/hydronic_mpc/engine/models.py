@@ -181,7 +181,7 @@ class TuningConfig:
     cold_outdoor_thresh_c: float = 8.0
     low_solar_thresh_wm2: float = 120.0
     min_active_flow_weight: float = 4.5
-    min_flow_penalty: float = 0.80
+    min_flow_penalty: float = 0.20
     min_dwell_minutes: int = 25
     switch_penalty: float = 0.04
     mid_cycle_close_penalty: float = 0.25

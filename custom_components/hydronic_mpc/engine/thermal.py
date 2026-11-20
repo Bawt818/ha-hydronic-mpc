@@ -5,6 +5,8 @@ import math
 
 from .models import SystemConfig
 
+SOLAR_SLAB_FRACTION = 0.35
+
 
 def compute_ufh_power_w(
     config: SystemConfig,
@@ -84,9 +86,11 @@ def step_thermal_model(
         for i in range(n):
             q_sa_i = g_sa[i] * (ts[i] - ta[i])
             q_out_i = u_out[i] * (ta[i] - t_out)
-            ts_i = ts[i] + (sub_dt / c_slab[i]) * (q_ufh[i] - q_sa_i)
+            q_sol_slab = SOLAR_SLAB_FRACTION * q_sol[i]
+            q_sol_air = (1.0 - SOLAR_SLAB_FRACTION) * q_sol[i]
+            ts_i = ts[i] + (sub_dt / c_slab[i]) * (q_ufh[i] + q_sol_slab - q_sa_i)
             ta_i = ta[i] + (sub_dt / c_air[i]) * (
-                q_sa_i - q_out_i + q_cpl[i] + q_sol[i] + q_int[i] + base_gain[i] + db[i]
+                q_sa_i - q_out_i + q_cpl[i] + q_sol_air + q_int[i] + base_gain[i] + db[i]
             )
             ts_next[i] = max(5.0, min(50.0, ts_i))
             ta_next[i] = max(5.0, min(40.0, ta_i))

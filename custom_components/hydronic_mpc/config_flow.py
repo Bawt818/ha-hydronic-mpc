@@ -9,6 +9,7 @@ import voluptuous as vol
 
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, OptionsFlow
 from homeassistant.core import callback
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.selector import (
     BooleanSelector,
     EntitySelector,
@@ -42,7 +43,9 @@ from .const import (
     DEFAULT_HUB_NAME,
     DEFAULT_NOMINAL_HP_POWER_W,
     DOMAIN,
-    THERMAL_MASS_PRESETS,
+    FLOOR_TYPES,
+    LEGACY_PRESET_AREA_M2,
+    compute_zone_thermal_params,
 )
 from .engine.models import TuningConfig
 
@@ -76,6 +79,12 @@ def _req_entity_key(key: str, value: str | None) -> vol.Required:
 
 def _zone_form_schema(defaults: dict[str, Any] | None = None, show_add_another: bool = False) -> vol.Schema:
     d = defaults or {}
+    default_area = float(
+        d.get(
+            "floor_area_m2",
+            LEGACY_PRESET_AREA_M2.get(d.get("thermal_mass") or "medium", 25.0),
+        )
+    )
     fields: dict[Any, Any] = {
         vol.Required("name", default=d.get("name", "")): TextSelector(),
         _req_entity_key("temp_entity", d.get("temp_entity")): EntitySelector(
@@ -94,12 +103,18 @@ def _zone_form_schema(defaults: dict[str, Any] | None = None, show_add_another: 
         vol.Required(
             "pass_through_weight", default=float(d.get("pass_through_weight", 0.0))
         ): NumberSelector(NumberSelectorConfig(min=0.0, max=5.0, step=0.05, mode=NumberSelectorMode.BOX)),
-        vol.Required("thermal_mass", default=d.get("thermal_mass", "medium")): SelectSelector(
+        vol.Required("floor_area_m2", default=default_area): NumberSelector(
+            NumberSelectorConfig(min=3, max=300, step=1, mode=NumberSelectorMode.BOX)
+        ),
+        vol.Required("floor_type", default=d.get("floor_type", "hardwood")): SelectSelector(
             SelectSelectorConfig(
-                options=["small", "medium", "large"],
+                options=FLOOR_TYPES,
                 mode=SelectSelectorMode.DROPDOWN,
             )
         ),
+        vol.Required(
+            "covered_floor_pct", default=float(d.get("covered_floor_pct", 0.0))
+        ): NumberSelector(NumberSelectorConfig(min=0, max=90, step=1, mode=NumberSelectorMode.BOX)),
         vol.Required(
             "target_heat_c", default=float(d.get("target_heat_c", 21.5))
         ): NumberSelector(NumberSelectorConfig(min=15.0, max=26.0, step=0.1, mode=NumberSelectorMode.BOX)),
@@ -116,8 +131,10 @@ def _zone_form_schema(defaults: dict[str, Any] | None = None, show_add_another: 
 
 
 def _zone_payload_from_input(zone_id: str, user_input: dict[str, Any], existing: dict[str, Any] | None = None) -> dict[str, Any]:
-    preset_key = user_input.get("thermal_mass", "medium")
-    preset = THERMAL_MASS_PRESETS.get(preset_key, THERMAL_MASS_PRESETS["medium"])
+    floor_area = float(user_input["floor_area_m2"])
+    floor_type = str(user_input.get("floor_type", "hardwood"))
+    covered_pct = float(user_input.get("covered_floor_pct", 0.0))
+    thermal = compute_zone_thermal_params(floor_area, floor_type, covered_pct)
     base = dict(existing or {})
     base.update(
         {
@@ -129,16 +146,19 @@ def _zone_payload_from_input(zone_id: str, user_input: dict[str, Any], existing:
             "normally_closed": bool(user_input.get("normally_closed", True)),
             "hydraulic_weight": float(user_input["hydraulic_weight"]),
             "pass_through_weight": float(user_input.get("pass_through_weight", 0.0)),
-            "c_slab_mj_k": float(base.get("c_slab_mj_k", preset["c_slab_mj_k"])),
-            "c_air_mj_k": float(base.get("c_air_mj_k", preset["c_air_mj_k"])),
-            "g_sa_wk": float(base.get("g_sa_wk", preset["g_sa_wk"])),
-            "u_out_wk": float(base.get("u_out_wk", preset["u_out_wk"])),
+            "floor_area_m2": floor_area,
+            "floor_type": floor_type,
+            "covered_floor_pct": covered_pct,
+            "c_slab_mj_k": thermal["c_slab_mj_k"],
+            "c_air_mj_k": thermal["c_air_mj_k"],
+            "g_sa_wk": thermal["g_sa_wk"],
+            "u_out_wk": thermal["u_out_wk"],
             "target_heat_c": float(user_input["target_heat_c"]),
             "target_cool_c": float(user_input["target_cool_c"]),
             "cooling_priority_offset_c": float(user_input.get("cooling_priority_offset_c", 0.0)),
-            "thermal_mass": preset_key,
         }
     )
+    base.pop("thermal_mass", None)
     return base
 
 
@@ -323,6 +343,13 @@ class HydronicMPCOptionsFlow(OptionsFlow):
             opts[CONF_COUPLINGS] = [
                 c for c in opts[CONF_COUPLINGS] if c["zone_a"] != rid and c["zone_b"] != rid
             ]
+            if self.hass is not None:
+                dev_reg = dr.async_get(self.hass)
+                device = dev_reg.async_get_device(
+                    identifiers={(DOMAIN, f"{self.config_entry.entry_id}_{rid}")}
+                )
+                if device is not None:
+                    dev_reg.async_remove_device(device.id)
             return self.async_create_entry(title="", data=opts)
         schema = vol.Schema(
             {
@@ -661,8 +688,14 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                 vol.Required("min_active_flow_weight", default=t["min_active_flow_weight"]): NumberSelector(
                     NumberSelectorConfig(min=0.0, max=20.0, step=0.5, mode=NumberSelectorMode.BOX)
                 ),
+                vol.Required("min_flow_penalty", default=t["min_flow_penalty"]): NumberSelector(
+                    NumberSelectorConfig(min=0.0, max=2.0, step=0.05, mode=NumberSelectorMode.BOX)
+                ),
                 vol.Required("min_dwell_minutes", default=t["min_dwell_minutes"]): NumberSelector(
                     NumberSelectorConfig(min=5, max=120, step=5, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required("mid_cycle_close_penalty", default=t["mid_cycle_close_penalty"]): NumberSelector(
+                    NumberSelectorConfig(min=0.0, max=1.0, step=0.05, mode=NumberSelectorMode.BOX)
                 ),
                 vol.Required("dew_point_guard_enabled", default=bool(t["dew_point_guard_enabled"])): BooleanSelector(),
                 vol.Required("dew_point_margin_c", default=t["dew_point_margin_c"]): NumberSelector(

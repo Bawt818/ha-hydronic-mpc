@@ -1,0 +1,97 @@
+"""Tests for pure-Python solar position, POA, and shutter rules."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+import sys
+
+ENGINE_PARENT = Path(__file__).resolve().parents[1] / "custom_components" / "hydronic_mpc"
+if str(ENGINE_PARENT) not in sys.path:
+    sys.path.insert(0, str(ENGINE_PARENT))
+
+from engine.models import SystemConfig, WindowConfig, ZoneConfig  # noqa: E402
+from engine.solar import (  # noqa: E402
+    clear_sky_irradiance,
+    cloud_transmittance,
+    compute_zone_solar_watts,
+    poa_irradiance,
+    solar_position,
+)
+
+
+def _sample_config() -> SystemConfig:
+    z = ZoneConfig(
+        id="living",
+        name="Living",
+        temp_entity="sensor.t_liv",
+        valve_entities=["switch.v1"],
+    )
+    w_south_vert = WindowConfig(
+        id="w_s",
+        zone_id="living",
+        name="South Vert",
+        height_cm=200,
+        width_cm=150,
+        azimuth_deg=180,
+        tilt_deg=90,
+        shutter_entity="cover.living_s",
+        shutter_attenuation=0.88,
+        daytime_expected_closure=0.0,
+    )
+    return SystemConfig(latitude=52.23, longitude=21.01, zones=[z], windows=[w_south_vert])
+
+
+def test_solar_position_poland_midday_and_midnight():
+    noon_utc = datetime(2026, 6, 21, 10, 30, tzinfo=timezone.utc)
+    el_noon, az_noon = solar_position(noon_utc, 52.23, 21.01)
+    assert el_noon > 55.0
+    assert 140.0 < az_noon < 220.0
+
+    mid_utc = datetime(2026, 6, 21, 22, 30, tzinfo=timezone.utc)
+    el_mid, _ = solar_position(mid_utc, 52.23, 21.01)
+    assert el_mid < 0.0
+    assert clear_sky_irradiance(el_mid) == (0.0, 0.0, 0.0)
+
+
+def test_poa_roof_vs_vertical_summer_midday():
+    dni, dhi, ghi = clear_sky_irradiance(55.0)
+    # At high summer sun (55 deg), 35-deg roof catches near-perpendicular sun vs 90-deg vertical
+    i_roof = poa_irradiance(55.0, 180.0, 35.0, 180.0, dni, dhi, ghi)
+    i_vert = poa_irradiance(55.0, 180.0, 90.0, 180.0, dni, dhi, ghi)
+    assert i_roof > i_vert * 1.4
+
+
+def test_shutter_attenuation_and_night_to_day_forecast():
+    cfg = _sample_config()
+    day_dt = datetime(2026, 4, 15, 10, 30, tzinfo=timezone.utc)
+
+    q_open, _ = compute_zone_solar_watts(
+        cfg, day_dt, 0.0, "sunny", {"cover.living_s": 0.0}, False, 40.0
+    )
+    q_closed, _ = compute_zone_solar_watts(
+        cfg, day_dt, 0.0, "sunny", {"cover.living_s": 1.0}, False, 40.0
+    )
+    assert q_open["living"] > 400.0
+    # 88% attenuation -> closed is ~12% of open
+    assert abs(q_closed["living"] / q_open["living"] - 0.12) < 1e-6
+
+    # Nighttime-to-daytime forecast rule: at 4 AM (el <= 0), closed shutter must NOT hide 11 AM sun
+    q_fc_day, _ = compute_zone_solar_watts(
+        cfg, day_dt, 0.0, "sunny", {"cover.living_s": 1.0}, True, -15.0
+    )
+    assert abs(q_fc_day["living"] - q_open["living"]) < 1e-6
+    assert cloud_transmittance(100.0, None) < cloud_transmittance(0.0, None)
+
+
+def test_overhang_passes_winter_sun_blocks_high_summer_sun():
+    dni_w, dhi_w, ghi_w = clear_sky_irradiance(20.0)
+    i_no_oh_w = poa_irradiance(20.0, 205.0, 90.0, 205.0, dni_w, dhi_w, ghi_w, overhang_cutoff_deg=90.0)
+    i_oh_w = poa_irradiance(20.0, 205.0, 90.0, 205.0, dni_w, dhi_w, ghi_w, overhang_cutoff_deg=45.0)
+    assert abs(i_oh_w - i_no_oh_w) < 1e-6
+
+    dni_s, dhi_s, ghi_s = clear_sky_irradiance(60.0)
+    i_no_oh_s = poa_irradiance(60.0, 205.0, 90.0, 205.0, dni_s, dhi_s, ghi_s, overhang_cutoff_deg=90.0)
+    i_oh_s = poa_irradiance(60.0, 205.0, 90.0, 205.0, dni_s, dhi_s, ghi_s, overhang_cutoff_deg=45.0)
+    assert i_oh_s < i_no_oh_s * 0.45
+    assert i_oh_s > dhi_s * 0.45
+

@@ -9,11 +9,9 @@ from homeassistant.components.sensor import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import PERCENTAGE, UnitOfPower, UnitOfTemperature
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
 from .coordinator import HydronicMPCCoordinator
 from .engine.models import ZoneConfig
 
@@ -65,19 +63,16 @@ class ZoneDiagnosticSensor(CoordinatorEntity[HydronicMPCCoordinator], SensorEnti
         self._zone_id = zone.id
         self._metric = metric
         self._attr_unique_id = f"{entry.entry_id}_{zone.id}_{metric}"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, entry.entry_id)},
-            name=coordinator.hub_name,
-        )
+        self._attr_device_info = coordinator.zone_device_info(zone)
 
         labels = {
-            "slab_temp": f"{zone.name} Slab Temperature",
-            "operative_temp": f"{zone.name} Operative Temperature",
-            "solar_gain_w": f"{zone.name} Solar Gain",
-            "ufh_power_w": f"{zone.name} UFH Power",
-            "internal_gain_w": f"{zone.name} Internal Gain",
-            "disturbance_bias_w": f"{zone.name} Disturbance Bias",
-            "predicted_6h_peak": f"{zone.name} 6h Predicted Peak",
+            "slab_temp": "Slab Temperature",
+            "operative_temp": "Operative Temperature",
+            "solar_gain_w": "Solar Gain",
+            "ufh_power_w": "UFH Power",
+            "internal_gain_w": "Internal Gain",
+            "disturbance_bias_w": "Disturbance Bias",
+            "predicted_6h_peak": "6h Predicted Peak",
         }
         self._attr_name = labels[metric]
 
@@ -128,10 +123,7 @@ class HubDiagnosticSensor(CoordinatorEntity[HydronicMPCCoordinator], SensorEntit
         super().__init__(coordinator)
         self._metric = metric
         self._attr_unique_id = f"{entry.entry_id}_hub_{metric}"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, entry.entry_id)},
-            name=coordinator.hub_name,
-        )
+        self._attr_device_info = coordinator.hub_device_info()
         if metric == "active_flow_fraction":
             self._attr_name = "Active Hydraulic Flow Fraction"
             self._attr_native_unit_of_measurement = PERCENTAGE
@@ -139,6 +131,7 @@ class HubDiagnosticSensor(CoordinatorEntity[HydronicMPCCoordinator], SensorEntit
             self._attr_name = "Observer Rolling Prediction MAE"
             self._attr_device_class = SensorDeviceClass.TEMPERATURE
             self._attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+            self._attr_suggested_display_precision = 2
         else:
             self._attr_name = "Luxtronik Writes Last 24h"
 

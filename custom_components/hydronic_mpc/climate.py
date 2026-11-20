@@ -12,11 +12,9 @@ from homeassistant.components.climate import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
 from .coordinator import HydronicMPCCoordinator
 from .engine.models import ZoneConfig
 
@@ -58,13 +56,8 @@ class HydronicZoneClimate(CoordinatorEntity[HydronicMPCCoordinator], ClimateEnti
         self._entry = entry
         self._zone_id = zone.id
         self._attr_unique_id = f"{entry.entry_id}_{zone.id}_climate"
-        self._attr_name = zone.name
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, entry.entry_id)},
-            name=coordinator.hub_name,
-            manufacturer="Hydronic Coupled MPC",
-            model="Coupled 2-Node State-Space MPC",
-        )
+        self._attr_name = None
+        self._attr_device_info = coordinator.zone_device_info(zone)
 
     @property
     def hvac_mode(self) -> HVACMode:

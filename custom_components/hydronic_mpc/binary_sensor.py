@@ -7,11 +7,9 @@ from homeassistant.components.binary_sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
 from .coordinator import HydronicMPCCoordinator
 from .engine.models import ZoneConfig
 
@@ -46,15 +44,12 @@ class ZoneValveBinarySensor(CoordinatorEntity[HydronicMPCCoordinator], BinarySen
         self._zone_id = zone.id
         self._kind = kind
         self._attr_unique_id = f"{entry.entry_id}_{zone.id}_{kind}"
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, entry.entry_id)},
-            name=coordinator.hub_name,
-        )
+        self._attr_device_info = coordinator.zone_device_info(zone)
         if kind == "recommended_valve":
-            self._attr_name = f"{zone.name} Recommended Valve"
+            self._attr_name = "Recommended Valve"
             self._attr_device_class = BinarySensorDeviceClass.OPENING
         else:
-            self._attr_name = f"{zone.name} Dew Point Guard Active"
+            self._attr_name = "Dew Point Guard Active"
             self._attr_device_class = BinarySensorDeviceClass.PROBLEM
 
     @property

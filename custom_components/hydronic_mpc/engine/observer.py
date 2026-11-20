@@ -258,7 +258,7 @@ class CoupledThermalObserver:
             ]
         else:
             self.t_slab = [
-                max(self.t_air[i] - 0.5, min(45.0, self.t_air[i] + 12.0, x_vec[n + i]))
+                max(12.0, self.t_air[i] - 3.0, min(45.0, self.t_air[i] + 12.0, x_vec[n + i]))
                 for i in range(n)
             ]
 

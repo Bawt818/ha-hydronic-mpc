@@ -6,11 +6,9 @@ from typing import Any
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
 from .coordinator import HydronicMPCCoordinator
 
 
@@ -50,10 +48,7 @@ class HubControlSwitch(CoordinatorEntity[HydronicMPCCoordinator], SwitchEntity):
         self._attr_key = attr_name
         self._attr_unique_id = f"{entry.entry_id}_{attr_name}"
         self._attr_name = label
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, entry.entry_id)},
-            name=coordinator.hub_name,
-        )
+        self._attr_device_info = coordinator.hub_device_info()
 
     @property
     def is_on(self) -> bool:

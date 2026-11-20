@@ -9,6 +9,7 @@ from typing import Any, Callable
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
@@ -43,6 +44,7 @@ from .engine.models import (
     ForecastStep,
     SystemConfig,
     TelemetrySnapshot,
+    ZoneConfig,
     ZoneEstimate,
 )
 from .engine.observer import CoupledThermalObserver
@@ -103,6 +105,26 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
 
         self._store: Store[dict[str, Any]] = Store(
             hass, STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}_{entry.entry_id}"
+        )
+
+    def hub_device_info(self) -> DeviceInfo:
+        """Return DeviceInfo for the central Hydronic Coupled MPC hub device."""
+        return DeviceInfo(
+            identifiers={(DOMAIN, self.entry.entry_id)},
+            name=self.hub_name,
+            manufacturer="Hydronic Coupled MPC",
+            model="Centralized MPC Hub",
+            entry_type=DeviceEntryType.SERVICE,
+        )
+
+    def zone_device_info(self, zone: ZoneConfig) -> DeviceInfo:
+        """Return child DeviceInfo for an individual zone thermostat and diagnostics."""
+        return DeviceInfo(
+            identifiers={(DOMAIN, f"{self.entry.entry_id}_{zone.id}")},
+            via_device=(DOMAIN, self.entry.entry_id),
+            name=f"MPC {zone.name}",
+            manufacturer="Hydronic Coupled MPC",
+            model="Coupled UFH Zone Thermostat",
         )
 
     def _merged_section(self, key: str, default: Any) -> Any:
