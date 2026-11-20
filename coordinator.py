@@ -1,0 +1,525 @@
+"""DataUpdateCoordinator bridging Home Assistant telemetry and the MPC engine."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import logging
+import math
+from typing import Any, Callable
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.helpers.storage import Store
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+
+from .const import (
+    CONF_COMPRESSOR_ENTITY,
+    CONF_COOLING_ACTIVE_ENTITY,
+    CONF_COUPLINGS,
+    CONF_FLOW_IN_ENTITY,
+    CONF_FLOW_OUT_ENTITY,
+    CONF_GAINS,
+    CONF_HP_HEAT_OUTPUT_ENTITY,
+    CONF_HP_STATUS_ENTITY,
+    CONF_HUB_NAME,
+    CONF_LUXTRONIK_CORRECTION_ENTITY,
+    CONF_OUTDOOR_TEMP_ENTITY,
+    CONF_TUNING,
+    CONF_WEATHER_ENTITY,
+    CONF_WINDOWS,
+    CONF_ZONES,
+    DEFAULT_ALWAYS_ON_WEIGHT,
+    DEFAULT_HUB_NAME,
+    DEFAULT_NOMINAL_HP_POWER_W,
+    DOMAIN,
+    SEASON_AUTO,
+    STORAGE_KEY_PREFIX,
+    STORAGE_VERSION,
+    UPDATE_INTERVAL_MINUTES,
+)
+from .engine.models import (
+    ControlDecision,
+    ForecastStep,
+    SystemConfig,
+    TelemetrySnapshot,
+    ZoneEstimate,
+)
+from .engine.observer import CoupledThermalObserver
+from .engine.optimizer import HydronicMPCOptimizer
+from .engine.solar import compute_zone_solar_watts, solar_position
+
+_LOGGER = logging.getLogger(__name__)
+_UNAVAILABLE = {"unavailable", "unknown", "none", ""}
+
+
+@dataclass
+class CoordinatorData:
+    """Latest snapshot exposed to all HA platform entities."""
+
+    estimates: dict[str, ZoneEstimate]
+    decision: ControlDecision
+    telemetry: TelemetrySnapshot
+    timestamp_utc: datetime
+    luxtronik_writes_today: int
+
+
+class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
+    """Centralized coordinator executing observer + horizon MPC every 5 minutes."""
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        super().__init__(
+            hass,
+            _LOGGER,
+            name=f"{DOMAIN}_{entry.entry_id}",
+            update_interval=timedelta(minutes=UPDATE_INTERVAL_MINUTES),
+        )
+        self.entry = entry
+        self.hub_name: str = entry.data.get(CONF_HUB_NAME, DEFAULT_HUB_NAME)
+        self.system_config: SystemConfig = self._build_system_config()
+
+        self.observer = CoupledThermalObserver(self.system_config)
+        self.optimizer = HydronicMPCOptimizer()
+
+        self.shadow_mode: bool = True
+        self.luxtronik_nudge_enabled: bool = False
+        self.season_mode: str = SEASON_AUTO
+        self.zone_targets_heat: dict[str, float] = {
+            z.id: z.target_heat_c for z in self.system_config.zones
+        }
+        self.zone_targets_cool: dict[str, float] = {
+            z.id: z.target_cool_c for z in self.system_config.zones
+        }
+        self.zone_hvac_modes: dict[str, str] = {
+            z.id: z.hvac_mode for z in self.system_config.zones
+        }
+
+        self.last_valve_change_ts: dict[str, float] = {}
+        self.luxtronik_write_history: list[float] = []
+        self._last_tick_ts: float | None = None
+        self._tick_count: int = 0
+        self._unsub_listeners: list[Callable[[], None]] = []
+        self._debounce_handle: Any = None
+
+        self._store: Store[dict[str, Any]] = Store(
+            hass, STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}_{entry.entry_id}"
+        )
+
+    def _merged_section(self, key: str, default: Any) -> Any:
+        if key in self.entry.options:
+            return self.entry.options[key]
+        return self.entry.data.get(key, default)
+
+    def _build_system_config(self) -> SystemConfig:
+        tuning = dict(self._merged_section(CONF_TUNING, {}))
+        tuning.setdefault(
+            "always_on_weight",
+            self.entry.data.get("always_on_weight", DEFAULT_ALWAYS_ON_WEIGHT),
+        )
+        tuning.setdefault(
+            "nominal_hp_power_w",
+            self.entry.data.get("nominal_hp_power_w", DEFAULT_NOMINAL_HP_POWER_W),
+        )
+        raw_cfg = {
+            "latitude": getattr(self.hass.config, "latitude", 52.23),
+            "longitude": getattr(self.hass.config, "longitude", 21.01),
+            "zones": self._merged_section(CONF_ZONES, []),
+            "windows": self._merged_section(CONF_WINDOWS, []),
+            "gains": self._merged_section(CONF_GAINS, []),
+            "couplings": self._merged_section(CONF_COUPLINGS, []),
+            "tuning": tuning,
+        }
+        return SystemConfig.from_dict(raw_cfg)
+
+    async def async_load_storage(self) -> None:
+        """Restore persisted observer states, targets, and write budget."""
+        stored = await self._store.async_load()
+        if not stored:
+            return
+        if "observer" in stored:
+            self.observer = CoupledThermalObserver.from_dict(
+                self.system_config, stored["observer"]
+            )
+        self.shadow_mode = bool(stored.get("shadow_mode", True))
+        self.luxtronik_nudge_enabled = bool(stored.get("luxtronik_nudge_enabled", False))
+        self.season_mode = str(stored.get("season_mode", SEASON_AUTO))
+        for zid, val in stored.get("zone_targets_heat", {}).items():
+            if zid in self.zone_targets_heat:
+                self.zone_targets_heat[zid] = float(val)
+        for zid, val in stored.get("zone_targets_cool", {}).items():
+            if zid in self.zone_targets_cool:
+                self.zone_targets_cool[zid] = float(val)
+        for zid, val in stored.get("zone_hvac_modes", {}).items():
+            if zid in self.zone_hvac_modes:
+                self.zone_hvac_modes[zid] = str(val)
+        self.last_valve_change_ts = {
+            str(k): float(v) for k, v in stored.get("last_valve_change_ts", {}).items()
+        }
+        now_ts = datetime.now(timezone.utc).timestamp()
+        self.luxtronik_write_history = [
+            float(ts)
+            for ts in stored.get("luxtronik_write_history", [])
+            if (now_ts - float(ts)) < 86400.0
+        ]
+        self._apply_runtime_zone_overrides()
+
+    async def async_save_storage(self) -> None:
+        """Persist observer state and runtime settings to HA storage."""
+        now_ts = datetime.now(timezone.utc).timestamp()
+        self.luxtronik_write_history = [
+            ts for ts in self.luxtronik_write_history if (now_ts - ts) < 86400.0
+        ]
+        await self._store.async_save(
+            {
+                "observer": self.observer.to_dict(),
+                "shadow_mode": self.shadow_mode,
+                "luxtronik_nudge_enabled": self.luxtronik_nudge_enabled,
+                "season_mode": self.season_mode,
+                "zone_targets_heat": self.zone_targets_heat,
+                "zone_targets_cool": self.zone_targets_cool,
+                "zone_hvac_modes": self.zone_hvac_modes,
+                "last_valve_change_ts": self.last_valve_change_ts,
+                "luxtronik_write_history": self.luxtronik_write_history,
+            }
+        )
+
+    def _apply_runtime_zone_overrides(self) -> None:
+        for z in self.system_config.zones:
+            z.target_heat_c = self.zone_targets_heat.get(z.id, z.target_heat_c)
+            z.target_cool_c = self.zone_targets_cool.get(z.id, z.target_cool_c)
+            z.hvac_mode = self.zone_hvac_modes.get(z.id, z.hvac_mode)
+
+    @callback
+    def async_setup_listeners(self) -> None:
+        """Subscribe to compressor & Luxtronik mode changes for snappy updates."""
+        watch = [
+            self.entry.data.get(CONF_COMPRESSOR_ENTITY),
+            self.entry.data.get(CONF_HP_STATUS_ENTITY),
+        ]
+        entities = [e for e in watch if e]
+        if entities:
+            self._unsub_listeners.append(
+                async_track_state_change_event(
+                    self.hass, entities, self._handle_important_state_change
+                )
+            )
+
+    @callback
+    def async_teardown_listeners(self) -> None:
+        for unsub in self._unsub_listeners:
+            unsub()
+        self._unsub_listeners.clear()
+        if self._debounce_handle is not None:
+            self._debounce_handle.cancel()
+            self._debounce_handle = None
+
+    @callback
+    def _handle_important_state_change(self, _event: Event) -> None:
+        if self._debounce_handle is not None:
+            self._debounce_handle.cancel()
+        self._debounce_handle = self.hass.loop.call_later(
+            3.0, lambda: self.hass.async_create_task(self.async_request_refresh())
+        )
+
+    def _read_float(self, entity_id: str | None) -> float | None:
+        if not entity_id:
+            return None
+        state = self.hass.states.get(entity_id)
+        if state is None or str(state.state).lower() in _UNAVAILABLE:
+            return None
+        try:
+            val = float(state.state)
+            return val if math.isfinite(val) else None
+        except (TypeError, ValueError):
+            return None
+
+    def _read_bool(self, entity_id: str | None) -> bool:
+        if not entity_id:
+            return False
+        state = self.hass.states.get(entity_id)
+        if state is None:
+            return False
+        return str(state.state).lower() == "on"
+
+    def _read_str(self, entity_id: str | None, default: str = "") -> str:
+        if not entity_id:
+            return default
+        state = self.hass.states.get(entity_id)
+        if state is None or str(state.state).lower() in _UNAVAILABLE:
+            return default
+        return str(state.state)
+
+    def _read_shutter_closures(self) -> dict[str, float]:
+        closures: dict[str, float] = {}
+        for win in self.system_config.windows:
+            eid = win.shutter_entity
+            if not eid or eid in closures:
+                continue
+            state = self.hass.states.get(eid)
+            if state is None or str(state.state).lower() in _UNAVAILABLE:
+                closures[eid] = 0.0
+                continue
+            pos = state.attributes.get("current_position") if state.attributes else None
+            if pos is not None:
+                try:
+                    closures[eid] = max(0.0, min(1.0, 1.0 - float(pos) / 100.0))
+                    continue
+                except (TypeError, ValueError):
+                    pass
+            closures[eid] = 1.0 if str(state.state).lower() == "closed" else 0.0
+        return closures
+
+    def _read_internal_gains(self) -> dict[str, float]:
+        q_int: dict[str, float] = {z.id: 0.0 for z in self.system_config.zones}
+        for gain in self.system_config.gains:
+            w = 0.0
+            if gain.gain_type == "power_sensor":
+                p = self._read_float(gain.entity_id)
+                if p is not None and p > 0.0:
+                    w = p * gain.efficiency
+            else:
+                st = self._read_str(gain.entity_id).lower()
+                if st in [s.lower() for s in gain.active_states]:
+                    w = gain.fixed_watts * gain.efficiency
+
+            if w <= 0.0:
+                continue
+            if gain.secondary_zone_id and gain.secondary_zone_id in q_int:
+                frac = max(0.0, min(1.0, gain.secondary_fraction))
+                q_int[gain.secondary_zone_id] += w * frac
+                if gain.zone_id in q_int:
+                    q_int[gain.zone_id] += w * (1.0 - frac)
+            elif gain.zone_id in q_int:
+                q_int[gain.zone_id] += w
+        return q_int
+
+    async def _fetch_weather_forecast(
+        self, weather_entity: str | None, fallback_temp: float
+    ) -> tuple[list[ForecastStep], float | None, str | None]:
+        if not weather_entity:
+            return [], None, None
+
+        w_state = self.hass.states.get(weather_entity)
+        cur_cond = str(w_state.state) if w_state and w_state.state not in _UNAVAILABLE else None
+        cur_cloud = None
+        if w_state and w_state.attributes:
+            raw_cc = w_state.attributes.get("cloud_coverage")
+            if raw_cc is not None:
+                try:
+                    cur_cloud = float(raw_cc)
+                except (TypeError, ValueError):
+                    cur_cloud = None
+
+        steps: list[ForecastStep] = []
+        try:
+            resp = await self.hass.services.async_call(
+                "weather",
+                "get_forecasts",
+                {"entity_id": weather_entity, "type": "hourly"},
+                blocking=True,
+                return_response=True,
+            )
+            fc_list = (resp or {}).get(weather_entity, {}).get("forecast", [])
+            for item in fc_list[:24]:
+                dt_raw = item.get("datetime")
+                if not dt_raw:
+                    continue
+                dt = datetime.fromisoformat(str(dt_raw).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                temp = item.get("temperature", fallback_temp)
+                cc = item.get("cloud_coverage", cur_cloud)
+                steps.append(
+                    ForecastStep(
+                        timestamp_utc=dt.astimezone(timezone.utc),
+                        outdoor_temp=float(temp),
+                        cloud_coverage_pct=float(cc) if cc is not None else None,
+                        weather_condition=item.get("condition", cur_cond),
+                    )
+                )
+        except Exception as err:
+            _LOGGER.debug("Weather forecast fetch failed (%s), using current state", err)
+
+        return steps, cur_cloud, cur_cond
+
+    async def _async_update_data(self) -> CoordinatorData:
+        self._apply_runtime_zone_overrides()
+        now_utc = datetime.now(timezone.utc)
+        now_ts = now_utc.timestamp()
+        dt_s = (
+            max(10.0, min(1800.0, now_ts - self._last_tick_ts))
+            if self._last_tick_ts is not None
+            else float(UPDATE_INTERVAL_MINUTES * 60)
+        )
+        self._last_tick_ts = now_ts
+
+        # Read Luxtronik & sensor telemetry
+        t_out = self._read_float(self.entry.data.get(CONF_OUTDOOR_TEMP_ENTITY))
+        if t_out is None:
+            t_out = 5.0
+
+        weather_ent = self.entry.data.get(CONF_WEATHER_ENTITY)
+        forecast_steps, cur_cloud, cur_cond = await self._fetch_weather_forecast(
+            weather_ent, t_out
+        )
+
+        zone_temps = {z.id: self._read_float(z.temp_entity) for z in self.system_config.zones}
+        zone_hums = {
+            z.id: self._read_float(z.humidity_entity) for z in self.system_config.zones
+        }
+        valve_open: dict[str, bool] = {}
+        for z in self.system_config.zones:
+            if not z.valve_entities:
+                valve_open[z.id] = False
+                continue
+            states_on = [self._read_bool(eid) for eid in z.valve_entities]
+            raw_on = any(states_on)
+            valve_open[z.id] = raw_on if z.normally_closed else (not raw_on)
+
+        comp_on = self._read_bool(self.entry.data.get(CONF_COMPRESSOR_ENTITY))
+        hp_status = self._read_str(self.entry.data.get(CONF_HP_STATUS_ENTITY), "no_request")
+        hp_heat_raw = self._read_float(self.entry.data.get(CONF_HP_HEAT_OUTPUT_ENTITY))
+        # Handle either kW or W sensor automatically
+        hp_heat_w = (
+            hp_heat_raw * 1000.0
+            if (hp_heat_raw is not None and 0.1 < hp_heat_raw < 50.0)
+            else hp_heat_raw
+        )
+
+        telemetry = TelemetrySnapshot(
+            timestamp_utc=now_utc,
+            zone_temps=zone_temps,
+            zone_humidities=zone_hums,
+            valve_open=valve_open,
+            compressor_on=comp_on,
+            hp_status=hp_status,
+            hp_heat_output_w=hp_heat_w,
+            flow_in_temp=self._read_float(self.entry.data.get(CONF_FLOW_IN_ENTITY)),
+            flow_out_temp=self._read_float(self.entry.data.get(CONF_FLOW_OUT_ENTITY)),
+            outdoor_temp=t_out,
+            cooling_active=self._read_bool(self.entry.data.get(CONF_COOLING_ACTIVE_ENTITY)),
+            shutter_closures=self._read_shutter_closures(),
+            cloud_coverage_pct=cur_cloud,
+            weather_condition=cur_cond,
+            luxtronik_offset_k=self._read_float(
+                self.entry.data.get(CONF_LUXTRONIK_CORRECTION_ENTITY)
+            ),
+        )
+
+        cur_el, _ = solar_position(
+            now_utc, self.system_config.latitude, self.system_config.longitude
+        )
+        q_sol_now, _ = compute_zone_solar_watts(
+            self.system_config,
+            now_utc,
+            cur_cloud,
+            cur_cond,
+            telemetry.shutter_closures,
+            is_future_forecast=False,
+            current_sun_elevation_deg=cur_el,
+            solar_multipliers=self.observer.solar_mult,
+        )
+        q_int_now = self._read_internal_gains()
+
+        estimates_list = self.observer.predict_and_update(
+            dt_s, telemetry, q_sol_now, q_int_now
+        )
+        estimates = {e.zone_id: e for e in estimates_list}
+
+        decision = self.optimizer.decide(
+            self.system_config,
+            self.observer,
+            telemetry,
+            forecast_steps,
+            valve_open,
+            self.last_valve_change_ts,
+            now_ts,
+            season_mode=self.season_mode,
+            luxtronik_write_history=self.luxtronik_write_history,
+            q_int_now=q_int_now,
+        )
+
+        await self._apply_decision(decision, telemetry, now_ts)
+
+        self._tick_count += 1
+        if self._tick_count % 6 == 0:
+            await self.async_save_storage()
+
+        recent_writes = [
+            ts for ts in self.luxtronik_write_history if (now_ts - ts) < 86400.0
+        ]
+        self.luxtronik_write_history = recent_writes
+
+        return CoordinatorData(
+            estimates=estimates,
+            decision=decision,
+            telemetry=telemetry,
+            timestamp_utc=now_utc,
+            luxtronik_writes_today=len(recent_writes),
+        )
+
+    async def _apply_decision(
+        self, decision: ControlDecision, telemetry: TelemetrySnapshot, now_ts: float
+    ) -> None:
+        if self.shadow_mode:
+            _LOGGER.debug(
+                "Shadow mode active — recommended valves=%s reason=%s lux_nudge=%s",
+                decision.recommended_valves,
+                decision.reason,
+                decision.recommended_luxtronik_offset_k,
+            )
+            return
+
+        # Actuate physical relays atomically per zone
+        for z in self.system_config.zones:
+            want_open = bool(decision.recommended_valves.get(z.id, False))
+            want_switch_on = want_open if z.normally_closed else (not want_open)
+            target_state = "on" if want_switch_on else "off"
+            service = "turn_on" if want_switch_on else "turn_off"
+
+            changed = False
+            for eid in z.valve_entities:
+                cur_state = self.hass.states.get(eid)
+                if cur_state is None or str(cur_state.state).lower() != target_state:
+                    await self.hass.services.async_call(
+                        "switch", service, {"entity_id": eid}, blocking=True
+                    )
+                    changed = True
+            if changed:
+                self.last_valve_change_ts[z.id] = now_ts
+
+        # Optional bounded Luxtronik nudge
+        corr_entity = self.entry.data.get(CONF_LUXTRONIK_CORRECTION_ENTITY)
+        if (
+            self.luxtronik_nudge_enabled
+            and corr_entity
+            and decision.recommended_luxtronik_offset_k is not None
+        ):
+            await self.hass.services.async_call(
+                "number",
+                "set_value",
+                {
+                    "entity_id": corr_entity,
+                    "value": decision.recommended_luxtronik_offset_k,
+                },
+                blocking=True,
+            )
+            self.luxtronik_write_history.append(now_ts)
+
+    async def async_set_zone_target(
+        self, zone_id: str, temp_c: float, mode: str | None = None
+    ) -> None:
+        active_mode = mode or self.zone_hvac_modes.get(zone_id, "heat")
+        if active_mode == "cool":
+            self.zone_targets_cool[zone_id] = float(temp_c)
+        else:
+            self.zone_targets_heat[zone_id] = float(temp_c)
+        self._apply_runtime_zone_overrides()
+        await self.async_save_storage()
+        await self.async_request_refresh()
+
+    async def async_set_zone_hvac_mode(self, zone_id: str, hvac_mode: str) -> None:
+        self.zone_hvac_modes[zone_id] = str(hvac_mode)
+        self._apply_runtime_zone_overrides()
+        await self.async_save_storage()
+        await self.async_request_refresh()

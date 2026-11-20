@@ -1,0 +1,248 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Hydronic Coupled MPC Hub",
+        "description": "Configure your heat pump telemetry and weather forecast entity.",
+        "data": {
+          "hub_name": "Hub Name",
+          "compressor_entity": "Heat Pump Compressor Binary Sensor",
+          "hp_status_entity": "Heat Pump Status Sensor",
+          "hp_heat_output_entity": "Heat Pump Thermal Output Sensor",
+          "flow_in_entity": "Supply (Flow-In) Temperature Sensor",
+          "flow_out_entity": "Return (Flow-Out) Temperature Sensor",
+          "outdoor_temp_entity": "Outdoor Temperature Sensor",
+          "luxtronik_correction_entity": "Luxtronik Target Correction Number (Optional)",
+          "cooling_active_entity": "Passive Cooling Active Entity (Optional)",
+          "weather_entity": "Weather Forecast Entity",
+          "always_on_weight": "Always-On Loops Hydraulic Weight",
+          "nominal_hp_power_w": "Nominal Heat Pump Output (W)"
+        }
+      },
+      "add_zone": {
+        "title": "Add Controlled Zone",
+        "description": "Configure a controlled UFH zone, its sensors, and its actuator relays.",
+        "data": {
+          "name": "Zone Name",
+          "temp_entity": "Room Temperature Sensor",
+          "humidity_entity": "Room Humidity Sensor (Optional)",
+          "valve_entities": "Actuator Relay Switches",
+          "normally_closed": "Normally Closed (ON = Open)",
+          "hydraulic_weight": "Hydraulic Loop Weight",
+          "pass_through_weight": "Pass-Through Pipe Weight (e.g. pipes under floor)",
+          "thermal_mass": "Thermal Mass Preset",
+          "target_heat_c": "Default Heating Target (°C)",
+          "target_cool_c": "Default Cooling Target (°C)",
+          "cooling_priority_offset_c": "Cooling Priority Offset (°C)",
+          "add_another": "Add another zone after saving"
+        }
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Hydronic Coupled MPC Options",
+        "menu_options": {
+          "manage_zones": "Manage Zones",
+          "manage_windows": "Manage Windows & Shutters",
+          "manage_gains": "Manage Internal Heat Gains",
+          "manage_couplings": "Manage Inter-Room Couplings",
+          "tuning": "Optimizer & Safety Tuning"
+        }
+      },
+      "manage_zones": {
+        "title": "Manage Zones",
+        "menu_options": {
+          "zone_add": "Add Zone",
+          "zone_edit": "Edit Zone",
+          "zone_remove": "Remove Zone",
+          "init": "Back"
+        }
+      },
+      "zone_add": {
+        "title": "Add Zone",
+        "data": {
+          "name": "Zone Name",
+          "temp_entity": "Room Temperature Sensor",
+          "humidity_entity": "Room Humidity Sensor (Optional)",
+          "valve_entities": "Actuator Relay Switches",
+          "normally_closed": "Normally Closed (ON = Open)",
+          "hydraulic_weight": "Hydraulic Loop Weight",
+          "pass_through_weight": "Pass-Through Pipe Weight",
+          "thermal_mass": "Thermal Mass Preset",
+          "target_heat_c": "Default Heating Target (°C)",
+          "target_cool_c": "Default Cooling Target (°C)",
+          "cooling_priority_offset_c": "Cooling Priority Offset (°C)"
+        }
+      },
+      "zone_edit": {
+        "title": "Select Zone to Edit",
+        "data": {
+          "target_id": "Zone"
+        }
+      },
+      "zone_edit_form": {
+        "title": "Edit Zone",
+        "data": {
+          "name": "Zone Name",
+          "temp_entity": "Room Temperature Sensor",
+          "humidity_entity": "Room Humidity Sensor (Optional)",
+          "valve_entities": "Actuator Relay Switches",
+          "normally_closed": "Normally Closed (ON = Open)",
+          "hydraulic_weight": "Hydraulic Loop Weight",
+          "pass_through_weight": "Pass-Through Pipe Weight",
+          "thermal_mass": "Thermal Mass Preset",
+          "target_heat_c": "Default Heating Target (°C)",
+          "target_cool_c": "Default Cooling Target (°C)",
+          "cooling_priority_offset_c": "Cooling Priority Offset (°C)"
+        }
+      },
+      "zone_remove": {
+        "title": "Remove Zone",
+        "data": {
+          "target_id": "Zone"
+        }
+      },
+      "manage_windows": {
+        "title": "Manage Windows & Shutters",
+        "menu_options": {
+          "window_add": "Add Window",
+          "window_edit": "Edit Window",
+          "window_remove": "Remove Window",
+          "init": "Back"
+        }
+      },
+      "window_add": {
+        "title": "Add Window",
+        "data": {
+          "name": "Window Name",
+          "zone_id": "Zone",
+          "height_cm": "Height (cm)",
+          "width_cm": "Width (cm)",
+          "azimuth_deg": "Azimuth (°; 0=N, 90=E, 180=S, 270=W)",
+          "tilt_deg": "Tilt (°; 90=Vertical, 35=Roof)",
+          "shgc": "Solar Heat Gain Coefficient (SHGC)",
+          "shading_factor": "Fixed Shading Factor (0-1)",
+          "overhang_cutoff_deg": "Overhang Sun Elevation Cutoff (°, 90 = none)",
+          "shutter_entity": "Shutter Cover Entity (Optional)",
+          "shutter_attenuation": "Shutter Solar Attenuation (0-1)",
+          "daytime_expected_closure": "Daytime Expected Closure (0-1)"
+        }
+      },
+      "window_edit": {
+        "title": "Select Window to Edit",
+        "data": {
+          "target_id": "Window"
+        }
+      },
+      "window_edit_form": {
+        "title": "Edit Window",
+        "data": {
+          "name": "Window Name",
+          "zone_id": "Zone",
+          "height_cm": "Height (cm)",
+          "width_cm": "Width (cm)",
+          "azimuth_deg": "Azimuth (°; 0=N, 90=E, 180=S, 270=W)",
+          "tilt_deg": "Tilt (°; 90=Vertical, 35=Roof)",
+          "shgc": "Solar Heat Gain Coefficient (SHGC)",
+          "shading_factor": "Fixed Shading Factor (0-1)",
+          "overhang_cutoff_deg": "Overhang Sun Elevation Cutoff (°, 90 = none)",
+          "shutter_entity": "Shutter Cover Entity (Optional)",
+          "shutter_attenuation": "Shutter Solar Attenuation (0-1)",
+          "daytime_expected_closure": "Daytime Expected Closure (0-1)"
+        }
+      },
+      "window_remove": {
+        "title": "Remove Window",
+        "data": {
+          "target_id": "Window"
+        }
+      },
+      "manage_gains": {
+        "title": "Manage Internal Heat Gains",
+        "menu_options": {
+          "gain_add": "Add Heat Gain",
+          "gain_edit": "Edit Heat Gain",
+          "gain_remove": "Remove Heat Gain",
+          "init": "Back"
+        }
+      },
+      "gain_add": {
+        "title": "Add Heat Gain",
+        "data": {
+          "name": "Gain Name",
+          "zone_id": "Primary Zone",
+          "entity_id": "Power or State Entity",
+          "gain_type": "Gain Type",
+          "efficiency": "Thermal Efficiency Factor",
+          "fixed_watts": "Fixed Watts (for state_step)",
+          "active_states": "Active States (comma-separated)",
+          "secondary_zone_id": "Secondary Bleed Zone (Optional)",
+          "secondary_fraction": "Secondary Zone Bleed Fraction (0-1)"
+        }
+      },
+      "gain_edit": {
+        "title": "Select Gain to Edit",
+        "data": {
+          "target_id": "Internal Gain"
+        }
+      },
+      "gain_edit_form": {
+        "title": "Edit Heat Gain",
+        "data": {
+          "name": "Gain Name",
+          "zone_id": "Primary Zone",
+          "entity_id": "Power or State Entity",
+          "gain_type": "Gain Type",
+          "efficiency": "Thermal Efficiency Factor",
+          "fixed_watts": "Fixed Watts (for state_step)",
+          "active_states": "Active States (comma-separated)",
+          "secondary_zone_id": "Secondary Bleed Zone (Optional)",
+          "secondary_fraction": "Secondary Zone Bleed Fraction (0-1)"
+        }
+      },
+      "gain_remove": {
+        "title": "Remove Heat Gain",
+        "data": {
+          "target_id": "Internal Gain"
+        }
+      },
+      "manage_couplings": {
+        "title": "Manage Inter-Room Couplings",
+        "menu_options": {
+          "coupling_add": "Add Coupling",
+          "coupling_remove": "Remove Coupling",
+          "init": "Back"
+        }
+      },
+      "coupling_add": {
+        "title": "Add Inter-Room Coupling",
+        "data": {
+          "zone_a": "Zone A",
+          "zone_b": "Zone B",
+          "conductance_wk": "Thermal Conductance (W/K)"
+        }
+      },
+      "coupling_remove": {
+        "title": "Remove Inter-Room Coupling",
+        "data": {
+          "target_id": "Coupling"
+        }
+      },
+      "tuning": {
+        "title": "Optimizer & Safety Tuning",
+        "data": {
+          "always_on_weight": "Always-On Loops Hydraulic Weight",
+          "nominal_hp_power_w": "Nominal Heat Pump Output (W)",
+          "cold_keep_open_bonus": "Cold/Cloudy Keep-Open Bonus",
+          "min_active_flow_weight": "Minimum Active Controlled Flow Weight",
+          "min_dwell_minutes": "Minimum Valve Dwell Time (minutes)",
+          "dew_point_guard_enabled": "Enable Emergency Dew-Point Valve Shutoff",
+          "dew_point_margin_c": "Cooling Dew-Point Safety Margin (°C)",
+          "max_luxtronik_writes_per_day": "Max Luxtronik Writes per 24h"
+        }
+      }
+    }
+  }
+}

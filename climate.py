@@ -1,0 +1,140 @@
+"""Climate entities (one per controlled UFH zone) for Hydronic Coupled MPC."""
+from __future__ import annotations
+
+from typing import Any
+
+from homeassistant.components.climate import (
+    ClimateEntity,
+    ClimateEntityFeature,
+    HVACAction,
+    HVACMode,
+)
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
+
+from .const import DOMAIN
+from .coordinator import HydronicMPCCoordinator
+from .engine.models import ZoneConfig
+
+
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+) -> None:
+    """Set up one climate entity per configured zone."""
+    coordinator: HydronicMPCCoordinator = entry.runtime_data
+    async_add_entities(
+        [HydronicZoneClimate(coordinator, entry, z) for z in coordinator.system_config.zones]
+    )
+
+
+class HydronicZoneClimate(CoordinatorEntity[HydronicMPCCoordinator], ClimateEntity):
+    """Coupled MPC thermostat representing a controlled UFH zone."""
+
+    _attr_has_entity_name = True
+    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_target_temperature_step = 0.1
+    _attr_min_temp = 15.0
+    _attr_max_temp = 28.0
+    _attr_hvac_modes = [HVACMode.HEAT, HVACMode.COOL, HVACMode.OFF]
+    _attr_supported_features = (
+        ClimateEntityFeature.TARGET_TEMPERATURE
+        | ClimateEntityFeature.TURN_ON
+        | ClimateEntityFeature.TURN_OFF
+    )
+
+    def __init__(
+        self,
+        coordinator: HydronicMPCCoordinator,
+        entry: ConfigEntry,
+        zone: ZoneConfig,
+    ) -> None:
+        super().__init__(coordinator)
+        self._entry = entry
+        self._zone_id = zone.id
+        self._attr_unique_id = f"{entry.entry_id}_{zone.id}_climate"
+        self._attr_name = zone.name
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, entry.entry_id)},
+            name=coordinator.hub_name,
+            manufacturer="Hydronic Coupled MPC",
+            model="Coupled 2-Node State-Space MPC",
+        )
+
+    @property
+    def hvac_mode(self) -> HVACMode:
+        mode = self.coordinator.zone_hvac_modes.get(self._zone_id, "heat")
+        if mode == "cool":
+            return HVACMode.COOL
+        if mode == "off":
+            return HVACMode.OFF
+        return HVACMode.HEAT
+
+    @property
+    def current_temperature(self) -> float | None:
+        data = self.coordinator.data
+        if not data:
+            return None
+        est = data.estimates.get(self._zone_id)
+        return round(est.t_air, 2) if est else None
+
+    @property
+    def target_temperature(self) -> float | None:
+        if self.hvac_mode == HVACMode.COOL:
+            return self.coordinator.zone_targets_cool.get(self._zone_id)
+        return self.coordinator.zone_targets_heat.get(self._zone_id)
+
+    @property
+    def hvac_action(self) -> HVACAction:
+        if self.hvac_mode == HVACMode.OFF:
+            return HVACAction.OFF
+        data = self.coordinator.data
+        if not data:
+            return HVACAction.IDLE
+        valve_rec = data.decision.recommended_valves.get(self._zone_id, False)
+        valve_actual = data.telemetry.valve_open.get(self._zone_id, False)
+        is_open = valve_rec if not self.coordinator.shadow_mode else valve_actual
+        if data.decision.season_mode == "cooling":
+            return HVACAction.COOLING if is_open else HVACAction.IDLE
+        if is_open and data.telemetry.compressor_on and data.telemetry.hp_status.lower() == "heating":
+            return HVACAction.HEATING
+        return HVACAction.IDLE
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        data = self.coordinator.data
+        if not data:
+            return {}
+        est = data.estimates.get(self._zone_id)
+        if not est:
+            return {}
+        return {
+            "operative_temperature": round(est.t_operative, 2),
+            "estimated_slab_temperature": round(est.t_slab, 2),
+            "disturbance_bias_w": round(est.d_bias_w, 1),
+            "solar_gain_w": round(est.solar_gain_w, 1),
+            "ufh_power_w": round(est.ufh_power_w, 1),
+            "internal_gain_w": round(est.internal_gain_w, 1),
+            "predicted_6h_peak_c": round(
+                data.decision.predicted_6h_peak_c.get(self._zone_id, est.t_air), 2
+            ),
+            "recommended_valve": data.decision.recommended_valves.get(self._zone_id, False),
+            "shadow_mode": self.coordinator.shadow_mode,
+            "dew_point_c": round(est.dew_point_c, 2) if est.dew_point_c is not None else None,
+            "dew_point_guard_active": data.decision.dew_point_locked.get(self._zone_id, False),
+            "sensor_healthy": est.sensor_healthy,
+        }
+
+    async def async_set_temperature(self, **kwargs: Any) -> None:
+        temp = kwargs.get(ATTR_TEMPERATURE)
+        if temp is not None:
+            mode = "cool" if self.hvac_mode == HVACMode.COOL else "heat"
+            await self.coordinator.async_set_zone_target(self._zone_id, float(temp), mode=mode)
+
+    async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
+        await self.coordinator.async_set_zone_hvac_mode(self._zone_id, hvac_mode.value)

@@ -1,0 +1,315 @@
+"""Dataclasses and serialization helpers for the Hydronic Coupled MPC engine."""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from typing import Any
+
+
+@dataclass
+class WindowConfig:
+    """Physical window specification for orientation-aware solar gain."""
+
+    id: str
+    zone_id: str
+    name: str
+    height_cm: float
+    width_cm: float
+    azimuth_deg: float  # 0=N, 90=E (115 rotated), 180=S (205), 270=W (295)
+    tilt_deg: float = 90.0  # 90=vertical, 35=attic roof window
+    shgc: float = 0.50
+    shading_factor: float = 1.0  # <1.0 for fixed external shading
+    overhang_cutoff_deg: float = 90.0  # Sun elevation above which overhang blocks direct beam (90 = none)
+    shutter_entity: str | None = None
+    shutter_attenuation: float = 0.88  # Fraction of solar gain blocked when shutter closed
+    daytime_expected_closure: float = 0.0  # Used at night when forecasting daytime sun
+
+    @property
+    def area_m2(self) -> float:
+        return max(0.0, (self.height_cm * self.width_cm) / 10000.0)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> WindowConfig:
+        return cls(
+            id=str(data["id"]),
+            zone_id=str(data["zone_id"]),
+            name=str(data["name"]),
+            height_cm=float(data["height_cm"]),
+            width_cm=float(data["width_cm"]),
+            azimuth_deg=float(data["azimuth_deg"]),
+            tilt_deg=float(data.get("tilt_deg", 90.0)),
+            shgc=float(data.get("shgc", 0.50)),
+            shading_factor=float(data.get("shading_factor", 1.0)),
+            overhang_cutoff_deg=float(data.get("overhang_cutoff_deg", 90.0)),
+            shutter_entity=data.get("shutter_entity") or None,
+            shutter_attenuation=float(data.get("shutter_attenuation", 0.88)),
+            daytime_expected_closure=float(data.get("daytime_expected_closure", 0.0)),
+        )
+
+
+@dataclass
+class GainConfig:
+    """Explicit internal heat gain mapping (power sensor or state step)."""
+
+    id: str
+    name: str
+    zone_id: str
+    entity_id: str
+    gain_type: str = "power_sensor"  # "power_sensor" | "state_step"
+    efficiency: float = 1.0
+    active_states: list[str] = field(
+        default_factory=lambda: ["on", "run", "running", "preheating", "heating"]
+    )
+    fixed_watts: float = 0.0
+    secondary_zone_id: str | None = None
+    secondary_fraction: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> GainConfig:
+        raw_states = data.get("active_states", ["on", "run", "running", "preheating", "heating"])
+        if isinstance(raw_states, str):
+            active_states = [s.strip() for s in raw_states.split(",") if s.strip()]
+        else:
+            active_states = [str(s).strip() for s in raw_states if str(s).strip()]
+        return cls(
+            id=str(data["id"]),
+            name=str(data["name"]),
+            zone_id=str(data["zone_id"]),
+            entity_id=str(data["entity_id"]),
+            gain_type=str(data.get("gain_type", "power_sensor")),
+            efficiency=float(data.get("efficiency", 1.0)),
+            active_states=active_states,
+            fixed_watts=float(data.get("fixed_watts", 0.0)),
+            secondary_zone_id=data.get("secondary_zone_id") or None,
+            secondary_fraction=float(data.get("secondary_fraction", 0.0)),
+        )
+
+
+@dataclass
+class CouplingConfig:
+    """Inter-room thermal conductance edge G_ij (W/K >= 0)."""
+
+    id: str
+    zone_a: str
+    zone_b: str
+    conductance_wk: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CouplingConfig:
+        return cls(
+            id=str(data["id"]),
+            zone_a=str(data["zone_a"]),
+            zone_b=str(data["zone_b"]),
+            conductance_wk=max(0.0, float(data["conductance_wk"])),
+        )
+
+
+@dataclass
+class ZoneConfig:
+    """Thermal and hydraulic parameters for one controlled UFH zone."""
+
+    id: str
+    name: str
+    temp_entity: str
+    valve_entities: list[str]
+    humidity_entity: str | None = None
+    normally_closed: bool = True
+    hydraulic_weight: float = 2.0
+    pass_through_weight: float = 0.0
+    c_slab_mj_k: float = 7.5
+    c_air_mj_k: float = 1.2
+    g_sa_wk: float = 190.0
+    u_out_wk: float = 15.0
+    base_gain_w: float = 30.0
+    operative_alpha: float = 0.72
+    target_heat_c: float = 21.5
+    target_cool_c: float = 23.5
+    cooling_priority_offset_c: float = 0.0
+    hvac_mode: str = "heat"  # "heat" | "cool" | "off"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ZoneConfig:
+        valves = data.get("valve_entities", [])
+        if isinstance(valves, str):
+            valves = [v.strip() for v in valves.split(",") if v.strip()]
+        return cls(
+            id=str(data["id"]),
+            name=str(data["name"]),
+            temp_entity=str(data["temp_entity"]),
+            valve_entities=[str(v) for v in valves],
+            humidity_entity=data.get("humidity_entity") or None,
+            normally_closed=bool(data.get("normally_closed", True)),
+            hydraulic_weight=max(0.05, float(data.get("hydraulic_weight", 2.0))),
+            pass_through_weight=max(0.0, float(data.get("pass_through_weight", 0.0))),
+            c_slab_mj_k=max(0.5, float(data.get("c_slab_mj_k", 7.5))),
+            c_air_mj_k=max(0.1, float(data.get("c_air_mj_k", 1.2))),
+            g_sa_wk=max(10.0, float(data.get("g_sa_wk", 190.0))),
+            u_out_wk=max(1.0, float(data.get("u_out_wk", 15.0))),
+            base_gain_w=float(data.get("base_gain_w", 30.0)),
+            operative_alpha=min(0.95, max(0.3, float(data.get("operative_alpha", 0.72)))),
+            target_heat_c=float(data.get("target_heat_c", 21.5)),
+            target_cool_c=float(data.get("target_cool_c", 23.5)),
+            cooling_priority_offset_c=float(data.get("cooling_priority_offset_c", 0.0)),
+            hvac_mode=str(data.get("hvac_mode", "heat")),
+        )
+
+
+@dataclass
+class TuningConfig:
+    """MPC cost weights, safety bounds, and hydraulic limits."""
+
+    always_on_weight: float = 6.0
+    nominal_hp_power_w: float = 10500.0
+    horizon_hours: int = 8
+    step_minutes: int = 30
+    overheat_weight: float = 4.0
+    underheat_weight: float = 1.0
+    deadband_c: float = 0.15
+    cold_keep_open_bonus: float = 0.22
+    cold_outdoor_thresh_c: float = 8.0
+    low_solar_thresh_wm2: float = 120.0
+    min_active_flow_weight: float = 4.5
+    min_flow_penalty: float = 0.80
+    min_dwell_minutes: int = 25
+    switch_penalty: float = 0.04
+    mid_cycle_close_penalty: float = 0.25
+    hard_overheat_c: float = 0.8
+    dew_point_guard_enabled: bool = False
+    dew_point_margin_c: float = 1.5
+    cool_solar_lead_c_per_kw: float = 0.4
+    max_luxtronik_writes_per_day: int = 4
+    luxtronik_cooldown_hours: float = 4.0
+    rh_comfort_coeff: float = 0.01
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> TuningConfig:
+        if not data:
+            return cls()
+        defaults = cls()
+        kwargs: dict[str, Any] = {}
+        for field_name, default_val in asdict(defaults).items():
+            raw = data.get(field_name, default_val)
+            if isinstance(default_val, bool):
+                kwargs[field_name] = bool(raw)
+            elif isinstance(default_val, int):
+                kwargs[field_name] = int(raw)
+            else:
+                kwargs[field_name] = float(raw)
+        return cls(**kwargs)
+
+
+@dataclass
+class SystemConfig:
+    """Complete topology and tuning specification."""
+
+    latitude: float
+    longitude: float
+    zones: list[ZoneConfig]
+    windows: list[WindowConfig] = field(default_factory=list)
+    gains: list[GainConfig] = field(default_factory=list)
+    couplings: list[CouplingConfig] = field(default_factory=list)
+    tuning: TuningConfig = field(default_factory=TuningConfig)
+
+    def zone_index(self) -> dict[str, int]:
+        return {z.id: idx for idx, z in enumerate(self.zones)}
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "latitude": self.latitude,
+            "longitude": self.longitude,
+            "zones": [z.to_dict() for z in self.zones],
+            "windows": [w.to_dict() for w in self.windows],
+            "gains": [g.to_dict() for g in self.gains],
+            "couplings": [c.to_dict() for c in self.couplings],
+            "tuning": self.tuning.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SystemConfig:
+        return cls(
+            latitude=float(data.get("latitude", 52.23)),
+            longitude=float(data.get("longitude", 21.01)),
+            zones=[ZoneConfig.from_dict(z) for z in data.get("zones", [])],
+            windows=[WindowConfig.from_dict(w) for w in data.get("windows", [])],
+            gains=[GainConfig.from_dict(g) for g in data.get("gains", [])],
+            couplings=[CouplingConfig.from_dict(c) for c in data.get("couplings", [])],
+            tuning=TuningConfig.from_dict(data.get("tuning")),
+        )
+
+
+@dataclass
+class TelemetrySnapshot:
+    """Instantaneous measurements read from Home Assistant."""
+
+    timestamp_utc: datetime
+    zone_temps: dict[str, float | None]
+    zone_humidities: dict[str, float | None]
+    valve_open: dict[str, bool]
+    compressor_on: bool
+    hp_status: str  # normalized lowercase: "heating", "hot_water", "cooling", "no_request", etc.
+    hp_heat_output_w: float | None
+    flow_in_temp: float | None
+    flow_out_temp: float | None
+    outdoor_temp: float
+    cooling_active: bool = False
+    shutter_closures: dict[str, float] = field(default_factory=dict)  # cover entity -> [0..1]
+    cloud_coverage_pct: float | None = None
+    weather_condition: str | None = None
+    luxtronik_offset_k: float | None = None
+
+
+@dataclass
+class ForecastStep:
+    """Single future weather step over the MPC horizon."""
+
+    timestamp_utc: datetime
+    outdoor_temp: float
+    cloud_coverage_pct: float | None = None
+    weather_condition: str | None = None
+
+
+@dataclass
+class ZoneEstimate:
+    """Observer state & diagnostic estimate for one zone."""
+
+    zone_id: str
+    t_air: float
+    t_slab: float
+    d_bias_w: float
+    t_operative: float
+    solar_gain_w: float
+    ufh_power_w: float
+    internal_gain_w: float
+    u_out_scale: float
+    solar_mult: float
+    dew_point_c: float | None = None
+    sensor_healthy: bool = True
+
+
+@dataclass
+class ControlDecision:
+    """Output of the centralized optimizer at one decision tick."""
+
+    season_mode: str  # "heating" | "cooling" | "off"
+    recommended_valves: dict[str, bool]
+    dew_point_locked: dict[str, bool]
+    predicted_6h_peak_c: dict[str, float]
+    active_flow_fraction: float
+    recommended_luxtronik_offset_k: float | None = None
+    reason: str = ""
+    solve_time_ms: float = 0.0

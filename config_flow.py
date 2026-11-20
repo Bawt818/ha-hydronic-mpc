@@ -1,0 +1,676 @@
+"""UI Config Flow and Options Flow for Hydronic Coupled MPC (HA 2026 compatible)."""
+from __future__ import annotations
+
+import copy
+import re
+from typing import Any
+
+import voluptuous as vol
+
+from homeassistant.config_entries import ConfigEntry, ConfigFlow, OptionsFlow
+from homeassistant.core import callback
+from homeassistant.helpers.selector import (
+    BooleanSelector,
+    EntitySelector,
+    EntitySelectorConfig,
+    NumberSelector,
+    NumberSelectorConfig,
+    NumberSelectorMode,
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
+    TextSelector,
+)
+
+from .const import (
+    CONF_COMPRESSOR_ENTITY,
+    CONF_COOLING_ACTIVE_ENTITY,
+    CONF_COUPLINGS,
+    CONF_FLOW_IN_ENTITY,
+    CONF_FLOW_OUT_ENTITY,
+    CONF_GAINS,
+    CONF_HP_HEAT_OUTPUT_ENTITY,
+    CONF_HP_STATUS_ENTITY,
+    CONF_HUB_NAME,
+    CONF_LUXTRONIK_CORRECTION_ENTITY,
+    CONF_OUTDOOR_TEMP_ENTITY,
+    CONF_TUNING,
+    CONF_WEATHER_ENTITY,
+    CONF_WINDOWS,
+    CONF_ZONES,
+    DEFAULT_ALWAYS_ON_WEIGHT,
+    DEFAULT_HUB_NAME,
+    DEFAULT_NOMINAL_HP_POWER_W,
+    DOMAIN,
+    THERMAL_MASS_PRESETS,
+)
+from .engine.models import TuningConfig
+
+
+def _slugify(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9_]+", "_", name.strip().lower()).strip("_")
+    return slug or "item"
+
+
+def _unique_id(base_name: str, existing_ids: set[str]) -> str:
+    base = _slugify(base_name)
+    cand = base
+    idx = 2
+    while cand in existing_ids:
+        cand = f"{base}_{idx}"
+        idx += 1
+    return cand
+
+
+def _opt_entity_key(key: str, value: str | None) -> vol.Optional:
+    if value:
+        return vol.Optional(key, description={"suggested_value": value})
+    return vol.Optional(key)
+
+
+def _req_entity_key(key: str, value: str | None) -> vol.Required:
+    if value:
+        return vol.Required(key, description={"suggested_value": value})
+    return vol.Required(key)
+
+
+def _zone_form_schema(defaults: dict[str, Any] | None = None, show_add_another: bool = False) -> vol.Schema:
+    d = defaults or {}
+    fields: dict[Any, Any] = {
+        vol.Required("name", default=d.get("name", "")): TextSelector(),
+        _req_entity_key("temp_entity", d.get("temp_entity")): EntitySelector(
+            EntitySelectorConfig(domain="sensor")
+        ),
+        _opt_entity_key("humidity_entity", d.get("humidity_entity")): EntitySelector(
+            EntitySelectorConfig(domain="sensor")
+        ),
+        vol.Required("valve_entities", default=d.get("valve_entities", [])): EntitySelector(
+            EntitySelectorConfig(domain="switch", multiple=True)
+        ),
+        vol.Required("normally_closed", default=d.get("normally_closed", True)): BooleanSelector(),
+        vol.Required(
+            "hydraulic_weight", default=float(d.get("hydraulic_weight", 2.0))
+        ): NumberSelector(NumberSelectorConfig(min=0.1, max=20.0, step=0.1, mode=NumberSelectorMode.BOX)),
+        vol.Required(
+            "pass_through_weight", default=float(d.get("pass_through_weight", 0.0))
+        ): NumberSelector(NumberSelectorConfig(min=0.0, max=5.0, step=0.05, mode=NumberSelectorMode.BOX)),
+        vol.Required("thermal_mass", default=d.get("thermal_mass", "medium")): SelectSelector(
+            SelectSelectorConfig(
+                options=["small", "medium", "large"],
+                mode=SelectSelectorMode.DROPDOWN,
+            )
+        ),
+        vol.Required(
+            "target_heat_c", default=float(d.get("target_heat_c", 21.5))
+        ): NumberSelector(NumberSelectorConfig(min=15.0, max=26.0, step=0.1, mode=NumberSelectorMode.BOX)),
+        vol.Required(
+            "target_cool_c", default=float(d.get("target_cool_c", 23.5))
+        ): NumberSelector(NumberSelectorConfig(min=20.0, max=28.0, step=0.1, mode=NumberSelectorMode.BOX)),
+        vol.Required(
+            "cooling_priority_offset_c", default=float(d.get("cooling_priority_offset_c", 0.0))
+        ): NumberSelector(NumberSelectorConfig(min=-2.0, max=2.0, step=0.1, mode=NumberSelectorMode.BOX)),
+    }
+    if show_add_another:
+        fields[vol.Required("add_another", default=False)] = BooleanSelector()
+    return vol.Schema(fields)
+
+
+def _zone_payload_from_input(zone_id: str, user_input: dict[str, Any], existing: dict[str, Any] | None = None) -> dict[str, Any]:
+    preset_key = user_input.get("thermal_mass", "medium")
+    preset = THERMAL_MASS_PRESETS.get(preset_key, THERMAL_MASS_PRESETS["medium"])
+    base = dict(existing or {})
+    base.update(
+        {
+            "id": zone_id,
+            "name": user_input["name"],
+            "temp_entity": user_input["temp_entity"],
+            "humidity_entity": user_input.get("humidity_entity") or None,
+            "valve_entities": list(user_input.get("valve_entities", [])),
+            "normally_closed": bool(user_input.get("normally_closed", True)),
+            "hydraulic_weight": float(user_input["hydraulic_weight"]),
+            "pass_through_weight": float(user_input.get("pass_through_weight", 0.0)),
+            "c_slab_mj_k": float(base.get("c_slab_mj_k", preset["c_slab_mj_k"])),
+            "c_air_mj_k": float(base.get("c_air_mj_k", preset["c_air_mj_k"])),
+            "g_sa_wk": float(base.get("g_sa_wk", preset["g_sa_wk"])),
+            "u_out_wk": float(base.get("u_out_wk", preset["u_out_wk"])),
+            "target_heat_c": float(user_input["target_heat_c"]),
+            "target_cool_c": float(user_input["target_cool_c"]),
+            "cooling_priority_offset_c": float(user_input.get("cooling_priority_offset_c", 0.0)),
+            "thermal_mass": preset_key,
+        }
+    )
+    return base
+
+
+class HydronicMPCConfigFlow(ConfigFlow, domain=DOMAIN):
+    """Handle initial setup of Hydronic Coupled MPC."""
+
+    VERSION = 1
+
+    def __init__(self) -> None:
+        self._hub_data: dict[str, Any] = {}
+        self._zones: list[dict[str, Any]] = []
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
+        return HydronicMPCOptionsFlow()
+
+    async def async_step_user(self, user_input: dict[str, Any] | None = None) -> Any:
+        if user_input is not None:
+            self._hub_data = dict(user_input)
+            return await self.async_step_add_zone()
+
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_HUB_NAME, default=DEFAULT_HUB_NAME): TextSelector(),
+                vol.Required(CONF_COMPRESSOR_ENTITY): EntitySelector(
+                    EntitySelectorConfig(domain="binary_sensor")
+                ),
+                vol.Required(CONF_HP_STATUS_ENTITY): EntitySelector(
+                    EntitySelectorConfig(domain="sensor")
+                ),
+                vol.Optional(CONF_HP_HEAT_OUTPUT_ENTITY): EntitySelector(
+                    EntitySelectorConfig(domain="sensor")
+                ),
+                vol.Optional(CONF_FLOW_IN_ENTITY): EntitySelector(
+                    EntitySelectorConfig(domain="sensor")
+                ),
+                vol.Optional(CONF_FLOW_OUT_ENTITY): EntitySelector(
+                    EntitySelectorConfig(domain="sensor")
+                ),
+                vol.Required(CONF_OUTDOOR_TEMP_ENTITY): EntitySelector(
+                    EntitySelectorConfig(domain="sensor")
+                ),
+                vol.Optional(CONF_LUXTRONIK_CORRECTION_ENTITY): EntitySelector(
+                    EntitySelectorConfig(domain="number")
+                ),
+                vol.Optional(CONF_COOLING_ACTIVE_ENTITY): EntitySelector(
+                    EntitySelectorConfig(domain=["binary_sensor", "sensor"])
+                ),
+                vol.Optional(CONF_WEATHER_ENTITY): EntitySelector(
+                    EntitySelectorConfig(domain="weather")
+                ),
+                vol.Required("always_on_weight", default=DEFAULT_ALWAYS_ON_WEIGHT): NumberSelector(
+                    NumberSelectorConfig(min=0.5, max=30.0, step=0.5, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required("nominal_hp_power_w", default=DEFAULT_NOMINAL_HP_POWER_W): NumberSelector(
+                    NumberSelectorConfig(min=2000.0, max=30000.0, step=100.0, mode=NumberSelectorMode.BOX)
+                ),
+            }
+        )
+        return self.async_show_form(step_id="user", data_schema=schema)
+
+    async def async_step_add_zone(self, user_input: dict[str, Any] | None = None) -> Any:
+        if user_input is not None:
+            existing_ids = {z["id"] for z in self._zones}
+            zid = _unique_id(user_input["name"], existing_ids)
+            self._zones.append(_zone_payload_from_input(zid, user_input))
+            if user_input.get("add_another"):
+                return await self.async_step_add_zone()
+
+            data = dict(self._hub_data)
+            data[CONF_ZONES] = self._zones
+            data[CONF_WINDOWS] = []
+            data[CONF_GAINS] = []
+            data[CONF_COUPLINGS] = []
+            data[CONF_TUNING] = TuningConfig(
+                always_on_weight=float(self._hub_data.get("always_on_weight", DEFAULT_ALWAYS_ON_WEIGHT)),
+                nominal_hp_power_w=float(self._hub_data.get("nominal_hp_power_w", DEFAULT_NOMINAL_HP_POWER_W)),
+            ).to_dict()
+            return self.async_create_entry(
+                title=self._hub_data.get(CONF_HUB_NAME, DEFAULT_HUB_NAME),
+                data=data,
+            )
+
+        return self.async_show_form(
+            step_id="add_zone",
+            data_schema=_zone_form_schema(show_add_another=True),
+        )
+
+
+class HydronicMPCOptionsFlow(OptionsFlow):
+    """Options flow for managing zones, windows, gains, couplings, and tuning."""
+
+    def _opts(self) -> dict[str, Any]:
+        merged = {
+            CONF_ZONES: copy.deepcopy(
+                self.config_entry.options.get(CONF_ZONES, self.config_entry.data.get(CONF_ZONES, []))
+            ),
+            CONF_WINDOWS: copy.deepcopy(
+                self.config_entry.options.get(CONF_WINDOWS, self.config_entry.data.get(CONF_WINDOWS, []))
+            ),
+            CONF_GAINS: copy.deepcopy(
+                self.config_entry.options.get(CONF_GAINS, self.config_entry.data.get(CONF_GAINS, []))
+            ),
+            CONF_COUPLINGS: copy.deepcopy(
+                self.config_entry.options.get(CONF_COUPLINGS, self.config_entry.data.get(CONF_COUPLINGS, []))
+            ),
+            CONF_TUNING: copy.deepcopy(
+                self.config_entry.options.get(CONF_TUNING, self.config_entry.data.get(CONF_TUNING, TuningConfig().to_dict()))
+            ),
+        }
+        return merged
+
+    def _zone_options(self, zones: list[dict[str, Any]]) -> list[dict[str, str]]:
+        return [{"value": z["id"], "label": z["name"]} for z in zones]
+
+    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> Any:
+        return self.async_show_menu(
+            step_id="init",
+            menu_options=[
+                "manage_zones",
+                "manage_windows",
+                "manage_gains",
+                "manage_couplings",
+                "tuning",
+            ],
+        )
+
+    # ---------------- ZONES ----------------
+    async def async_step_manage_zones(self, user_input: dict[str, Any] | None = None) -> Any:
+        return self.async_show_menu(
+            step_id="manage_zones",
+            menu_options=["zone_add", "zone_edit", "zone_remove", "init"],
+        )
+
+    async def async_step_zone_add(self, user_input: dict[str, Any] | None = None) -> Any:
+        if user_input is not None:
+            opts = self._opts()
+            zid = _unique_id(user_input["name"], {z["id"] for z in opts[CONF_ZONES]})
+            opts[CONF_ZONES].append(_zone_payload_from_input(zid, user_input))
+            return self.async_create_entry(title="", data=opts)
+        return self.async_show_form(step_id="zone_add", data_schema=_zone_form_schema())
+
+    async def async_step_zone_edit(self, user_input: dict[str, Any] | None = None) -> Any:
+        opts = self._opts()
+        zones = opts[CONF_ZONES]
+        if not zones:
+            return await self.async_step_manage_zones()
+        if user_input is not None:
+            self._selected_id = user_input["target_id"]
+            return await self.async_step_zone_edit_form()
+        schema = vol.Schema(
+            {
+                vol.Required("target_id"): SelectSelector(
+                    SelectSelectorConfig(options=self._zone_options(zones), mode=SelectSelectorMode.DROPDOWN)
+                )
+            }
+        )
+        return self.async_show_form(step_id="zone_edit", data_schema=schema)
+
+    async def async_step_zone_edit_form(self, user_input: dict[str, Any] | None = None) -> Any:
+        opts = self._opts()
+        idx = next((i for i, z in enumerate(opts[CONF_ZONES]) if z["id"] == self._selected_id), None)
+        if idx is None:
+            return await self.async_step_manage_zones()
+        cur = opts[CONF_ZONES][idx]
+        if user_input is not None:
+            opts[CONF_ZONES][idx] = _zone_payload_from_input(cur["id"], user_input, existing=cur)
+            return self.async_create_entry(title="", data=opts)
+        return self.async_show_form(step_id="zone_edit_form", data_schema=_zone_form_schema(cur))
+
+    async def async_step_zone_remove(self, user_input: dict[str, Any] | None = None) -> Any:
+        opts = self._opts()
+        zones = opts[CONF_ZONES]
+        if not zones:
+            return await self.async_step_manage_zones()
+        if user_input is not None:
+            rid = user_input["target_id"]
+            opts[CONF_ZONES] = [z for z in zones if z["id"] != rid]
+            opts[CONF_WINDOWS] = [w for w in opts[CONF_WINDOWS] if w["zone_id"] != rid]
+            opts[CONF_GAINS] = [g for g in opts[CONF_GAINS] if g["zone_id"] != rid]
+            opts[CONF_COUPLINGS] = [
+                c for c in opts[CONF_COUPLINGS] if c["zone_a"] != rid and c["zone_b"] != rid
+            ]
+            return self.async_create_entry(title="", data=opts)
+        schema = vol.Schema(
+            {
+                vol.Required("target_id"): SelectSelector(
+                    SelectSelectorConfig(options=self._zone_options(zones), mode=SelectSelectorMode.DROPDOWN)
+                )
+            }
+        )
+        return self.async_show_form(step_id="zone_remove", data_schema=schema)
+
+    # ---------------- WINDOWS ----------------
+    def _window_schema(self, zones: list[dict[str, Any]], d: dict[str, Any] | None = None) -> vol.Schema:
+        d = d or {}
+        return vol.Schema(
+            {
+                vol.Required("name", default=d.get("name", "")): TextSelector(),
+                vol.Required("zone_id", default=d.get("zone_id", zones[0]["id"])): SelectSelector(
+                    SelectSelectorConfig(options=self._zone_options(zones), mode=SelectSelectorMode.DROPDOWN)
+                ),
+                vol.Required("height_cm", default=float(d.get("height_cm", 120.0))): NumberSelector(
+                    NumberSelectorConfig(min=10, max=400, step=1, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required("width_cm", default=float(d.get("width_cm", 100.0))): NumberSelector(
+                    NumberSelectorConfig(min=10, max=500, step=1, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required("azimuth_deg", default=float(d.get("azimuth_deg", 205.0))): NumberSelector(
+                    NumberSelectorConfig(min=0, max=360, step=1, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required("tilt_deg", default=float(d.get("tilt_deg", 90.0))): NumberSelector(
+                    NumberSelectorConfig(min=0, max=90, step=1, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required("shgc", default=float(d.get("shgc", 0.50))): NumberSelector(
+                    NumberSelectorConfig(min=0.1, max=0.9, step=0.05, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required("shading_factor", default=float(d.get("shading_factor", 1.0))): NumberSelector(
+                    NumberSelectorConfig(min=0.1, max=1.0, step=0.05, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required("overhang_cutoff_deg", default=float(d.get("overhang_cutoff_deg", 90.0))): NumberSelector(
+                    NumberSelectorConfig(min=15, max=90, step=1, mode=NumberSelectorMode.BOX)
+                ),
+                _opt_entity_key("shutter_entity", d.get("shutter_entity")): EntitySelector(
+                    EntitySelectorConfig(domain="cover")
+                ),
+                vol.Required("shutter_attenuation", default=float(d.get("shutter_attenuation", 0.88))): NumberSelector(
+                    NumberSelectorConfig(min=0.0, max=1.0, step=0.02, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required("daytime_expected_closure", default=float(d.get("daytime_expected_closure", 0.0))): NumberSelector(
+                    NumberSelectorConfig(min=0.0, max=1.0, step=0.05, mode=NumberSelectorMode.BOX)
+                ),
+            }
+        )
+
+    async def async_step_manage_windows(self, user_input: dict[str, Any] | None = None) -> Any:
+        return self.async_show_menu(
+            step_id="manage_windows",
+            menu_options=["window_add", "window_edit", "window_remove", "init"],
+        )
+
+    async def async_step_window_add(self, user_input: dict[str, Any] | None = None) -> Any:
+        opts = self._opts()
+        if not opts[CONF_ZONES]:
+            return await self.async_step_init()
+        if user_input is not None:
+            wid = _unique_id(user_input["name"], {w["id"] for w in opts[CONF_WINDOWS]})
+            payload = dict(user_input)
+            payload["id"] = wid
+            payload["shutter_entity"] = payload.get("shutter_entity") or None
+            opts[CONF_WINDOWS].append(payload)
+            return self.async_create_entry(title="", data=opts)
+        return self.async_show_form(step_id="window_add", data_schema=self._window_schema(opts[CONF_ZONES]))
+
+    async def async_step_window_edit(self, user_input: dict[str, Any] | None = None) -> Any:
+        opts = self._opts()
+        wins = opts[CONF_WINDOWS]
+        if not wins:
+            return await self.async_step_manage_windows()
+        if user_input is not None:
+            self._selected_id = user_input["target_id"]
+            return await self.async_step_window_edit_form()
+        schema = vol.Schema(
+            {
+                vol.Required("target_id"): SelectSelector(
+                    SelectSelectorConfig(
+                        options=[{"value": w["id"], "label": w["name"]} for w in wins],
+                        mode=SelectSelectorMode.DROPDOWN,
+                    )
+                )
+            }
+        )
+        return self.async_show_form(step_id="window_edit", data_schema=schema)
+
+    async def async_step_window_edit_form(self, user_input: dict[str, Any] | None = None) -> Any:
+        opts = self._opts()
+        idx = next((i for i, w in enumerate(opts[CONF_WINDOWS]) if w["id"] == self._selected_id), None)
+        if idx is None:
+            return await self.async_step_manage_windows()
+        cur = opts[CONF_WINDOWS][idx]
+        if user_input is not None:
+            payload = dict(user_input)
+            payload["id"] = cur["id"]
+            payload["shutter_entity"] = payload.get("shutter_entity") or None
+            opts[CONF_WINDOWS][idx] = payload
+            return self.async_create_entry(title="", data=opts)
+        return self.async_show_form(
+            step_id="window_edit_form", data_schema=self._window_schema(opts[CONF_ZONES], cur)
+        )
+
+    async def async_step_window_remove(self, user_input: dict[str, Any] | None = None) -> Any:
+        opts = self._opts()
+        wins = opts[CONF_WINDOWS]
+        if not wins:
+            return await self.async_step_manage_windows()
+        if user_input is not None:
+            rid = user_input["target_id"]
+            opts[CONF_WINDOWS] = [w for w in wins if w["id"] != rid]
+            return self.async_create_entry(title="", data=opts)
+        schema = vol.Schema(
+            {
+                vol.Required("target_id"): SelectSelector(
+                    SelectSelectorConfig(
+                        options=[{"value": w["id"], "label": w["name"]} for w in wins],
+                        mode=SelectSelectorMode.DROPDOWN,
+                    )
+                )
+            }
+        )
+        return self.async_show_form(step_id="window_remove", data_schema=schema)
+
+    # ---------------- INTERNAL GAINS ----------------
+    def _gain_schema(self, zones: list[dict[str, Any]], d: dict[str, Any] | None = None) -> vol.Schema:
+        d = d or {}
+        states = d.get("active_states", ["on", "run", "running", "preheating", "heating"])
+        states_str = ", ".join(states) if isinstance(states, list) else str(states)
+        zone_opts_opt = [{"value": "", "label": "(None)"}] + self._zone_options(zones)
+        return vol.Schema(
+            {
+                vol.Required("name", default=d.get("name", "")): TextSelector(),
+                vol.Required("zone_id", default=d.get("zone_id", zones[0]["id"])): SelectSelector(
+                    SelectSelectorConfig(options=self._zone_options(zones), mode=SelectSelectorMode.DROPDOWN)
+                ),
+                _req_entity_key("entity_id", d.get("entity_id")): EntitySelector(
+                    EntitySelectorConfig(domain=["sensor", "binary_sensor", "switch"])
+                ),
+                vol.Required("gain_type", default=d.get("gain_type", "power_sensor")): SelectSelector(
+                    SelectSelectorConfig(
+                        options=["power_sensor", "state_step"],
+                        mode=SelectSelectorMode.DROPDOWN,
+                    )
+                ),
+                vol.Required("efficiency", default=float(d.get("efficiency", 1.0))): NumberSelector(
+                    NumberSelectorConfig(min=0.05, max=2.0, step=0.05, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required("fixed_watts", default=float(d.get("fixed_watts", 0.0))): NumberSelector(
+                    NumberSelectorConfig(min=0.0, max=15000.0, step=50.0, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Optional("active_states", default=states_str): TextSelector(),
+                vol.Optional("secondary_zone_id", default=d.get("secondary_zone_id") or ""): SelectSelector(
+                    SelectSelectorConfig(options=zone_opts_opt, mode=SelectSelectorMode.DROPDOWN)
+                ),
+                vol.Required("secondary_fraction", default=float(d.get("secondary_fraction", 0.0))): NumberSelector(
+                    NumberSelectorConfig(min=0.0, max=1.0, step=0.05, mode=NumberSelectorMode.BOX)
+                ),
+            }
+        )
+
+    async def async_step_manage_gains(self, user_input: dict[str, Any] | None = None) -> Any:
+        return self.async_show_menu(
+            step_id="manage_gains",
+            menu_options=["gain_add", "gain_edit", "gain_remove", "init"],
+        )
+
+    async def async_step_gain_add(self, user_input: dict[str, Any] | None = None) -> Any:
+        opts = self._opts()
+        if not opts[CONF_ZONES]:
+            return await self.async_step_init()
+        if user_input is not None:
+            gid = _unique_id(user_input["name"], {g["id"] for g in opts[CONF_GAINS]})
+            payload = dict(user_input)
+            payload["id"] = gid
+            payload["secondary_zone_id"] = payload.get("secondary_zone_id") or None
+            payload["active_states"] = [
+                s.strip() for s in str(payload.get("active_states", "")).split(",") if s.strip()
+            ]
+            opts[CONF_GAINS].append(payload)
+            return self.async_create_entry(title="", data=opts)
+        return self.async_show_form(step_id="gain_add", data_schema=self._gain_schema(opts[CONF_ZONES]))
+
+    async def async_step_gain_edit(self, user_input: dict[str, Any] | None = None) -> Any:
+        opts = self._opts()
+        gains = opts[CONF_GAINS]
+        if not gains:
+            return await self.async_step_manage_gains()
+        if user_input is not None:
+            self._selected_id = user_input["target_id"]
+            return await self.async_step_gain_edit_form()
+        schema = vol.Schema(
+            {
+                vol.Required("target_id"): SelectSelector(
+                    SelectSelectorConfig(
+                        options=[{"value": g["id"], "label": g["name"]} for g in gains],
+                        mode=SelectSelectorMode.DROPDOWN,
+                    )
+                )
+            }
+        )
+        return self.async_show_form(step_id="gain_edit", data_schema=schema)
+
+    async def async_step_gain_edit_form(self, user_input: dict[str, Any] | None = None) -> Any:
+        opts = self._opts()
+        idx = next((i for i, g in enumerate(opts[CONF_GAINS]) if g["id"] == self._selected_id), None)
+        if idx is None:
+            return await self.async_step_manage_gains()
+        cur = opts[CONF_GAINS][idx]
+        if user_input is not None:
+            payload = dict(user_input)
+            payload["id"] = cur["id"]
+            payload["secondary_zone_id"] = payload.get("secondary_zone_id") or None
+            payload["active_states"] = [
+                s.strip() for s in str(payload.get("active_states", "")).split(",") if s.strip()
+            ]
+            opts[CONF_GAINS][idx] = payload
+            return self.async_create_entry(title="", data=opts)
+        return self.async_show_form(
+            step_id="gain_edit_form", data_schema=self._gain_schema(opts[CONF_ZONES], cur)
+        )
+
+    async def async_step_gain_remove(self, user_input: dict[str, Any] | None = None) -> Any:
+        opts = self._opts()
+        gains = opts[CONF_GAINS]
+        if not gains:
+            return await self.async_step_manage_gains()
+        if user_input is not None:
+            rid = user_input["target_id"]
+            opts[CONF_GAINS] = [g for g in gains if g["id"] != rid]
+            return self.async_create_entry(title="", data=opts)
+        schema = vol.Schema(
+            {
+                vol.Required("target_id"): SelectSelector(
+                    SelectSelectorConfig(
+                        options=[{"value": g["id"], "label": g["name"]} for g in gains],
+                        mode=SelectSelectorMode.DROPDOWN,
+                    )
+                )
+            }
+        )
+        return self.async_show_form(step_id="gain_remove", data_schema=schema)
+
+    # ---------------- COUPLINGS ----------------
+    def _coupling_schema(self, zones: list[dict[str, Any]], d: dict[str, Any] | None = None) -> vol.Schema:
+        d = d or {}
+        second = zones[1]["id"] if len(zones) > 1 else zones[0]["id"]
+        return vol.Schema(
+            {
+                vol.Required("zone_a", default=d.get("zone_a", zones[0]["id"])): SelectSelector(
+                    SelectSelectorConfig(options=self._zone_options(zones), mode=SelectSelectorMode.DROPDOWN)
+                ),
+                vol.Required("zone_b", default=d.get("zone_b", second)): SelectSelector(
+                    SelectSelectorConfig(options=self._zone_options(zones), mode=SelectSelectorMode.DROPDOWN)
+                ),
+                vol.Required("conductance_wk", default=float(d.get("conductance_wk", 20.0))): NumberSelector(
+                    NumberSelectorConfig(min=0.0, max=200.0, step=1.0, mode=NumberSelectorMode.BOX)
+                ),
+            }
+        )
+
+    async def async_step_manage_couplings(self, user_input: dict[str, Any] | None = None) -> Any:
+        return self.async_show_menu(
+            step_id="manage_couplings",
+            menu_options=["coupling_add", "coupling_remove", "init"],
+        )
+
+    async def async_step_coupling_add(self, user_input: dict[str, Any] | None = None) -> Any:
+        opts = self._opts()
+        if len(opts[CONF_ZONES]) < 2:
+            return await self.async_step_init()
+        if user_input is not None:
+            cid = _unique_id(
+                f"{user_input['zone_a']}_{user_input['zone_b']}",
+                {c["id"] for c in opts[CONF_COUPLINGS]},
+            )
+            payload = dict(user_input)
+            payload["id"] = cid
+            opts[CONF_COUPLINGS].append(payload)
+            return self.async_create_entry(title="", data=opts)
+        return self.async_show_form(
+            step_id="coupling_add", data_schema=self._coupling_schema(opts[CONF_ZONES])
+        )
+
+    async def async_step_coupling_remove(self, user_input: dict[str, Any] | None = None) -> Any:
+        opts = self._opts()
+        couplings = opts[CONF_COUPLINGS]
+        if not couplings:
+            return await self.async_step_manage_couplings()
+        if user_input is not None:
+            rid = user_input["target_id"]
+            opts[CONF_COUPLINGS] = [c for c in couplings if c["id"] != rid]
+            return self.async_create_entry(title="", data=opts)
+        schema = vol.Schema(
+            {
+                vol.Required("target_id"): SelectSelector(
+                    SelectSelectorConfig(
+                        options=[
+                            {
+                                "value": c["id"],
+                                "label": f"{c['zone_a']} <-> {c['zone_b']} ({c['conductance_wk']} W/K)",
+                            }
+                            for c in couplings
+                        ],
+                        mode=SelectSelectorMode.DROPDOWN,
+                    )
+                )
+            }
+        )
+        return self.async_show_form(step_id="coupling_remove", data_schema=schema)
+
+    # ---------------- TUNING ----------------
+    async def async_step_tuning(self, user_input: dict[str, Any] | None = None) -> Any:
+        opts = self._opts()
+        t = TuningConfig.from_dict(opts.get(CONF_TUNING)).to_dict()
+        if user_input is not None:
+            t.update(user_input)
+            opts[CONF_TUNING] = t
+            return self.async_create_entry(title="", data=opts)
+
+        schema = vol.Schema(
+            {
+                vol.Required("always_on_weight", default=t["always_on_weight"]): NumberSelector(
+                    NumberSelectorConfig(min=0.5, max=30.0, step=0.5, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required("nominal_hp_power_w", default=t["nominal_hp_power_w"]): NumberSelector(
+                    NumberSelectorConfig(min=2000, max=30000, step=100, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required("cold_keep_open_bonus", default=t["cold_keep_open_bonus"]): NumberSelector(
+                    NumberSelectorConfig(min=0.0, max=2.0, step=0.02, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required("min_active_flow_weight", default=t["min_active_flow_weight"]): NumberSelector(
+                    NumberSelectorConfig(min=0.0, max=20.0, step=0.5, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required("min_dwell_minutes", default=t["min_dwell_minutes"]): NumberSelector(
+                    NumberSelectorConfig(min=5, max=120, step=5, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required("dew_point_guard_enabled", default=bool(t["dew_point_guard_enabled"])): BooleanSelector(),
+                vol.Required("dew_point_margin_c", default=t["dew_point_margin_c"]): NumberSelector(
+                    NumberSelectorConfig(min=0.5, max=5.0, step=0.1, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required("max_luxtronik_writes_per_day", default=t["max_luxtronik_writes_per_day"]): NumberSelector(
+                    NumberSelectorConfig(min=0, max=12, step=1, mode=NumberSelectorMode.BOX)
+                ),
+            }
+        )
+        return self.async_show_form(step_id="tuning", data_schema=schema)
