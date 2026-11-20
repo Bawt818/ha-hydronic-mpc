@@ -6,6 +6,7 @@ import logging
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
 
 from .const import DOMAIN, PLATFORMS
 from .coordinator import HydronicMPCCoordinator
@@ -23,6 +24,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     entry.runtime_data = coordinator
     coordinator.async_setup_listeners()
+
+    dev_reg = dr.async_get(hass)
+    hub_device = dev_reg.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, entry.entry_id)},
+        name=coordinator.hub_name,
+        manufacturer="Hydronic Coupled MPC",
+        model="Centralized MPC Hub",
+        entry_type=dr.DeviceEntryType.SERVICE,
+    )
+    coordinator.hub_device_id = hub_device.id
 
     await hass.config_entries.async_forward_entry_setups(entry, _HA_PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_reload_entry))

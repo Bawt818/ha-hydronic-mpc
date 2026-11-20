@@ -35,7 +35,7 @@ class HydronicZoneClimate(CoordinatorEntity[HydronicMPCCoordinator], ClimateEnti
     """Coupled MPC thermostat representing a controlled UFH zone."""
 
     _attr_has_entity_name = True
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_target_temperature_step = 0.1
     _attr_min_temp = 15.0
     _attr_max_temp = 28.0
@@ -69,7 +69,7 @@ class HydronicZoneClimate(CoordinatorEntity[HydronicMPCCoordinator], ClimateEnti
         return HVACMode.HEAT
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         data = self.coordinator.data
         if not data:
             return None
@@ -77,7 +77,7 @@ class HydronicZoneClimate(CoordinatorEntity[HydronicMPCCoordinator], ClimateEnti
         return round(est.t_air, 2) if est else None
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         if self.hvac_mode == HVACMode.COOL:
             return self.coordinator.zone_targets_cool.get(self._zone_id)
         return self.coordinator.zone_targets_heat.get(self._zone_id)

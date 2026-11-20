@@ -129,6 +129,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._shadow_last_change_ts: dict[str, float] = {}
         self._unsub_listeners: list[Callable[[], None]] = []
         self._debounce_handle: Any = None
+        self.hub_device_id: str | None = None
 
         self._store: Store[dict[str, Any]] = Store(
             hass, STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}_{entry.entry_id}"
@@ -146,13 +147,15 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
 
     def zone_device_info(self, zone: ZoneConfig) -> DeviceInfo:
         """Return child DeviceInfo for an individual zone thermostat and diagnostics."""
-        return DeviceInfo(
-            identifiers={(DOMAIN, f"{self.entry.entry_id}_{zone.id}")},
-            via_device=(DOMAIN, self.entry.entry_id),
-            name=f"MPC {zone.name}",
-            manufacturer="Hydronic Coupled MPC",
-            model="Coupled UFH Zone Thermostat",
-        )
+        info_kwargs: dict[str, Any] = {
+            "identifiers": {(DOMAIN, f"{self.entry.entry_id}_{zone.id}")},
+            "name": f"MPC {zone.name}",
+            "manufacturer": "Hydronic Coupled MPC",
+            "model": "Coupled UFH Zone Thermostat",
+        }
+        if self.hub_device_id:
+            info_kwargs["via_device_id"] = self.hub_device_id
+        return DeviceInfo(**info_kwargs)
 
     def _hub_val(self, key: str, default: Any = None) -> Any:
         hub_opts = self.entry.options.get(CONF_HUB, {})
