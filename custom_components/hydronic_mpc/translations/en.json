@@ -270,6 +270,7 @@
           "min_active_flow_weight": "Minimum Active Controlled Flow Weight",
           "min_flow_penalty": "Minimum Active Flow Penalty",
           "min_dwell_minutes": "Minimum Valve Dwell Time (minutes)",
+          "switch_penalty": "Valve Switch Penalty",
           "mid_cycle_close_penalty": "Mid-Cycle Valve Close Penalty",
           "mid_cycle_open_penalty": "Mid-Cycle Valve Open Penalty",
           "dew_point_guard_enabled": "Enable Emergency Dew-Point Valve Shutoff",

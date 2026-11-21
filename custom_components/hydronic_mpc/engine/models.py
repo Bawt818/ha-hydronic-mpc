@@ -187,7 +187,7 @@ class TuningConfig:
     min_active_flow_weight: float = 4.5
     min_flow_penalty: float = 0.20
     min_dwell_minutes: int = 25
-    switch_penalty: float = 0.04
+    switch_penalty: float = 0.02
     mid_cycle_close_penalty: float = 0.25
     mid_cycle_open_penalty: float = 0.30
     hard_overheat_c: float = 0.8
