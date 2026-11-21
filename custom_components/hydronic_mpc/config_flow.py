@@ -31,12 +31,15 @@ from .const import (
     CONF_FLOW_IN_ENTITY,
     CONF_FLOW_OUT_ENTITY,
     CONF_GAINS,
+    CONF_GRID_EXPORT_ENTITY,
     CONF_HP_HEAT_OUTPUT_ENTITY,
     CONF_HP_STATUS_ENTITY,
     CONF_HUB,
     CONF_HUB_NAME,
     CONF_LUXTRONIK_CORRECTION_ENTITY,
     CONF_OUTDOOR_TEMP_ENTITY,
+    CONF_PV_FORECAST_ENTITIES,
+    CONF_PV_POWER_ENTITY,
     CONF_SOLAR_IRRADIANCE_ENTITY,
     CONF_TUNING,
     CONF_WEATHER_ENTITY,
@@ -127,6 +130,12 @@ def _zone_form_schema(defaults: dict[str, Any] | None = None, show_add_another: 
         vol.Required(
             "cooling_priority_offset_c", default=float(d.get("cooling_priority_offset_c", 0.0))
         ): NumberSelector(NumberSelectorConfig(min=-2.0, max=2.0, step=0.1, mode=NumberSelectorMode.BOX)),
+        vol.Required(
+            "night_setback_c", default=float(d.get("night_setback_c", 0.0))
+        ): NumberSelector(NumberSelectorConfig(min=0.0, max=3.0, step=0.1, mode=NumberSelectorMode.BOX)),
+        vol.Required(
+            "pv_precharge_max_c", default=float(d.get("pv_precharge_max_c", 0.35))
+        ): NumberSelector(NumberSelectorConfig(min=0.0, max=1.5, step=0.05, mode=NumberSelectorMode.BOX)),
     }
     if show_add_another:
         fields[vol.Required("add_another", default=False)] = BooleanSelector()
@@ -159,6 +168,8 @@ def _zone_payload_from_input(zone_id: str, user_input: dict[str, Any], existing:
             "target_heat_c": float(user_input["target_heat_c"]),
             "target_cool_c": float(user_input["target_cool_c"]),
             "cooling_priority_offset_c": float(user_input.get("cooling_priority_offset_c", 0.0)),
+            "night_setback_c": float(user_input.get("night_setback_c", 0.0)),
+            "pv_precharge_max_c": float(user_input.get("pv_precharge_max_c", 0.35)),
         }
     )
     base.pop("thermal_mass", None)
@@ -294,6 +305,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                 "manage_gains",
                 "manage_couplings",
                 "hub_settings",
+                "schedule_pv",
                 "tuning",
             ],
         )
@@ -314,12 +326,17 @@ class HydronicMPCOptionsFlow(OptionsFlow):
             CONF_WEATHER_ENTITY,
             CONF_CLOUD_COVERAGE_ENTITY,
             CONF_SOLAR_IRRADIANCE_ENTITY,
+            CONF_PV_POWER_ENTITY,
+            CONF_GRID_EXPORT_ENTITY,
         )
         if user_input is not None:
             cleaned = dict(user_input)
             for k in optional_entity_keys:
                 if not cleaned.get(k):
                     cleaned[k] = None
+            cleaned[CONF_PV_FORECAST_ENTITIES] = list(
+                cleaned.get(CONF_PV_FORECAST_ENTITIES) or []
+            )
             opts[CONF_HUB] = cleaned
             return self.async_create_entry(title="", data=opts)
 
@@ -361,6 +378,16 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                 _opt_entity_key(
                     CONF_SOLAR_IRRADIANCE_ENTITY, cur.get(CONF_SOLAR_IRRADIANCE_ENTITY)
                 ): EntitySelector(EntitySelectorConfig(domain="sensor")),
+                _opt_entity_key(
+                    CONF_PV_POWER_ENTITY, cur.get(CONF_PV_POWER_ENTITY)
+                ): EntitySelector(EntitySelectorConfig(domain="sensor")),
+                _opt_entity_key(
+                    CONF_GRID_EXPORT_ENTITY, cur.get(CONF_GRID_EXPORT_ENTITY)
+                ): EntitySelector(EntitySelectorConfig(domain="sensor")),
+                vol.Optional(
+                    CONF_PV_FORECAST_ENTITIES,
+                    default=list(cur.get(CONF_PV_FORECAST_ENTITIES) or []),
+                ): EntitySelector(EntitySelectorConfig(domain="sensor", multiple=True)),
             }
         )
         return self.async_show_form(step_id="hub_settings", data_schema=schema)
@@ -749,6 +776,49 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         )
         return self.async_show_form(step_id="coupling_remove", data_schema=schema)
 
+    # ---------------- SCHEDULE & PV ----------------
+    async def async_step_schedule_pv(self, user_input: dict[str, Any] | None = None) -> Any:
+        opts = self._opts()
+        t = TuningConfig.from_dict(opts.get(CONF_TUNING)).to_dict()
+        if user_input is not None:
+            t.update(user_input)
+            opts[CONF_TUNING] = t
+            return self.async_create_entry(title="", data=opts)
+
+        schema = vol.Schema(
+            {
+                vol.Required("evening_start_hour", default=t["evening_start_hour"]): NumberSelector(
+                    NumberSelectorConfig(min=12.0, max=23.0, step=0.25, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required("night_start_hour", default=t["night_start_hour"]): NumberSelector(
+                    NumberSelectorConfig(min=20.0, max=24.0, step=0.25, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required("morning_end_hour", default=t["morning_end_hour"]): NumberSelector(
+                    NumberSelectorConfig(min=5.0, max=12.0, step=0.25, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required(
+                    "solar_morning_forgiveness_c", default=t["solar_morning_forgiveness_c"]
+                ): NumberSelector(
+                    NumberSelectorConfig(min=0.0, max=1.0, step=0.05, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required("pv_installed_kwp", default=t["pv_installed_kwp"]): NumberSelector(
+                    NumberSelectorConfig(min=0.0, max=50.0, step=0.5, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required("pv_hp_elec_power_w", default=t["pv_hp_elec_power_w"]): NumberSelector(
+                    NumberSelectorConfig(min=500, max=6000, step=100, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required("pv_baseload_w", default=t["pv_baseload_w"]): NumberSelector(
+                    NumberSelectorConfig(min=0, max=3000, step=50, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required(
+                    "pv_self_consumption_bonus", default=t["pv_self_consumption_bonus"]
+                ): NumberSelector(
+                    NumberSelectorConfig(min=0.0, max=1.0, step=0.02, mode=NumberSelectorMode.BOX)
+                ),
+            }
+        )
+        return self.async_show_form(step_id="schedule_pv", data_schema=schema)
+
     # ---------------- TUNING ----------------
     async def async_step_tuning(self, user_input: dict[str, Any] | None = None) -> Any:
         opts = self._opts()
@@ -796,6 +866,16 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                 ),
                 vol.Required("luxtronik_cooldown_hours", default=t["luxtronik_cooldown_hours"]): NumberSelector(
                     NumberSelectorConfig(min=0.5, max=12.0, step=0.5, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required(
+                    "luxtronik_suppress_offset_k", default=t["luxtronik_suppress_offset_k"]
+                ): NumberSelector(
+                    NumberSelectorConfig(min=-3.0, max=0.0, step=0.1, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required(
+                    "luxtronik_boost_offset_k", default=t["luxtronik_boost_offset_k"]
+                ): NumberSelector(
+                    NumberSelectorConfig(min=0.0, max=3.0, step=0.1, mode=NumberSelectorMode.BOX)
                 ),
             }
         )

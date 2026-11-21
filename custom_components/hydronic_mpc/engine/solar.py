@@ -246,3 +246,35 @@ def compute_zone_solar_watts(
             out[zid] *= max(0.2, min(2.0, solar_multipliers.get(zid, 1.0)))
 
     return out, ghi_eff
+
+
+def estimate_pv_watts(
+    dt_utc: datetime,
+    lat_deg: float,
+    lon_deg: float,
+    cloud_coverage_pct: float | None,
+    condition: str | None,
+    installed_kwp: float,
+) -> float:
+    """Estimate composite PV array output (W) over a 33-deg E/S/W roof from sky conditions."""
+    if installed_kwp <= 0.0:
+        return 0.0
+    el_deg, az_deg = solar_position(dt_utc, lat_deg, lon_deg)
+    if el_deg <= 0.0:
+        return 0.0
+
+    dni_clr, dhi_clr, ghi_clr = clear_sky_irradiance(el_deg)
+    trans = cloud_transmittance(cloud_coverage_pct, condition)
+    dni = dni_clr * trans
+    dhi = (dhi_clr + 0.25 * (dni_clr - dni)) * max(0.25, trans)
+    ghi_eff = ghi_clr * trans
+    if ghi_eff <= 0.0:
+        return 0.0
+
+    poa_e = poa_irradiance(el_deg, az_deg, 33.0, 90.0, dni, dhi, ghi_eff)
+    poa_s = poa_irradiance(el_deg, az_deg, 33.0, 180.0, dni, dhi, ghi_eff)
+    poa_w = poa_irradiance(el_deg, az_deg, 33.0, 270.0, dni, dhi, ghi_eff)
+    poa_comp = 0.25 * poa_e + 0.50 * poa_s + 0.25 * poa_w
+
+    est_w = poa_comp * installed_kwp * 0.78
+    return max(0.0, min(installed_kwp * 950.0, est_w))

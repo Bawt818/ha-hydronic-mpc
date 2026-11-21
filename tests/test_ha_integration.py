@@ -45,9 +45,14 @@ def test_json_manifests_and_syntax():
         "manage_couplings",
         "coupling_add",
         "coupling_remove",
+        "hub_settings",
+        "schedule_pv",
         "tuning",
     ]:
         assert step_key in strings["options"]["step"]
+    assert "switch_penalty" in strings["options"]["step"]["tuning"]["data"]
+    assert "luxtronik_suppress_offset_k" in strings["options"]["step"]["tuning"]["data"]
+    assert "evening_start_hour" in strings["options"]["step"]["schedule_pv"]["data"]
 
     # Compile every Python file
     for py_file in COMP_DIR.rglob("*.py"):
@@ -62,6 +67,19 @@ def test_json_manifests_and_syntax():
     assert 'default=d.get("humidity_entity") or ""' not in cf_text
     assert 'default=d.get("temp_entity", "")' not in cf_text
     assert 'default=d.get("entity_id", "")' not in cf_text
+
+    # Verify HA 2026.11 ClimateEntity & DeviceInfo API (no deprecated names)
+    climate_text = (COMP_DIR / "climate.py").read_text()
+    assert "_attr_temperature_unit" not in climate_text
+    assert "def current_temperature(" not in climate_text
+    assert "def target_temperature(" not in climate_text
+    assert "_attr_native_temperature_unit" in climate_text
+    assert "def native_current_temperature(" in climate_text
+    assert "def native_target_temperature(" in climate_text
+
+    coord_text = (COMP_DIR / "coordinator.py").read_text()
+    assert "via_device=" not in coord_text
+    assert "via_device_id" in coord_text
 
 
 def _install_ha_mocks(monkeypatch_states: dict[str, tuple[str, dict]]):
@@ -194,6 +212,13 @@ def _install_ha_mocks(monkeypatch_states: dict[str, tuple[str, dict]]):
             self.devices[frozenset(identifiers)] = dev
             return dev
 
+        def async_get_or_create(self, *, config_entry_id, identifiers, **kwargs):
+            key = frozenset(identifiers)
+            if key not in self.devices:
+                dev_id = f"dev_{len(self.devices) + 1}_{config_entry_id}"
+                self.devices[key] = types.SimpleNamespace(id=dev_id, identifiers=set(identifiers))
+            return self.devices[key]
+
         def async_get_device(self, identifiers=None):
             if not identifiers:
                 return None
@@ -250,6 +275,7 @@ def _install_ha_mocks(monkeypatch_states: dict[str, tuple[str, dict]]):
     ha_ce.OptionsFlow = OptionsFlow
     ha_const.Platform = Platform
     ha_const.ATTR_TEMPERATURE = "temperature"
+    ha_const.EntityCategory = types.SimpleNamespace(DIAGNOSTIC="diagnostic")
     ha_const.PERCENTAGE = "%"
     ha_const.UnitOfPower = types.SimpleNamespace(WATT="W")
     ha_const.UnitOfTemperature = types.SimpleNamespace(CELSIUS="°C")
@@ -350,6 +376,7 @@ def test_coordinator_shadow_live_atomic_relays_and_unavailable():
         )
         coord = coord_mod.HydronicMPCCoordinator(hass, entry)
         assert coord.shadow_mode is True
+        assert coord.night_setback_enabled is False
         await coord.async_config_entry_first_refresh()
 
         # Shadow Mode must NEVER call switch.turn_on/off or number.set_value
@@ -357,8 +384,9 @@ def test_coordinator_shadow_live_atomic_relays_and_unavailable():
         assert switch_calls == []
         assert coord.data.estimates["bedroom"].t_air == coord.data.estimates["bedroom"].t_air
 
-        # Turn off Shadow Mode -> Live Mode must toggle all 3 Living relays atomically!
+        # Turn off Shadow Mode & toggle Night Setback ON -> Persistence round-trip
         coord.shadow_mode = False
+        coord.night_setback_enabled = True
         await coord.async_request_refresh()
         liv_calls = [
             c for c in hass.services.calls
@@ -374,6 +402,7 @@ def test_coordinator_shadow_live_atomic_relays_and_unavailable():
         coord2 = coord_mod.HydronicMPCCoordinator(hass, entry)
         await coord2.async_load_storage()
         assert coord2.shadow_mode is False
+        assert coord2.night_setback_enabled is True
         assert coord2.observer.t_air == coord.observer.t_air
 
     asyncio.run(_run())
@@ -423,6 +452,15 @@ def test_device_grouping_precision_and_zone_edit_recompute():
         await coord.async_config_entry_first_refresh()
         entry.runtime_data = coord
 
+        dev_reg = sys.modules["homeassistant.helpers.device_registry"].async_get(hass)
+        hub_id = (const_mod.DOMAIN, "entry_dev_test")
+        hub_dev = dev_reg.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={hub_id},
+            name=coord.hub_name,
+        )
+        coord.hub_device_id = hub_dev.id
+
         added = []
         await climate_mod.async_setup_entry(hass, entry, added.extend)
         await sensor_mod.async_setup_entry(hass, entry, added.extend)
@@ -431,14 +469,17 @@ def test_device_grouping_precision_and_zone_edit_recompute():
         await select_mod.async_setup_entry(hass, entry, added.extend)
 
         by_uid = {e._attr_unique_id: e for e in added}
-        hub_id = (const_mod.DOMAIN, "entry_dev_test")
         zone_id = (const_mod.DOMAIN, "entry_dev_test_living_room")
 
-        # Climate & zone diagnostics on zone child device with via_device -> hub
+        # Climate & zone diagnostics on zone child device with via_device_id -> hub
         clim = by_uid["entry_dev_test_living_room_climate"]
         assert clim._attr_device_info["identifiers"] == {zone_id}
-        assert clim._attr_device_info["via_device"] == hub_id
+        assert clim._attr_device_info["via_device_id"] == hub_dev.id
+        assert "via_device" not in clim._attr_device_info
         assert clim._attr_name is None
+        assert clim._attr_native_temperature_unit == "°C"
+        assert clim.native_current_temperature is not None
+        assert clim.native_target_temperature == 21.5
 
         slab = by_uid["entry_dev_test_living_room_slab_temp"]
         assert slab._attr_device_info["identifiers"] == {zone_id}
@@ -453,7 +494,16 @@ def test_device_grouping_precision_and_zone_edit_recompute():
         assert mae._attr_device_info["identifiers"] == {hub_id}
         assert mae._attr_suggested_display_precision == 2
         assert by_uid["entry_dev_test_shadow_mode"]._attr_device_info["identifiers"] == {hub_id}
+        assert by_uid["entry_dev_test_night_setback_enabled"]._attr_device_info["identifiers"] == {hub_id}
+        assert by_uid["entry_dev_test_night_setback_enabled"].is_on is False
         assert by_uid["entry_dev_test_season_mode"]._attr_device_info["identifiers"] == {hub_id}
+
+        sched_diag = by_uid["entry_dev_test_hub_schedule_pv_status"]
+        assert sched_diag._attr_device_info["identifiers"] == {hub_id}
+        assert sched_diag._attr_entity_category == "diagnostic"
+        assert sched_diag._attr_state_class is None
+        assert sched_diag.native_value == "disabled"
+        assert sched_diag.extra_state_attributes["night_setback_enabled"] is False
 
         # Area/finish thermal params always recompute when editing a zone
         existing_zone = {
@@ -505,5 +555,103 @@ def test_device_grouping_precision_and_zone_edit_recompute():
         assert res["data"]["zones"] == []
         assert "dev_uuid_lr" in dev_reg.removed
         assert dev.id in dev_reg.removed
+
+        # Weather diagnostic sensor is on Hub with DIAGNOSTIC category
+        w_diag = by_uid["entry_dev_test_hub_weather_forecast_status"]
+        assert w_diag._attr_device_info["identifiers"] == {hub_id}
+        assert w_diag._attr_entity_category == "diagnostic"
+        assert w_diag._attr_state_class is None
+        assert w_diag.native_value == "not_configured"
+        assert w_diag.extra_state_attributes["forecast_type"] == "none"
+
+    asyncio.run(_run())
+
+
+def test_weather_diagnostics_fallback_cloud_override_and_shadow_dwell():
+    states_map = {
+        "binary_sensor.comp": ("off", {}),
+        "sensor.hp_status": ("no_request", {}),
+        "sensor.t_out": ("2.0", {}),
+        "weather.custom": ("partlycloudy", {}),
+        "sensor.cloud_pct": ("35", {}),
+        "sensor.solar_wm2": ("420", {}),
+        "sensor.t_liv": ("21.4", {}),
+        "switch.liv_1": ("off", {}),
+    }
+
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        sensor_mod = importlib.import_module("custom_components.hydronic_mpc.sensor")
+
+        hass = HomeAssistant(states_map)
+
+        async def _custom_call(domain, service, data, blocking=False, return_response=False):
+            hass.services.calls.append((domain, service, dict(data)))
+            if domain == "weather" and service == "get_forecasts":
+                if data.get("type") == "hourly":
+                    return {data["entity_id"]: {"forecast": []}}
+                if data.get("type") == "daily":
+                    return {
+                        data["entity_id"]: {
+                            "forecast": [
+                                {
+                                    "datetime": "2026-11-20T12:00:00Z",
+                                    "temperature": 4.0,
+                                    "condition": "sunny",
+                                }
+                            ]
+                        }
+                    }
+            return {}
+
+        hass.services.async_call = _custom_call
+        entry = ConfigEntry(
+            "entry_weather_test",
+            {
+                "hub_name": "Hydronic Coupled MPC",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "outdoor_temp_entity": "sensor.t_out",
+                "weather_entity": "weather.custom",
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.t_liv",
+                        "valve_entities": ["switch.liv_1"],
+                        "normally_closed": True,
+                        "hydraulic_weight": 9.0,
+                        "target_heat_c": 22.5,
+                    }
+                ],
+            },
+            options={
+                "hub": {
+                    "cloud_coverage_entity": "sensor.cloud_pct",
+                    "solar_irradiance_entity": "sensor.solar_wm2",
+                }
+            },
+        )
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        await coord.async_config_entry_first_refresh()
+        entry.runtime_data = coord
+
+        w = coord.data.weather
+        assert w.status == "ok_daily"
+        assert w.forecast_type == "daily"
+        assert w.forecast_steps == 1
+        assert w.cloud_source == "override_entity"
+        assert w.current_cloud_pct == 35.0
+        assert w.solar_override_wm2 == 420.0
+        assert w.current_ghi_wm2 == 420.0
+
+        diag = sensor_mod.HubDiagnosticSensor(coord, entry, "weather_forecast_status")
+        assert diag.native_value == "ok_daily"
+        assert diag.extra_state_attributes["cloud_source"] == "override_entity"
+
+        # Shadow mode tracks its own simulated valve state & transition timestamps independently
+        assert coord._shadow_valves == {"living": True}
+        assert "living" in coord._shadow_last_change_ts
 
     asyncio.run(_run())

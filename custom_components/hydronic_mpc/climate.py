@@ -121,6 +121,9 @@ class HydronicZoneClimate(CoordinatorEntity[HydronicMPCCoordinator], ClimateEnti
             "dew_point_c": round(est.dew_point_c, 2) if est.dew_point_c is not None else None,
             "dew_point_guard_active": data.decision.dew_point_locked.get(self._zone_id, False),
             "sensor_healthy": est.sensor_healthy,
+            "schedule_phase": data.decision.schedule_phase,
+            "effective_lower_target_c": data.decision.effective_lower_target_c.get(self._zone_id),
+            "effective_upper_target_c": data.decision.effective_upper_target_c.get(self._zone_id),
         }
 
     async def async_set_temperature(self, **kwargs: Any) -> None:

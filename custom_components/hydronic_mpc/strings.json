@@ -38,6 +38,8 @@
           "target_heat_c": "Default Heating Target (°C)",
           "target_cool_c": "Default Cooling Target (°C)",
           "cooling_priority_offset_c": "Cooling Priority Offset (°C)",
+          "night_setback_c": "Allowed Night Setback (°C, 0 = hold 24h)",
+          "pv_precharge_max_c": "Max PV Pre-Charge Overheat Cap (°C, 0 = off)",
           "add_another": "Add another zone after saving"
         }
       }
@@ -53,12 +55,13 @@
           "manage_gains": "Manage Internal Heat Gains",
           "manage_couplings": "Manage Inter-Room Couplings",
           "hub_settings": "Hub & Weather Entities",
+          "schedule_pv": "Night Setback & PV Schedule",
           "tuning": "Optimizer & Safety Tuning"
         }
       },
       "hub_settings": {
         "title": "Hub & Weather Entities",
-        "description": "Update heat pump, outdoor, weather, or optional solar/cloud sensor overrides.",
+        "description": "Update heat pump, outdoor, weather, solar/cloud overrides, and PV telemetry.",
         "data": {
           "hub_name": "Hub Name",
           "compressor_entity": "Heat Pump Compressor Binary Sensor",
@@ -71,7 +74,10 @@
           "cooling_active_entity": "Passive Cooling Active Entity (Optional)",
           "weather_entity": "Weather Forecast Entity",
           "cloud_coverage_entity": "Cloud Coverage Sensor Override (%, Optional)",
-          "solar_irradiance_entity": "Solar Irradiance / Pyranometer Sensor Override (W/m², Optional)"
+          "solar_irradiance_entity": "Solar Irradiance / Pyranometer Sensor Override (W/m², Optional)",
+          "pv_power_entity": "Live Total PV Production Sensor (W/kW, Optional)",
+          "grid_export_entity": "Net Grid Export Power Sensor (W/kW, positive = exporting, Optional)",
+          "pv_forecast_entities": "PV Next-Hour Forecast Sensors (W/kWh, multi-select Optional)"
         }
       },
       "manage_zones": {
@@ -98,7 +104,9 @@
           "covered_floor_pct": "Floor Covered by Rugs/Beds (%)",
           "target_heat_c": "Default Heating Target (°C)",
           "target_cool_c": "Default Cooling Target (°C)",
-          "cooling_priority_offset_c": "Cooling Priority Offset (°C)"
+          "cooling_priority_offset_c": "Cooling Priority Offset (°C)",
+          "night_setback_c": "Allowed Night Setback (°C, 0 = hold 24h)",
+          "pv_precharge_max_c": "Max PV Pre-Charge Overheat Cap (°C, 0 = off)"
         }
       },
       "zone_edit": {
@@ -122,7 +130,9 @@
           "covered_floor_pct": "Floor Covered by Rugs/Beds (%)",
           "target_heat_c": "Default Heating Target (°C)",
           "target_cool_c": "Default Cooling Target (°C)",
-          "cooling_priority_offset_c": "Cooling Priority Offset (°C)"
+          "cooling_priority_offset_c": "Cooling Priority Offset (°C)",
+          "night_setback_c": "Allowed Night Setback (°C, 0 = hold 24h)",
+          "pv_precharge_max_c": "Max PV Pre-Charge Overheat Cap (°C, 0 = off)"
         }
       },
       "zone_remove": {
@@ -261,6 +271,20 @@
           "target_id": "Coupling"
         }
       },
+      "schedule_pv": {
+        "title": "Night Setback & PV Schedule",
+        "description": "Configure comfort window hours, morning solar tolerance, and PV self-consumption pre-charging.",
+        "data": {
+          "evening_start_hour": "Evening Comfort Start Hour (local, e.g. 17.5 = 17:30)",
+          "night_start_hour": "Night Coast-Down Start Hour (local, e.g. 23.5 = 23:30)",
+          "morning_end_hour": "Morning Transition Hour (local, e.g. 9.0 = 09:00)",
+          "solar_morning_forgiveness_c": "Morning Solar Night-Floor Forgiveness (°C)",
+          "pv_installed_kwp": "Installed PV Array Size for Clear-Sky Horizon Forecast (kWp, 0 = sensor only)",
+          "pv_hp_elec_power_w": "Heat Pump Nominal Electrical Draw (W)",
+          "pv_baseload_w": "Expected House Baseload subtracted from Total PV (W)",
+          "pv_self_consumption_bonus": "Daytime PV Pre-Charge Bonus Weight"
+        }
+      },
       "tuning": {
         "title": "Optimizer & Safety Tuning",
         "data": {
@@ -276,7 +300,9 @@
           "dew_point_guard_enabled": "Enable Emergency Dew-Point Valve Shutoff",
           "dew_point_margin_c": "Cooling Dew-Point Safety Margin (°C)",
           "max_luxtronik_writes_per_day": "Max Luxtronik Writes per 24h",
-          "luxtronik_cooldown_hours": "Luxtronik Write Cooldown (hours)"
+          "luxtronik_cooldown_hours": "Luxtronik Write Cooldown (hours)",
+          "luxtronik_suppress_offset_k": "Luxtronik Overheat Suppress Offset (K, e.g. -0.5)",
+          "luxtronik_boost_offset_k": "Luxtronik Underheat / PV Boost Offset (K, e.g. +0.5)"
         }
       }
     }

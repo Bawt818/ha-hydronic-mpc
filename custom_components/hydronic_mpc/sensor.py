@@ -44,6 +44,7 @@ async def async_setup_entry(
             HubDiagnosticSensor(coordinator, entry, "rolling_mae"),
             HubDiagnosticSensor(coordinator, entry, "luxtronik_writes_today"),
             HubDiagnosticSensor(coordinator, entry, "weather_forecast_status"),
+            HubDiagnosticSensor(coordinator, entry, "schedule_pv_status"),
         ]
     )
     async_add_entities(entities)
@@ -139,6 +140,10 @@ class HubDiagnosticSensor(CoordinatorEntity[HydronicMPCCoordinator], SensorEntit
             self._attr_name = "Weather Forecast Status"
             self._attr_state_class = None
             self._attr_entity_category = EntityCategory.DIAGNOSTIC
+        elif metric == "schedule_pv_status":
+            self._attr_name = "Schedule & PV Status"
+            self._attr_state_class = None
+            self._attr_entity_category = EntityCategory.DIAGNOSTIC
         else:
             self._attr_name = "Luxtronik Writes Last 24h"
 
@@ -153,14 +158,34 @@ class HubDiagnosticSensor(CoordinatorEntity[HydronicMPCCoordinator], SensorEntit
             return round(self.coordinator.observer.rolling_mae_c, 3)
         if self._metric == "weather_forecast_status":
             return data.weather.status
+        if self._metric == "schedule_pv_status":
+            if not self.coordinator.night_setback_enabled:
+                return "disabled"
+            return data.decision.schedule_phase
         return data.luxtronik_writes_today
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        if self._metric != "weather_forecast_status":
-            return {}
         data = self.coordinator.data
         if not data:
+            return {}
+        if self._metric == "schedule_pv_status":
+            tuning = self.coordinator.system_config.tuning
+            tel = data.telemetry
+            return {
+                "night_setback_enabled": self.coordinator.night_setback_enabled,
+                "pv_power_w": round(tel.pv_power_w, 1) if tel.pv_power_w is not None else None,
+                "grid_export_w": (
+                    round(tel.grid_export_w, 1) if tel.grid_export_w is not None else None
+                ),
+                "pv_surplus_w": round(data.decision.pv_surplus_w, 1),
+                "pv_forecast_peak_w": round(data.decision.pv_forecast_peak_w, 1),
+                "evening_start_hour": tuning.evening_start_hour,
+                "night_start_hour": tuning.night_start_hour,
+                "morning_end_hour": tuning.morning_end_hour,
+                "pv_installed_kwp": tuning.pv_installed_kwp,
+            }
+        if self._metric != "weather_forecast_status":
             return {}
         w = data.weather
         return {

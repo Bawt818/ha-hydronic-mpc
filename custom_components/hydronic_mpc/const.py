@@ -20,6 +20,9 @@ CONF_COOLING_ACTIVE_ENTITY = "cooling_active_entity"
 CONF_WEATHER_ENTITY = "weather_entity"
 CONF_CLOUD_COVERAGE_ENTITY = "cloud_coverage_entity"
 CONF_SOLAR_IRRADIANCE_ENTITY = "solar_irradiance_entity"
+CONF_PV_POWER_ENTITY = "pv_power_entity"
+CONF_GRID_EXPORT_ENTITY = "grid_export_entity"
+CONF_PV_FORECAST_ENTITIES = "pv_forecast_entities"
 CONF_HUB = "hub"
 
 # Topology collections stored in entry.data / entry.options

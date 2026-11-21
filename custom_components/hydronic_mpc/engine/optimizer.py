@@ -1,8 +1,10 @@
 """Centralized horizon MPC optimizer for heating & passive brine cooling."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import math
 import time
+from zoneinfo import ZoneInfo
 
 from .comfort import clamp, is_dew_point_safe, operative_temperature
 from .models import (
@@ -10,10 +12,61 @@ from .models import (
     ForecastStep,
     SystemConfig,
     TelemetrySnapshot,
+    TuningConfig,
 )
 from .observer import CoupledThermalObserver
-from .solar import compute_zone_solar_watts, solar_position
+from .solar import compute_zone_solar_watts, estimate_pv_watts, solar_position
 from .thermal import compute_ufh_power_w, step_thermal_model
+
+
+def _in_hour_range(h: float, start: float, end: float) -> bool:
+    """Return True if local hour h in [0, 24) falls in modular interval [start, end)."""
+    h_mod = h % 24.0
+    s_mod = start % 24.0
+    e_mod = end % 24.0
+    if abs(s_mod - e_mod) < 1e-6:
+        return False
+    if s_mod < e_mod:
+        return s_mod <= h_mod < e_mod
+    return h_mod >= s_mod or h_mod < e_mod
+
+
+def _schedule_phase(
+    h_local: float, evening_start: float, night_start: float, morning_end: float
+) -> str:
+    """Classify local hour into 'evening', 'night', or 'day'."""
+    if _in_hour_range(h_local, evening_start, night_start):
+        return "evening"
+    if _in_hour_range(h_local, night_start, morning_end):
+        return "night"
+    return "day"
+
+
+def _compute_pv_surplus_now(
+    telemetry: TelemetrySnapshot, tuning: TuningConfig
+) -> float:
+    """Estimate current available PV surplus for the heat pump (W)."""
+    if telemetry.grid_export_w is not None:
+        raw = telemetry.grid_export_w + (
+            tuning.pv_hp_elec_power_w if telemetry.compressor_on else 0.0
+        )
+        if telemetry.pv_power_w is not None:
+            raw = min(raw, max(0.0, telemetry.pv_power_w))
+        return max(0.0, raw)
+    if telemetry.pv_power_w is not None:
+        return max(0.0, telemetry.pv_power_w - tuning.pv_baseload_w)
+    if telemetry.pv_forecast_next_hour_w is not None:
+        return max(0.0, telemetry.pv_forecast_next_hour_w - tuning.pv_baseload_w)
+    return 0.0
+
+
+def _resolve_local_tz(local_tz_name: str | None) -> timezone | ZoneInfo:
+    if local_tz_name:
+        try:
+            return ZoneInfo(local_tz_name)
+        except Exception:
+            pass
+    return timezone.utc
 
 
 class HydronicMPCOptimizer:
@@ -37,26 +90,40 @@ class HydronicMPCOptimizer:
         telemetry: TelemetrySnapshot,
         forecast_steps: list[ForecastStep],
         q_int_now: dict[str, float],
-    ) -> tuple[list[float], list[list[float]], list[list[float]], float]:
-        """Precompute T_out[k], q_sol[k][i], q_int[k][i], and mean_ghi."""
-        n = len(config.zones)
-        step_min = max(10, config.tuning.step_minutes)
-        n_steps = max(2, int((config.tuning.horizon_hours * 60) // step_min))
+        local_tz_name: str | None = None,
+    ) -> tuple[
+        list[float],
+        list[list[float]],
+        list[list[float]],
+        float,
+        list[float],
+        list[float],
+    ]:
+        """Precompute T_out[k], q_sol[k][i], q_int[k][i], mean_ghi, local_hours, and pv_surplus_w."""
+        tuning = config.tuning
+        step_min = max(10, tuning.step_minutes)
+        n_steps = max(2, int((tuning.horizon_hours * 60) // step_min))
         dt_s = step_min * 60.0
+        local_tz = _resolve_local_tz(local_tz_name)
 
         cur_el, _ = solar_position(telemetry.timestamp_utc, config.latitude, config.longitude)
         t_out_h: list[float] = []
         q_sol_h: list[list[float]] = []
         q_int_h: list[list[float]] = []
         ghi_vals: list[float] = []
+        step_local_hours: list[float] = []
+        pv_phys_h: list[float] = []
 
         q_int_vec = [float(q_int_now.get(z.id, 0.0)) for z in config.zones]
+        base_tz = telemetry.timestamp_utc.tzinfo or timezone.utc
 
         for k in range(n_steps):
             step_ts_epoch = telemetry.timestamp_utc.timestamp() + (k + 0.5) * dt_s
-            step_dt = telemetry.timestamp_utc.fromtimestamp(
-                step_ts_epoch, tz=telemetry.timestamp_utc.tzinfo
-            )
+            step_dt = datetime.fromtimestamp(step_ts_epoch, tz=base_tz)
+            step_dt_local = step_dt.astimezone(local_tz)
+            h_local = step_dt_local.hour + step_dt_local.minute / 60.0 + step_dt_local.second / 3600.0
+            step_local_hours.append(h_local)
+
             # Match closest forecast step
             t_out = telemetry.outdoor_temp
             cloud = telemetry.cloud_coverage_pct
@@ -83,12 +150,50 @@ class HydronicMPCOptimizer:
             t_out_h.append(t_out)
             q_sol_h.append([q_sol_dict.get(z.id, 0.0) for z in config.zones])
             ghi_vals.append(ghi)
+            pv_phys_h.append(
+                estimate_pv_watts(
+                    step_dt,
+                    config.latitude,
+                    config.longitude,
+                    cloud,
+                    cond,
+                    tuning.pv_installed_kwp,
+                )
+            )
             # Decay instantaneous internal gains slowly (tau ~ 2h) over horizon
             int_decay = math.exp(-((k + 0.5) * dt_s) / 7200.0)
             q_int_h.append([v * int_decay for v in q_int_vec])
 
+        pv_surplus_h: list[float] = []
+        has_live_pv = (telemetry.grid_export_w is not None) or (telemetry.pv_power_w is not None)
+        fc_next = telemetry.pv_forecast_next_hour_w
+        if tuning.pv_installed_kwp > 0.0 and pv_phys_h[1] > 150.0 and fc_next is not None:
+            pv_scale = clamp(fc_next / pv_phys_h[1], 0.35, 1.8)
+        else:
+            pv_scale = 1.0
+
+        for k in range(n_steps):
+            if k == 0:
+                if has_live_pv:
+                    surplus_k = _compute_pv_surplus_now(telemetry, tuning)
+                elif fc_next is not None:
+                    surplus_k = max(0.0, fc_next - tuning.pv_baseload_w)
+                else:
+                    surplus_k = max(0.0, pv_phys_h[0] - tuning.pv_baseload_w)
+            elif k <= 2:
+                if fc_next is not None:
+                    surplus_k = max(0.0, fc_next - tuning.pv_baseload_w)
+                else:
+                    surplus_k = max(0.0, pv_phys_h[k] - tuning.pv_baseload_w)
+            else:
+                if tuning.pv_installed_kwp > 0.0:
+                    surplus_k = max(0.0, pv_phys_h[k] * pv_scale - tuning.pv_baseload_w)
+                else:
+                    surplus_k = 0.0
+            pv_surplus_h.append(surplus_k)
+
         mean_ghi = sum(ghi_vals) / len(ghi_vals) if ghi_vals else 0.0
-        return t_out_h, q_sol_h, q_int_h, mean_ghi
+        return t_out_h, q_sol_h, q_int_h, mean_ghi, step_local_hours, pv_surplus_h
 
     def _candidate_vectors(
         self, n: int, eligible: list[bool], fallback_vec: list[bool]
@@ -130,6 +235,8 @@ class HydronicMPCOptimizer:
         season_mode: str = "auto",
         luxtronik_write_history: list[float] | None = None,
         q_int_now: dict[str, float] | None = None,
+        schedule_enabled: bool = False,
+        local_tz_name: str | None = None,
     ) -> ControlDecision:
         t_start = time.perf_counter()
         n = len(config.zones)
@@ -147,8 +254,15 @@ class HydronicMPCOptimizer:
                 solve_time_ms=(time.perf_counter() - t_start) * 1000.0,
             )
 
-        t_out_h, q_sol_h, q_int_h, mean_ghi = self._build_horizon_inputs(
-            config, observer, telemetry, forecast_steps, q_int_map
+        t_out_h, q_sol_h, q_int_h, mean_ghi, step_local_hours, pv_surplus_h = (
+            self._build_horizon_inputs(
+                config,
+                observer,
+                telemetry,
+                forecast_steps,
+                q_int_map,
+                local_tz_name=local_tz_name,
+            )
         )
 
         if resolved == "cooling":
@@ -171,6 +285,9 @@ class HydronicMPCOptimizer:
             q_sol_h,
             q_int_h,
             mean_ghi,
+            step_local_hours,
+            pv_surplus_h,
+            schedule_enabled,
             current_valves,
             last_change_ts,
             now_ts,
@@ -255,6 +372,9 @@ class HydronicMPCOptimizer:
         q_sol_h: list[list[float]],
         q_int_h: list[list[float]],
         mean_ghi: float,
+        step_local_hours: list[float],
+        pv_surplus_h: list[float],
+        schedule_enabled: bool,
         current_valves: dict[str, bool],
         last_change_ts: dict[str, float],
         now_ts: float,
@@ -314,6 +434,89 @@ class HydronicMPCOptimizer:
             telemetry.heating_cycle_age_s is None or telemetry.heating_cycle_age_s >= 180.0
         )
 
+        # Precompute time-of-day comfort bounds & PV coverage per step
+        pv_cov_h = [
+            clamp(pv_surplus_h[k] / max(200.0, tuning.pv_hp_elec_power_w), 0.0, 1.0)
+            for k in range(n_steps)
+        ]
+        if schedule_enabled:
+            phase_h = [
+                _schedule_phase(
+                    step_local_hours[k],
+                    tuning.evening_start_hour,
+                    tuning.night_start_hour,
+                    tuning.morning_end_hour,
+                )
+                for k in range(n_steps)
+            ]
+        else:
+            phase_h = ["off"] * n_steps
+
+        low_h: list[list[float]] = []
+        high_h: list[list[float]] = []
+        hrs_to_ev_h = [
+            (tuning.evening_start_hour % 24.0 - step_local_hours[k]) % 24.0
+            for k in range(n_steps)
+        ]
+        hrs_to_night_h = [
+            (tuning.night_start_hour % 24.0 - step_local_hours[k]) % 24.0
+            for k in range(n_steps)
+        ]
+
+        for k in range(n_steps):
+            row_low: list[float] = []
+            row_high: list[float] = []
+            look_end = min(n_steps, k + 1 + steps_6h)
+            max_pv_cov_ahead = max((pv_cov_h[m] for m in range(k + 1, look_end)), default=0.0)
+            for i, z in enumerate(config.zones):
+                if not schedule_enabled:
+                    row_low.append(z.target_heat_c - tuning.deadband_c)
+                    row_high.append(z.target_heat_c + tuning.deadband_c)
+                    continue
+
+                max_sol_ahead = max(
+                    (q_sol_h[m][i] for m in range(k + 1, look_end)),
+                    default=0.0,
+                )
+                sol_ref_w = max(500.0, z.u_out_wk * 45.0)
+                sol_forgive = max_sol_ahead / sol_ref_w
+                pv_forgive = clamp((max_pv_cov_ahead - 0.50) / 0.50, 0.0, 1.0)
+                forgive_frac = clamp(max(sol_forgive, pv_forgive), 0.0, 1.0)
+                forgive = tuning.solar_morning_forgiveness_c * forgive_frac
+
+                if z.night_setback_c <= 0.0:
+                    low_val = z.target_heat_c - tuning.deadband_c
+                    if phase_h[k] == "day" and pv_cov_h[k] > 0.25 and z.pv_precharge_max_c > 0.0:
+                        high_val = z.target_heat_c + max(
+                            tuning.deadband_c, z.pv_precharge_max_c * pv_cov_h[k]
+                        )
+                    else:
+                        high_val = z.target_heat_c + tuning.deadband_c
+                else:
+                    if phase_h[k] == "evening":
+                        low_val = z.target_heat_c - tuning.deadband_c
+                        high_val = z.target_heat_c + (
+                            min(tuning.deadband_c, 0.08)
+                            if hrs_to_night_h[k] <= 1.0
+                            else tuning.deadband_c
+                        )
+                    elif phase_h[k] == "night":
+                        low_val = z.target_heat_c - z.night_setback_c - forgive
+                        high_val = z.target_heat_c + min(tuning.deadband_c, 0.05)
+                    else:  # "day"
+                        low_val = z.target_heat_c - z.night_setback_c - 0.5 * forgive
+                        if pv_cov_h[k] > 0.25 and z.pv_precharge_max_c > 0.0:
+                            high_val = z.target_heat_c + max(
+                                tuning.deadband_c, z.pv_precharge_max_c * pv_cov_h[k]
+                            )
+                        else:
+                            high_val = z.target_heat_c + tuning.deadband_c
+
+                row_low.append(low_val)
+                row_high.append(high_val)
+            low_h.append(row_low)
+            high_h.append(row_high)
+
         cands = self._candidate_vectors(n, eligible, cur_vec)
 
         best_cost = float("inf")
@@ -337,7 +540,7 @@ class HydronicMPCOptimizer:
             for k in range(n_steps):
                 if k < commit_steps:
                     u_k = cand
-                else:
+                elif not schedule_enabled:
                     u_k = [
                         cand[i]
                         and (
@@ -352,6 +555,35 @@ class HydronicMPCOptimizer:
                         )
                         for i in range(n)
                     ]
+                else:
+                    u_k = []
+                    hrs_to_ev_k = hrs_to_ev_h[k]
+                    phase_k = phase_h[k]
+                    for i, z in enumerate(config.zones):
+                        if not eligible[i]:
+                            u_k.append(False)
+                            continue
+                        t_op_cur = operative_temperature(
+                            ta[i], ts[i], z.operative_alpha, rhs[i], tuning.rh_comfort_coeff
+                        )
+                        if phase_k == "night":
+                            u_k.append(t_op_cur < low_h[k][i] + 0.08)
+                        elif phase_k == "day":
+                            u_k.append(
+                                (t_op_cur < low_h[k][i])
+                                or (hrs_to_ev_k <= 3.5 and t_op_cur < z.target_heat_c)
+                                or (
+                                    cand[i]
+                                    and pv_cov_h[k] > 0.25
+                                    and z.pv_precharge_max_c > 0.0
+                                    and t_op_cur < high_h[k][i]
+                                )
+                            )
+                        else:  # "evening"
+                            u_k.append(
+                                (t_op_cur < low_h[k][i])
+                                or (cand[i] and t_op_cur < high_h[k][i])
+                            )
 
                 open_w_k = sum(z.hydraulic_weight for z, u in zip(config.zones, u_k) if u)
                 q_per_w = max(
@@ -419,24 +651,80 @@ class HydronicMPCOptimizer:
                     if k == n_steps - 1:
                         end_op[i] = t_op
 
-                    err = t_op - z.target_heat_c
-                    if err > tuning.deadband_c:
-                        cost += disc * (zone_weights[i] / total_zone_w) * tuning.overheat_weight * (
-                            (err - tuning.deadband_c) ** 2
+                    if t_op > high_h[k][i]:
+                        cost += (
+                            disc
+                            * (zone_weights[i] / total_zone_w)
+                            * tuning.overheat_weight
+                            * ((t_op - high_h[k][i]) ** 2)
                         )
-                    elif err < -tuning.deadband_c:
-                        cost += disc * (zone_weights[i] / total_zone_w) * tuning.underheat_weight * (
-                            (-err - tuning.deadband_c) ** 2
+                    elif t_op < low_h[k][i]:
+                        under_w = (
+                            tuning.underheat_weight * 2.5
+                            if (
+                                schedule_enabled
+                                and phase_h[k] == "night"
+                                and z.night_setback_c > 0.0
+                                and k < commit_steps + 2
+                            )
+                            else tuning.underheat_weight
                         )
+                        cost += (
+                            disc
+                            * (zone_weights[i] / total_zone_w)
+                            * under_w
+                            * ((low_h[k][i] - t_op) ** 2)
+                        )
+
+                if schedule_enabled:
+                    q_ctrl_k = sum(
+                        q_ufh[i]
+                        for i, z in enumerate(config.zones)
+                        if z.hvac_mode == "heat"
+                    )
+                    p_frac_k = q_ctrl_k / max(1000.0, tuning.nominal_hp_power_w)
+                    elec_price_k = 1.0 - 0.20 * pv_cov_h[k]
+                    cost += 0.04 * elec_price_k * p_frac_k
+                    if phase_h[k] == "day" and pv_cov_h[k] < 0.25 and hrs_to_ev_h[k] > 3.5:
+                        open_setback_w_k = sum(
+                            z.hydraulic_weight
+                            for i, (z, u) in enumerate(zip(config.zones, u_k))
+                            if u and z.night_setback_c > 0.0
+                        )
+                        cost += 0.012 * (open_setback_w_k / max_ctrl_w)
 
             # Cold & cloudy keep-open bonus for non-overheating zones
             if is_cold_cloudy:
                 non_overheat_open_w = sum(
                     z.hydraulic_weight
                     for i, (z, u) in enumerate(zip(config.zones, cand))
-                    if u and max(cur_ops[i], peaks[i]) <= z.target_heat_c + 0.20
+                    if u
+                    and max(cur_ops[i], peaks[i]) <= z.target_heat_c + 0.20
+                    and (
+                        not schedule_enabled
+                        or (
+                            phase_h[0] == "evening"
+                            and (z.night_setback_c <= 0.0 or hrs_to_night_h[0] > 1.5)
+                        )
+                        or (is_heating_now and z.night_setback_c <= 0.0)
+                    )
                 )
                 cost -= tuning.cold_keep_open_bonus * (non_overheat_open_w / max_ctrl_w)
+
+            # Daytime PV self-consumption pre-charge bonus within pre-charge cap
+            if schedule_enabled and phase_h[0] == "day" and pv_cov_h[0] > 0.25:
+                pv_eligible_open_w = sum(
+                    z.hydraulic_weight
+                    for i, (z, u) in enumerate(zip(config.zones, cand))
+                    if u
+                    and z.pv_precharge_max_c > 0.0
+                    and max(cur_ops[i], peaks[i]) <= z.target_heat_c + z.pv_precharge_max_c
+                )
+                cost -= (
+                    tuning.pv_self_consumption_bonus
+                    * pv_cov_h[0]
+                    * (pv_eligible_open_w / max_ctrl_w)
+                )
 
             # Minimum active flow penalty (prevent 1-2 loop solo short-cycling)
             open_ctrl_w = sum(z.hydraulic_weight for z, u in zip(config.zones, cand) if u)
@@ -453,7 +741,16 @@ class HydronicMPCOptimizer:
                     if (now_ts - last_change_ts.get(z.id, 0.0)) < dwell_s:
                         cost += 0.35
                     if is_heating_now and cur_vec[i] and not cand[i]:
-                        if max(cur_ops[i], peaks[i]) < z.target_heat_c + tuning.hard_overheat_c:
+                        allow_night_close = (
+                            schedule_enabled
+                            and z.night_setback_c > 0.0
+                            and phase_h[0] == "night"
+                            and cur_ops[i] >= z.target_heat_c
+                        )
+                        if (
+                            not allow_night_close
+                            and max(cur_ops[i], peaks[i]) < z.target_heat_c + tuning.hard_overheat_c
+                        ):
                             cost += tuning.mid_cycle_close_penalty
                     if is_heating_now and mid_cycle_mature and (not cur_vec[i]) and cand[i]:
                         if (
@@ -491,7 +788,28 @@ class HydronicMPCOptimizer:
             best_peaks,
             now_ts,
             luxtronik_write_history,
+            schedule_enabled=schedule_enabled,
+            phase_0=phase_h[0],
+            pv_cov_0=pv_cov_h[0],
+            final_valves=final_valves,
+            cur_ops=cur_ops,
         )
+
+        if not schedule_enabled:
+            schedule_phase = "off"
+        elif (
+            phase_h[0] == "day"
+            and pv_cov_h[0] > 0.25
+            and any(final_valves.get(z.id, False) and z.pv_precharge_max_c > 0.0 for z in config.zones)
+        ):
+            schedule_phase = "day_pv_precharge"
+        else:
+            schedule_phase = phase_h[0]
+
+        eff_low = {z.id: round(low_h[0][i], 2) for i, z in enumerate(config.zones)}
+        eff_high = {z.id: round(high_h[0][i], 2) for i, z in enumerate(config.zones)}
+        pv_surplus_now_w = pv_surplus_h[0] if pv_surplus_h else 0.0
+        pv_peak_w = max(pv_surplus_h) if pv_surplus_h else 0.0
 
         reason = "cold_cloudy_battery" if is_cold_cloudy else "mpc_horizon"
         return ControlDecision(
@@ -503,6 +821,11 @@ class HydronicMPCOptimizer:
             recommended_luxtronik_offset_k=rec_offset,
             reason=reason,
             solve_time_ms=(time.perf_counter() - t_start) * 1000.0,
+            schedule_phase=schedule_phase,
+            pv_surplus_w=round(pv_surplus_now_w, 1),
+            pv_forecast_peak_w=round(pv_peak_w, 1),
+            effective_lower_target_c=eff_low,
+            effective_upper_target_c=eff_high,
         )
 
     def _compute_luxtronik_nudge(
@@ -512,6 +835,11 @@ class HydronicMPCOptimizer:
         peaks_6h: list[float],
         now_ts: float,
         write_history: list[float],
+        schedule_enabled: bool = False,
+        phase_0: str = "off",
+        pv_cov_0: float = 0.0,
+        final_valves: dict[str, bool] | None = None,
+        cur_ops: list[float] | None = None,
     ) -> float | None:
         tuning = config.tuning
         recent = [ts for ts in write_history if (now_ts - ts) < 86400.0]
@@ -535,11 +863,37 @@ class HydronicMPCOptimizer:
 
         target_offset = 0.0
         if min_surplus > 0.45:
-            target_offset = -1.5
+            target_offset = tuning.luxtronik_suppress_offset_k
         elif mean_surplus < -0.40 and not telemetry.compressor_on:
-            target_offset = 1.0
+            target_offset = tuning.luxtronik_boost_offset_k
+        elif (
+            schedule_enabled
+            and phase_0 == "day"
+            and pv_cov_0 >= 0.70
+            and not telemetry.compressor_on
+            and final_valves is not None
+            and cur_ops is not None
+        ):
+            open_w = sum(
+                z.hydraulic_weight
+                for z in config.zones
+                if z.hvac_mode == "heat" and final_valves.get(z.id, False)
+            )
+            pv_zones = [
+                (z, (z.target_heat_c + z.pv_precharge_max_c) - cur_ops[i])
+                for i, z in enumerate(config.zones)
+                if z.hvac_mode == "heat"
+                and final_valves.get(z.id, False)
+                and z.pv_precharge_max_c > 0.0
+            ]
+            if open_w >= tuning.min_active_flow_weight and pv_zones:
+                mean_headroom = sum(z.hydraulic_weight * h for z, h in pv_zones) / max(
+                    0.1, sum(z.hydraulic_weight for z, _ in pv_zones)
+                )
+                if mean_headroom >= 0.25:
+                    target_offset = tuning.luxtronik_boost_offset_k
 
         cur_offset = telemetry.luxtronik_offset_k if telemetry.luxtronik_offset_k is not None else 0.0
-        if abs(target_offset - cur_offset) >= 1.0:
+        if abs(target_offset - cur_offset) >= 0.4:
             return target_offset
         return None

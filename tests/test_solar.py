@@ -14,6 +14,7 @@ from engine.solar import (  # noqa: E402
     clear_sky_irradiance,
     cloud_transmittance,
     compute_zone_solar_watts,
+    estimate_pv_watts,
     poa_irradiance,
     solar_position,
 )
@@ -94,4 +95,28 @@ def test_overhang_passes_winter_sun_blocks_high_summer_sun():
     i_oh_s = poa_irradiance(60.0, 205.0, 90.0, 205.0, dni_s, dhi_s, ghi_s, overhang_cutoff_deg=45.0)
     assert i_oh_s < i_no_oh_s * 0.45
     assert i_oh_s > dhi_s * 0.45
+
+
+def test_side_wall_azimuth_shading_blocks_morning_passes_afternoon():
+    dni, dhi, ghi = clear_sky_irradiance(25.0)
+    # 165 deg (east-of-south morning sun) is behind wall at az_min_deg=215 -> beam blocked
+    i_unshaded_morn = poa_irradiance(25.0, 165.0, 90.0, 205.0, dni, dhi, ghi)
+    i_shaded_morn = poa_irradiance(25.0, 165.0, 90.0, 205.0, dni, dhi, ghi, az_min_deg=215.0)
+    assert i_shaded_morn < i_unshaded_morn * 0.35
+
+    # 235 deg (west-of-south afternoon sun) clears wall -> full direct beam passes
+    i_unshaded_aft = poa_irradiance(25.0, 235.0, 90.0, 205.0, dni, dhi, ghi)
+    i_shaded_aft = poa_irradiance(25.0, 235.0, 90.0, 205.0, dni, dhi, ghi, az_min_deg=215.0)
+    assert abs(i_shaded_aft - i_unshaded_aft) < 1e-6
+
+
+def test_estimate_pv_watts_day_night_and_clouds():
+    noon_utc = datetime(2026, 11, 21, 10, 30, tzinfo=timezone.utc)
+    night_utc = datetime(2026, 11, 21, 22, 0, tzinfo=timezone.utc)
+    assert estimate_pv_watts(noon_utc, 51.82, 19.57, 0.0, "sunny", 0.0) == 0.0
+    assert estimate_pv_watts(night_utc, 51.82, 19.57, 0.0, "clear-night", 19.2) == 0.0
+    clear_w = estimate_pv_watts(noon_utc, 51.82, 19.57, 0.0, "sunny", 19.2)
+    cloudy_w = estimate_pv_watts(noon_utc, 51.82, 19.57, 100.0, "cloudy", 19.2)
+    assert clear_w > 4000.0
+    assert 0.0 < cloudy_w < clear_w * 0.45
 

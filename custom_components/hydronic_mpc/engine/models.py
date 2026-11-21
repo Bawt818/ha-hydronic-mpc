@@ -138,6 +138,8 @@ class ZoneConfig:
     target_heat_c: float = 21.5
     target_cool_c: float = 23.5
     cooling_priority_offset_c: float = 0.0
+    night_setback_c: float = 0.0
+    pv_precharge_max_c: float = 0.35
     hvac_mode: str = "heat"  # "heat" | "cool" | "off"
 
     def to_dict(self) -> dict[str, Any]:
@@ -166,6 +168,8 @@ class ZoneConfig:
             target_heat_c=float(data.get("target_heat_c", 21.5)),
             target_cool_c=float(data.get("target_cool_c", 23.5)),
             cooling_priority_offset_c=float(data.get("cooling_priority_offset_c", 0.0)),
+            night_setback_c=min(4.0, max(0.0, float(data.get("night_setback_c", 0.0)))),
+            pv_precharge_max_c=min(2.0, max(0.0, float(data.get("pv_precharge_max_c", 0.35)))),
             hvac_mode=str(data.get("hvac_mode", "heat")),
         )
 
@@ -196,6 +200,16 @@ class TuningConfig:
     cool_solar_lead_c_per_kw: float = 0.4
     max_luxtronik_writes_per_day: int = 4
     luxtronik_cooldown_hours: float = 4.0
+    luxtronik_suppress_offset_k: float = -0.5
+    luxtronik_boost_offset_k: float = 0.5
+    evening_start_hour: float = 17.5
+    night_start_hour: float = 23.5
+    morning_end_hour: float = 9.0
+    solar_morning_forgiveness_c: float = 0.25
+    pv_installed_kwp: float = 0.0
+    pv_hp_elec_power_w: float = 2000.0
+    pv_baseload_w: float = 400.0
+    pv_self_consumption_bonus: float = 0.22
     rh_comfort_coeff: float = 0.01
 
     def to_dict(self) -> dict[str, Any]:
@@ -277,6 +291,9 @@ class TelemetrySnapshot:
     weather_condition: str | None = None
     luxtronik_offset_k: float | None = None
     heating_cycle_age_s: float | None = None
+    pv_power_w: float | None = None
+    grid_export_w: float | None = None
+    pv_forecast_next_hour_w: float | None = None
 
 
 @dataclass
@@ -319,3 +336,8 @@ class ControlDecision:
     recommended_luxtronik_offset_k: float | None = None
     reason: str = ""
     solve_time_ms: float = 0.0
+    schedule_phase: str = "off"
+    pv_surplus_w: float = 0.0
+    pv_forecast_peak_w: float = 0.0
+    effective_lower_target_c: dict[str, float] = field(default_factory=dict)
+    effective_upper_target_c: dict[str, float] = field(default_factory=dict)

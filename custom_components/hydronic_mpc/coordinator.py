@@ -22,12 +22,15 @@ from .const import (
     CONF_FLOW_IN_ENTITY,
     CONF_FLOW_OUT_ENTITY,
     CONF_GAINS,
+    CONF_GRID_EXPORT_ENTITY,
     CONF_HP_HEAT_OUTPUT_ENTITY,
     CONF_HP_STATUS_ENTITY,
     CONF_HUB,
     CONF_HUB_NAME,
     CONF_LUXTRONIK_CORRECTION_ENTITY,
     CONF_OUTDOOR_TEMP_ENTITY,
+    CONF_PV_FORECAST_ENTITIES,
+    CONF_PV_POWER_ENTITY,
     CONF_SOLAR_IRRADIANCE_ENTITY,
     CONF_TUNING,
     CONF_WEATHER_ENTITY,
@@ -109,6 +112,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
 
         self.shadow_mode: bool = True
         self.luxtronik_nudge_enabled: bool = False
+        self.night_setback_enabled: bool = False
         self.season_mode: str = SEASON_AUTO
         self.zone_targets_heat: dict[str, float] = {
             z.id: z.target_heat_c for z in self.system_config.zones
@@ -200,6 +204,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             )
         self.shadow_mode = bool(stored.get("shadow_mode", True))
         self.luxtronik_nudge_enabled = bool(stored.get("luxtronik_nudge_enabled", False))
+        self.night_setback_enabled = bool(stored.get("night_setback_enabled", False))
         self.season_mode = str(stored.get("season_mode", SEASON_AUTO))
         for zid, val in stored.get("zone_targets_heat", {}).items():
             if zid in self.zone_targets_heat:
@@ -232,6 +237,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 "observer": self.observer.to_dict(),
                 "shadow_mode": self.shadow_mode,
                 "luxtronik_nudge_enabled": self.luxtronik_nudge_enabled,
+                "night_setback_enabled": self.night_setback_enabled,
                 "season_mode": self.season_mode,
                 "zone_targets_heat": self.zone_targets_heat,
                 "zone_targets_cool": self.zone_targets_cool,
@@ -290,6 +296,17 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             return val if math.isfinite(val) else None
         except (TypeError, ValueError):
             return None
+
+    def _read_power_w(self, entity_id: str | None) -> float | None:
+        val = self._read_float(entity_id)
+        if val is None or not entity_id:
+            return None
+        state = self.hass.states.get(entity_id)
+        attrs = state.attributes if state is not None and state.attributes else {}
+        unit = str(attrs.get("unit_of_measurement", "")).strip().lower()
+        if unit in ("kw", "kwh"):
+            return val * 1000.0
+        return val
 
     def _read_bool(self, entity_id: str | None) -> bool:
         if not entity_id:
@@ -508,6 +525,16 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             self._heating_started_ts = None
             heating_cycle_age_s = None
 
+        pv_power_w = self._read_power_w(self._hub_val(CONF_PV_POWER_ENTITY))
+        grid_export_w = self._read_power_w(self._hub_val(CONF_GRID_EXPORT_ENTITY))
+        pv_fc_ents = self._hub_val(CONF_PV_FORECAST_ENTITIES) or []
+        if isinstance(pv_fc_ents, str):
+            pv_fc_ents = [pv_fc_ents]
+        pv_fc_vals = [
+            v for v in (self._read_power_w(eid) for eid in pv_fc_ents) if v is not None
+        ]
+        pv_forecast_next_hour_w = sum(pv_fc_vals) if pv_fc_vals else None
+
         telemetry = TelemetrySnapshot(
             timestamp_utc=now_utc,
             zone_temps=zone_temps,
@@ -527,6 +554,9 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 self._hub_val(CONF_LUXTRONIK_CORRECTION_ENTITY)
             ),
             heating_cycle_age_s=heating_cycle_age_s,
+            pv_power_w=pv_power_w,
+            grid_export_w=grid_export_w,
+            pv_forecast_next_hour_w=pv_forecast_next_hour_w,
         )
 
         cur_el, _ = solar_position(
@@ -582,6 +612,8 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             season_mode=self.season_mode,
             luxtronik_write_history=self.luxtronik_write_history,
             q_int_now=q_int_now,
+            schedule_enabled=self.night_setback_enabled,
+            local_tz_name=getattr(self.hass.config, "time_zone", None),
         )
 
         if self.shadow_mode:

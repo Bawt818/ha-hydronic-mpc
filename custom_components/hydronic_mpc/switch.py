@@ -28,6 +28,12 @@ async def async_setup_entry(
                 "luxtronik_nudge_enabled",
                 "Allow Bounded Luxtronik Curve Nudge",
             ),
+            HubControlSwitch(
+                coordinator,
+                entry,
+                "night_setback_enabled",
+                "Night Setback & PV Schedule",
+            ),
         ]
     )
 
