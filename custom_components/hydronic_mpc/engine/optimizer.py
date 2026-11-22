@@ -726,8 +726,12 @@ class HydronicMPCOptimizer:
                     * (pv_eligible_open_w / max_ctrl_w)
                 )
 
-            # Minimum active flow penalty (prevent 1-2 loop solo short-cycling)
-            open_ctrl_w = sum(z.hydraulic_weight for z, u in zip(config.zones, cand) if u)
+            # Minimum active flow penalty (prevent 1-2 loop solo short-cycling without drafting overheated zones)
+            open_ctrl_w = sum(
+                z.hydraulic_weight
+                for i, (z, u) in enumerate(zip(config.zones, cand))
+                if u and cur_ops[i] <= high_h[0][i]
+            )
             if any_open and open_ctrl_w < tuning.min_active_flow_weight:
                 deficit_ratio = (
                     tuning.min_active_flow_weight - open_ctrl_w
