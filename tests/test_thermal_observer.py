@@ -9,6 +9,7 @@ ENGINE_PARENT = Path(__file__).resolve().parents[1] / "custom_components" / "hyd
 if str(ENGINE_PARENT) not in sys.path:
     sys.path.insert(0, str(ENGINE_PARENT))
 
+from const import compute_zone_thermal_params  # noqa: E402
 from engine.models import (  # noqa: E402
     CouplingConfig,
     SystemConfig,
@@ -211,3 +212,147 @@ def test_first_tick_initializes_from_sensors():
     assert 22.6 <= ests[0].t_air <= 23.0
     assert 22.6 <= ests[0].t_slab <= 23.3
     assert abs(ests[0].d_bias_w) < 50.0
+
+
+def test_envelope_loss_factor_scales_u_out_and_clamps():
+    base = compute_zone_thermal_params(20.0, "tile", 0.0, envelope_loss_factor=1.0)
+    attic = compute_zone_thermal_params(20.0, "tile", 0.0, envelope_loss_factor=1.5)
+    assert attic["u_out_wk"] == round(base["u_out_wk"] * 1.5, 1)
+    assert attic["c_slab_mj_k"] == base["c_slab_mj_k"]
+    assert attic["c_air_mj_k"] == base["c_air_mj_k"]
+    assert attic["g_sa_wk"] == base["g_sa_wk"]
+
+    clamped_low = compute_zone_thermal_params(20.0, "tile", 0.0, envelope_loss_factor=0.1)
+    clamped_high = compute_zone_thermal_params(20.0, "tile", 0.0, envelope_loss_factor=5.0)
+    assert clamped_low["u_out_wk"] == round(base["u_out_wk"] * 0.5, 1)
+    assert clamped_high["u_out_wk"] == round(base["u_out_wk"] * 2.5, 1)
+
+
+def test_steady_state_dbias_adapts_u_out_scale_preserving_heat_balance():
+    cfg = _two_zone_cfg()
+    true_cfg = _two_zone_cfg()
+    true_cfg.zones[0].u_out_wk = 35.0  # 1.4x modeled Living envelope loss
+
+    ta_true = [21.0, 20.0]
+    ts_true = [21.0, 20.0]
+    db_true = [0.0, 0.0]
+    obs = CoupledThermalObserver(cfg, {"living": 21.0, "bedroom": 20.0})
+    obs.t_slab = [21.0, 20.0]
+    t0 = datetime(2026, 11, 23, 0, 0, tzinfo=timezone.utc)
+    q_int = {"living": 665.0, "bedroom": 216.0}
+
+    # Quiet dark compressor-off ticks allow steady d_bias to train u_out_scale upward
+    for k in range(480):
+        ta_true, ts_true, db_true = step_thermal_model(
+            true_cfg,
+            ta_true,
+            ts_true,
+            db_true,
+            300.0,
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [q_int["living"], q_int["bedroom"]],
+            2.0,
+        )
+        tel = TelemetrySnapshot(
+            timestamp_utc=t0 + timedelta(minutes=5 * k),
+            zone_temps={"living": ta_true[0], "bedroom": ta_true[1]},
+            zone_humidities={},
+            valve_open={"living": False, "bedroom": False},
+            compressor_on=False,
+            hp_status="no_request",
+            hp_heat_output_w=0.0,
+            flow_in_temp=22.0,
+            flow_out_temp=22.0,
+            outdoor_temp=2.0,
+        )
+        obs.predict_and_update(300.0, tel, {"living": 0.0, "bedroom": 0.0}, q_int)
+
+    assert obs.u_out_scale["living"] > 1.05
+    assert abs(obs.u_out_scale["bedroom"] - 1.0) < 0.03
+
+    # Verify heat-balance gating: compressor_on=True or q_sol >= 40 freezes u_out_scale
+    before_scale = obs.u_out_scale["living"]
+    obs._last_comp_on = True
+    tel_comp = TelemetrySnapshot(
+        timestamp_utc=t0 + timedelta(minutes=5 * 480),
+        zone_temps={"living": ta_true[0], "bedroom": ta_true[1]},
+        zone_humidities={},
+        valve_open={"living": True, "bedroom": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=10500.0,
+        flow_in_temp=32.0,
+        flow_out_temp=27.0,
+        outdoor_temp=2.0,
+    )
+    obs.predict_and_update(300.0, tel_comp, {"living": 0.0, "bedroom": 0.0}, q_int)
+    assert obs.u_out_scale["living"] == before_scale
+
+    obs._last_comp_on = False
+    tel_sun = TelemetrySnapshot(
+        timestamp_utc=t0 + timedelta(minutes=5 * 481),
+        zone_temps={"living": ta_true[0], "bedroom": ta_true[1]},
+        zone_humidities={},
+        valve_open={"living": False, "bedroom": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=22.0,
+        flow_out_temp=22.0,
+        outdoor_temp=2.0,
+    )
+    obs.predict_and_update(300.0, tel_sun, {"living": 150.0, "bedroom": 150.0}, q_int)
+    assert obs.u_out_scale["living"] == before_scale
+
+
+def test_open_loop_multi_horizon_mae_and_roundtrip():
+    cfg = _two_zone_cfg()
+    true_cfg = _two_zone_cfg()
+    true_cfg.zones[0].u_out_wk = 32.0
+
+    ta_true = [21.5, 20.5]
+    ts_true = [21.8, 20.8]
+    db_true = [0.0, 0.0]
+    obs = CoupledThermalObserver(cfg, {"living": 21.5, "bedroom": 20.5})
+    obs.t_slab = [21.8, 20.8]
+    t0 = datetime(2026, 11, 23, 1, 0, tzinfo=timezone.utc)
+
+    for k in range(56):  # 280 min > 4.5 hours
+        ta_true, ts_true, db_true = step_thermal_model(
+            true_cfg,
+            ta_true,
+            ts_true,
+            db_true,
+            300.0,
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [200.0, 80.0],
+            3.0,
+        )
+        tel = TelemetrySnapshot(
+            timestamp_utc=t0 + timedelta(minutes=5 * k),
+            zone_temps={"living": ta_true[0], "bedroom": ta_true[1]},
+            zone_humidities={},
+            valve_open={"living": False, "bedroom": False},
+            compressor_on=False,
+            hp_status="no_request",
+            hp_heat_output_w=0.0,
+            flow_in_temp=23.0,
+            flow_out_temp=22.5,
+            outdoor_temp=3.0,
+        )
+        obs.predict_and_update(
+            300.0, tel, {"living": 0.0, "bedroom": 0.0}, {"living": 200.0, "bedroom": 80.0}
+        )
+
+    for h_key in ("30m", "1h", "2h", "4h"):
+        assert obs.horizon_mae_c[h_key] > 0.0
+        assert "living" in obs.zone_horizon_mae_c[h_key]
+        assert "bedroom" in obs.zone_horizon_mae_c[h_key]
+    assert obs.horizon_mae_c["4h"] >= obs.horizon_mae_c["30m"]
+
+    restored = CoupledThermalObserver.from_dict(cfg, obs.to_dict())
+    assert restored.horizon_mae_c == obs.horizon_mae_c
+    assert restored.zone_horizon_mae_c == obs.zone_horizon_mae_c
+

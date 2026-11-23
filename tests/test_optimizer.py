@@ -1030,3 +1030,611 @@ def test_luxtronik_configurable_offsets_and_pv_boost():
     )
     assert dec_hot.recommended_luxtronik_offset_k == -0.7
 
+
+def test_overheated_large_zone_not_drafted_as_flow_buddy_for_small_zone():
+    zones = [
+        ZoneConfig(
+            id="living_room",
+            name="Living Room",
+            temp_entity="sensor.t_liv",
+            valve_entities=["switch.v_liv"],
+            hydraulic_weight=9.1,
+            c_slab_mj_k=35.28,
+            c_air_mj_k=11.76,
+            g_sa_wk=752.2,
+            u_out_wk=30.9,
+            target_heat_c=22.6,
+        ),
+        ZoneConfig(
+            id="office",
+            name="Office",
+            temp_entity="sensor.t_off",
+            valve_entities=["switch.v_off"],
+            hydraulic_weight=1.0,
+            c_slab_mj_k=5.04,
+            c_air_mj_k=1.68,
+            g_sa_wk=84.0,
+            u_out_wk=7.8,
+            target_heat_c=22.6,
+        ),
+        ZoneConfig(
+            id="pola",
+            name="Pola",
+            temp_entity="sensor.t_pola",
+            valve_entities=["switch.v_pola"],
+            hydraulic_weight=2.4,
+            c_slab_mj_k=15.54,
+            c_air_mj_k=5.18,
+            g_sa_wk=287.1,
+            u_out_wk=15.8,
+            target_heat_c=21.8,
+        ),
+    ]
+    cfg = SystemConfig(
+        latitude=51.82,
+        longitude=19.57,
+        zones=zones,
+        tuning=TuningConfig(min_active_flow_weight=4.5, min_flow_penalty=0.20, switch_penalty=0.02),
+    )
+    obs = CoupledThermalObserver(cfg, {"living_room": 23.0, "office": 22.2, "pola": 21.9})
+    obs.t_slab = [23.08, 23.05, 22.29]
+    opt = HydronicMPCOptimizer()
+    t0 = datetime(2026, 11, 21, 21, 24, tzinfo=timezone.utc)
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living_room": 23.0, "office": 22.2, "pola": 21.9},
+        zone_humidities={},
+        valve_open={"living_room": False, "office": False, "pola": False},
+        compressor_on=True,
+        hp_status="hot_water",
+        hp_heat_output_w=10500.0,
+        flow_in_temp=48.0,
+        flow_out_temp=42.0,
+        outdoor_temp=3.2,
+        cloud_coverage_pct=95.0,
+        weather_condition="cloudy",
+    )
+    fc = [ForecastStep(t0 + timedelta(hours=h), 2.5, 95.0, "cloudy") for h in range(1, 9)]
+    dec = opt.decide(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {"living_room": False, "office": False, "pola": False},
+        {"living_room": 0.0, "office": 0.0, "pola": 0.0},
+        t0.timestamp(),
+        season_mode="heating",
+        schedule_enabled=False,
+    )
+    assert dec.recommended_valves["living_room"] is False
+
+
+def test_required_return_temp_physics_and_small_zone_cap():
+    zones = [
+        ZoneConfig(
+            id="living",
+            name="Living",
+            temp_entity="sensor.t_liv",
+            valve_entities=["switch.v_liv"],
+            hydraulic_weight=8.0,
+            c_slab_mj_k=20.0,
+            c_air_mj_k=3.0,
+            g_sa_wk=500.0,
+            u_out_wk=28.0,
+            target_heat_c=22.0,
+        ),
+        ZoneConfig(
+            id="office",
+            name="Office",
+            temp_entity="sensor.t_off",
+            valve_entities=["switch.v_off"],
+            hydraulic_weight=1.0,
+            c_slab_mj_k=5.0,
+            c_air_mj_k=1.5,
+            g_sa_wk=80.0,
+            u_out_wk=15.0,
+            target_heat_c=22.0,
+        ),
+    ]
+    cfg = SystemConfig(latitude=51.8, longitude=19.6, zones=zones)
+    opt = HydronicMPCOptimizer()
+    t0 = datetime(2026, 11, 23, 20, 0, tzinfo=timezone.utc)
+
+    def _run(t_out: float, d_bias: list[float], off_temp: float = 22.0, ghi_cloud: float = 95.0):
+        obs = CoupledThermalObserver(cfg, {"living": 22.0, "office": off_temp})
+        obs.t_slab = [22.3, off_temp + 0.2]
+        obs.d_bias = d_bias[:]
+        tel = TelemetrySnapshot(
+            timestamp_utc=t0,
+            zone_temps={"living": 22.0, "office": off_temp},
+            zone_humidities={},
+            valve_open={"living": False, "office": False},
+            compressor_on=False,
+            hp_status="no_request",
+            hp_heat_output_w=0.0,
+            flow_in_temp=25.0,
+            flow_out_temp=24.0,
+            outdoor_temp=t_out,
+            cloud_coverage_pct=ghi_cloud,
+            weather_condition="cloudy",
+        )
+        fc = [ForecastStep(t0 + timedelta(hours=h), t_out, ghi_cloud, "cloudy") for h in range(1, 9)]
+        return opt.decide(
+            cfg,
+            obs,
+            tel,
+            fc,
+            {"living": False, "office": False},
+            {"living": 0.0, "office": 0.0},
+            t0.timestamp(),
+            season_mode="heating",
+        )
+
+    dec_mild = _run(10.0, [0.0, 0.0])
+    dec_cold = _run(-5.0, [0.0, 0.0])
+    assert dec_mild.required_return_temp_c is not None
+    assert dec_cold.required_return_temp_c is not None
+    assert dec_cold.required_return_temp_c > dec_mild.required_return_temp_c
+
+    dec_gain = _run(2.0, [600.0, 200.0])
+    dec_even = _run(2.0, [0.0, 0.0])
+    assert dec_gain.required_return_temp_c < dec_even.required_return_temp_c
+
+    # A single small cold zone (hydraulic_weight < 1.5) pulls required_return_temp up by at most +0.5 K
+    dec_cold_small = _run(2.0, [0.0, 0.0], off_temp=18.5)
+    assert dec_cold_small.required_return_temp_c >= dec_even.required_return_temp_c
+    assert dec_cold_small.required_return_temp_c - dec_even.required_return_temp_c <= 0.51
+
+
+def test_luxtronik_return_temp_tracking_and_no_oscillation():
+    cfg = _build_test_cfg()
+    obs = CoupledThermalObserver(cfg, {"living": 22.4, "office": 22.4, "pola": 22.2})
+    obs.t_slab = [22.6, 22.6, 22.4]
+    obs.d_bias = [500.0, 150.0, 150.0]  # warm gains reduce required return temp
+    opt = HydronicMPCOptimizer()
+    t0 = datetime(2026, 11, 23, 19, 0, tzinfo=timezone.utc)
+    fc = [ForecastStep(t0 + timedelta(hours=h), 8.0, 80.0, "cloudy") for h in range(1, 9)]
+
+    # Tick 1: cur_offset=0.0, Luxtronik curve reads 26.5 -> suppress by -0.5 K
+    tel1 = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 22.4, "office": 22.4, "pola": 22.2},
+        zone_humidities={},
+        valve_open={"living": False, "office": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=8.0,
+        luxtronik_offset_k=0.0,
+        hp_target_temp=26.5,
+    )
+    dec1 = opt.decide(
+        cfg,
+        obs,
+        tel1,
+        fc,
+        {"living": False, "office": False, "pola": False},
+        {"living": 0.0, "office": 0.0, "pola": 0.0},
+        t0.timestamp(),
+        season_mode="heating",
+    )
+    assert dec1.recommended_luxtronik_offset_k == -0.5
+
+    # Tick 2 (after cooldown): Luxtronik now reflects offset=-0.5 so hp_target_temp=26.0
+    # base_curve_temp remains 26.5 -> should hold -0.5 and NOT oscillate back to 0.0
+    t1 = t0 + timedelta(hours=5)
+    fc1 = [ForecastStep(t1 + timedelta(hours=h), 8.0, 80.0, "cloudy") for h in range(1, 9)]
+    tel2 = TelemetrySnapshot(
+        timestamp_utc=t1,
+        zone_temps={"living": 22.4, "office": 22.4, "pola": 22.2},
+        zone_humidities={},
+        valve_open={"living": False, "office": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=8.0,
+        luxtronik_offset_k=-0.5,
+        hp_target_temp=26.0,
+    )
+    dec2 = opt.decide(
+        cfg,
+        obs,
+        tel2,
+        fc1,
+        {"living": False, "office": False, "pola": False},
+        {"living": 0.0, "office": 0.0, "pola": 0.0},
+        t1.timestamp(),
+        season_mode="heating",
+        luxtronik_write_history=[t0.timestamp()],
+    )
+    assert dec2.recommended_luxtronik_offset_k is None
+
+    # Cold deficit needing boost: blocked while actively heating, allowed once compressor stops
+    obs_cold = CoupledThermalObserver(cfg, {"living": 20.8, "office": 20.8, "pola": 20.6})
+    obs_cold.t_slab = [21.0, 21.0, 20.8]
+    tel_heat = TelemetrySnapshot(
+        timestamp_utc=t1,
+        zone_temps={"living": 20.8, "office": 20.8, "pola": 20.6},
+        zone_humidities={},
+        valve_open={"living": True, "office": False, "pola": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=10500.0,
+        flow_in_temp=30.0,
+        flow_out_temp=25.0,
+        outdoor_temp=0.0,
+        luxtronik_offset_k=0.0,
+        hp_target_temp=24.0,
+    )
+    dec_heating = opt.decide(
+        cfg,
+        obs_cold,
+        tel_heat,
+        fc1,
+        {"living": True, "office": False, "pola": False},
+        {"living": 0.0, "office": 0.0, "pola": 0.0},
+        t1.timestamp(),
+        season_mode="heating",
+    )
+    assert dec_heating.recommended_luxtronik_offset_k is None
+
+    tel_idle = TelemetrySnapshot(
+        timestamp_utc=t1,
+        zone_temps={"living": 20.8, "office": 20.8, "pola": 20.6},
+        zone_humidities={},
+        valve_open={"living": True, "office": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=0.0,
+        luxtronik_offset_k=0.0,
+        hp_target_temp=24.0,
+    )
+    dec_idle = opt.decide(
+        cfg,
+        obs_cold,
+        tel_idle,
+        fc1,
+        {"living": True, "office": False, "pola": False},
+        {"living": 0.0, "office": 0.0, "pola": 0.0},
+        t1.timestamp(),
+        season_mode="heating",
+    )
+    assert dec_idle.recommended_luxtronik_offset_k == 0.5
+
+
+def test_brine_drop_trim_trigger_hold_and_release_modes():
+    cfg_off = _build_test_cfg()
+    cfg_off.tuning.brine_cycle_trim_enabled = False
+    obs = CoupledThermalObserver(cfg_off, {"living": 21.8, "office": 21.8, "pola": 21.6})
+    obs.t_slab = [22.5, 22.3, 22.1]
+    opt = HydronicMPCOptimizer()
+    t0 = datetime(2026, 11, 23, 21, 0, tzinfo=timezone.utc)
+    fc = [ForecastStep(t0 + timedelta(hours=h), 2.0, 95.0, "cloudy") for h in range(1, 9)]
+
+    tel_long = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.8, "office": 21.8, "pola": 21.6},
+        zone_humidities={},
+        valve_open={"living": True, "office": False, "pola": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=10500.0,
+        flow_in_temp=32.0,
+        flow_out_temp=27.0,
+        outdoor_temp=2.0,
+        luxtronik_offset_k=0.0,
+        heating_cycle_age_s=90 * 60.0,
+        brine_in_temp=3.5,
+        brine_drop_k=3.0,
+    )
+    dec_off = opt.decide(
+        cfg_off,
+        obs,
+        tel_long,
+        fc,
+        {"living": True, "office": False, "pola": False},
+        {"living": 0.0, "office": 0.0, "pola": 0.0},
+        t0.timestamp(),
+        season_mode="heating",
+    )
+    assert dec_off.brine_trim_active is False
+
+    # Enabled: too young (60 min) does NOT trigger
+    cfg = _build_test_cfg()
+    cfg.tuning.brine_cycle_trim_enabled = True
+    tel_young = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.8, "office": 21.8, "pola": 21.6},
+        zone_humidities={},
+        valve_open={"living": True, "office": False, "pola": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=10500.0,
+        flow_in_temp=32.0,
+        flow_out_temp=27.0,
+        outdoor_temp=2.0,
+        luxtronik_offset_k=0.0,
+        heating_cycle_age_s=60 * 60.0,
+        brine_in_temp=3.5,
+        brine_drop_k=3.0,
+    )
+    dec_young = opt.decide(
+        cfg,
+        obs,
+        tel_young,
+        fc,
+        {"living": True, "office": False, "pola": False},
+        {"living": 0.0, "office": 0.0, "pola": 0.0},
+        t0.timestamp(),
+        season_mode="heating",
+    )
+    assert dec_young.brine_trim_active is False
+
+    # Triggers at >=75 min & >=2.2 K drop (even if a Priority 2 nudge ran 2h earlier within cooldown)
+    dec_trig = opt.decide(
+        cfg,
+        obs,
+        tel_long,
+        fc,
+        {"living": True, "office": False, "pola": False},
+        {"living": 0.0, "office": 0.0, "pola": 0.0},
+        t0.timestamp(),
+        season_mode="heating",
+        luxtronik_write_history=[t0.timestamp() - 7200.0],
+    )
+    assert dec_trig.brine_trim_active is True
+    assert dec_trig.recommended_luxtronik_offset_k == -2.0
+    assert dec_trig.brine_trim_offset_k == -2.0
+
+    # Post-stop hold (30 min rest, flow unchanged at 11.0 -> holds -2.0)
+    tel_hold = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.8, "office": 21.8, "pola": 21.6},
+        zone_humidities={},
+        valve_open={"living": True, "office": False, "pola": True},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=25.0,
+        flow_out_temp=24.0,
+        outdoor_temp=2.0,
+        luxtronik_offset_k=-2.0,
+        brine_in_temp=9.0,  # stagnant warm basement temp must be ignored
+        brine_drop_k=None,
+    )
+    dec_hold = opt.decide(
+        cfg,
+        obs,
+        tel_hold,
+        fc,
+        {"living": True, "office": False, "pola": True},
+        {"living": 0.0, "office": 0.0, "pola": 0.0},
+        t0.timestamp(),
+        season_mode="heating",
+        luxtronik_write_history=[t0.timestamp() - 2400.0],
+        brine_trim_active=True,
+        brine_trim_offset_k=-2.0,
+        brine_trim_open_w=11.0,
+        comp_stopped_ts=t0.timestamp() - 1800.0,
+    )
+    assert dec_hold.brine_trim_active is True
+    assert dec_hold.recommended_luxtronik_offset_k is None
+
+    # Release on >= 60 min rest even while DHW is active & inside 4h write cooldown (bypass_cooldown=True)
+    tel_dhw_after_rest = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.8, "office": 21.8, "pola": 21.6},
+        zone_humidities={},
+        valve_open={"living": True, "office": False, "pola": True},
+        compressor_on=True,
+        hp_status="hot_water",
+        hp_heat_output_w=10500.0,
+        flow_in_temp=48.0,
+        flow_out_temp=42.0,
+        outdoor_temp=2.0,
+        luxtronik_offset_k=-2.0,
+        hp_target_temp=25.0,
+    )
+    dec_rel_time = opt.decide(
+        cfg,
+        obs,
+        tel_dhw_after_rest,
+        fc,
+        {"living": True, "office": False, "pola": True},
+        {"living": 0.0, "office": 0.0, "pola": 0.0},
+        t0.timestamp(),
+        season_mode="heating",
+        luxtronik_write_history=[t0.timestamp() - 4200.0],
+        brine_trim_active=True,
+        brine_trim_offset_k=-2.0,
+        brine_trim_open_w=11.0,
+        comp_stopped_ts=t0.timestamp() - 3660.0,
+    )
+    assert dec_rel_time.brine_trim_active is False
+    assert dec_rel_time.recommended_luxtronik_offset_k is not None
+    assert dec_rel_time.recommended_luxtronik_offset_k >= -0.5
+
+    # Release early (only 15 min rest) when controlled open flow weight shifts by >= 3.0 (0 -> 8.0)
+    tel_flow_shift = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.5, "office": 21.8, "pola": 21.6},
+        zone_humidities={},
+        valve_open={"living": True, "office": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=2.0,
+        luxtronik_offset_k=-2.0,
+        hp_target_temp=25.0,
+    )
+    dec_rel_flow = opt.decide(
+        cfg,
+        obs,
+        tel_flow_shift,
+        fc,
+        {"living": True, "office": False, "pola": False},
+        {"living": 0.0, "office": 0.0, "pola": 0.0},
+        t0.timestamp(),
+        season_mode="heating",
+        luxtronik_write_history=[t0.timestamp() - 1200.0],
+        brine_trim_active=True,
+        brine_trim_offset_k=-2.0,
+        brine_trim_open_w=0.0,
+        comp_stopped_ts=t0.timestamp() - 900.0,
+    )
+    assert dec_rel_flow.brine_trim_active is False
+    assert dec_rel_flow.recommended_luxtronik_offset_k is not None
+
+
+def test_luxtronik_restore_never_blocked_and_reserves_return_slot():
+    cfg = _build_test_cfg()
+    cfg.tuning.max_luxtronik_writes_per_day = 4
+    cfg.tuning.brine_cycle_trim_enabled = True
+    opt = HydronicMPCOptimizer()
+    t0 = datetime(2026, 11, 23, 22, 0, tzinfo=timezone.utc)
+    now_ts = t0.timestamp()
+    fc = [ForecastStep(t0 + timedelta(hours=h), 2.0, 95.0, "cloudy") for h in range(1, 9)]
+
+    # 3 recent writes in last 24h (all outside 4h cooldown) with max=4:
+    # leaving 0.0 K is blocked so 1 write stays reserved to return to default.
+    three_writes_old = [now_ts - 80000.0, now_ts - 50000.0, now_ts - 20000.0]
+
+    # Priority 2 warm house wants -0.5 K from cur_offset=0.0 -> blocked
+    obs_warm = CoupledThermalObserver(cfg, {"living": 23.0, "office": 22.8, "pola": 22.8})
+    obs_warm.t_slab = [23.2, 23.0, 23.0]
+    tel_warm_0 = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 23.0, "office": 22.8, "pola": 22.8},
+        zone_humidities={},
+        valve_open={"living": False, "office": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=23.0,
+        flow_out_temp=23.0,
+        outdoor_temp=8.0,
+        luxtronik_offset_k=0.0,
+    )
+    dec_p2_blocked = opt.decide(
+        cfg,
+        obs_warm,
+        tel_warm_0,
+        fc,
+        {"living": False, "office": False, "pola": False},
+        {"living": 0.0, "office": 0.0, "pola": 0.0},
+        now_ts,
+        season_mode="heating",
+        luxtronik_write_history=three_writes_old,
+    )
+    assert dec_p2_blocked.recommended_luxtronik_offset_k is None
+
+    # Priority 1 brine trim from cur_offset=0.0 -> also blocked when only 1 slot left
+    obs_heat = CoupledThermalObserver(cfg, {"living": 21.8, "office": 21.8, "pola": 21.6})
+    obs_heat.t_slab = [22.5, 22.3, 22.1]
+    tel_brine_0 = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.8, "office": 21.8, "pola": 21.6},
+        zone_humidities={},
+        valve_open={"living": True, "office": False, "pola": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=10500.0,
+        flow_in_temp=32.0,
+        flow_out_temp=27.0,
+        outdoor_temp=2.0,
+        luxtronik_offset_k=0.0,
+        heating_cycle_age_s=90 * 60.0,
+        brine_in_temp=3.5,
+        brine_drop_k=2.8,
+    )
+    dec_p1_blocked = opt.decide(
+        cfg,
+        obs_heat,
+        tel_brine_0,
+        fc,
+        {"living": True, "office": False, "pola": False},
+        {"living": 0.0, "office": 0.0, "pola": 0.0},
+        now_ts,
+        season_mode="heating",
+        luxtronik_write_history=three_writes_old,
+    )
+    assert dec_p1_blocked.recommended_luxtronik_offset_k is None
+    assert dec_p1_blocked.brine_trim_active is False
+
+    # With 4 recent writes (budget completely exhausted):
+    # 1) Releasing an active brine trim (-2.0 -> curve/0.0) STILL succeeds immediately
+    four_writes_recent = [now_ts - 60000.0, now_ts - 40000.0, now_ts - 20000.0, now_ts - 4200.0]
+    tel_brine_rel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.8, "office": 21.8, "pola": 21.6},
+        zone_humidities={},
+        valve_open={"living": False, "office": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=2.0,
+        luxtronik_offset_k=-2.0,
+        hp_target_temp=25.0,
+    )
+    dec_brine_rel = opt.decide(
+        cfg,
+        obs_heat,
+        tel_brine_rel,
+        fc,
+        {"living": False, "office": False, "pola": False},
+        {"living": 0.0, "office": 0.0, "pola": 0.0},
+        now_ts,
+        season_mode="heating",
+        luxtronik_write_history=four_writes_recent,
+        brine_trim_active=True,
+        brine_trim_offset_k=-2.0,
+        brine_trim_open_w=11.0,
+        comp_stopped_ts=now_ts - 3660.0,
+    )
+    assert dec_brine_rel.brine_trim_active is False
+    assert dec_brine_rel.recommended_luxtronik_offset_k is not None
+    assert dec_brine_rel.recommended_luxtronik_offset_k >= -0.5
+
+    # 2) Restoring back to 0.0 K from -0.5 K (outside cooldown) ALSO succeeds despite budget exhausted
+    four_writes_old = [now_ts - 70000.0, now_ts - 50000.0, now_ts - 30000.0, now_ts - 20000.0]
+    obs_neutral = CoupledThermalObserver(cfg, {"living": 22.0, "office": 21.5, "pola": 21.5})
+    obs_neutral.t_slab = [22.2, 21.7, 21.7]
+    tel_restore = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 22.0, "office": 21.5, "pola": 21.5},
+        zone_humidities={},
+        valve_open={"living": False, "office": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=2.0,
+        luxtronik_offset_k=-0.5,
+    )
+    dec_restore = opt.decide(
+        cfg,
+        obs_neutral,
+        tel_restore,
+        fc,
+        {"living": False, "office": False, "pola": False},
+        {"living": 0.0, "office": 0.0, "pola": 0.0},
+        now_ts,
+        season_mode="heating",
+        luxtronik_write_history=four_writes_old,
+    )
+    assert dec_restore.recommended_luxtronik_offset_k == 0.0
+
+
+

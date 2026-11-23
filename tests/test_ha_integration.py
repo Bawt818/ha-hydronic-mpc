@@ -52,6 +52,10 @@ def test_json_manifests_and_syntax():
         assert step_key in strings["options"]["step"]
     assert "switch_penalty" in strings["options"]["step"]["tuning"]["data"]
     assert "luxtronik_suppress_offset_k" in strings["options"]["step"]["tuning"]["data"]
+    assert "brine_cycle_trim_enabled" in strings["options"]["step"]["tuning"]["data"]
+    assert "brine_in_entity" in strings["options"]["step"]["hub_settings"]["data"]
+    assert "hp_target_temp_entity" in strings["options"]["step"]["hub_settings"]["data"]
+    assert "envelope_loss_factor" in strings["options"]["step"]["zone_edit_form"]["data"]
     assert "evening_start_hour" in strings["options"]["step"]["schedule_pv"]["data"]
 
     # Compile every Python file
@@ -655,3 +659,138 @@ def test_weather_diagnostics_fallback_cloud_override_and_shadow_dwell():
         assert "living" in coord._shadow_last_change_ts
 
     asyncio.run(_run())
+
+
+def test_brine_baseline_stagnant_guard_shadow_safety_and_new_sensors():
+    states_map = {
+        "binary_sensor.comp": ("on", {}),
+        "sensor.hp_status": ("heating", {}),
+        "sensor.t_out": ("2.0", {}),
+        "sensor.t_liv": ("21.8", {}),
+        "switch.liv_1": ("on", {}),
+        "sensor.brine_in": ("8.0", {}),
+        "sensor.hp_target_temp": ("26.5", {}),
+        "number.lux_corr": ("0.0", {}),
+    }
+
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        sensor_mod = importlib.import_module("custom_components.hydronic_mpc.sensor")
+        cf_mod = importlib.import_module("custom_components.hydronic_mpc.config_flow")
+
+        # 1. Config flow helper scales u_out_wk with envelope_loss_factor
+        p1 = cf_mod._zone_payload_from_input(
+            "z_norm",
+            {
+                "name": "Normal",
+                "temp_entity": "sensor.t1",
+                "valve_entities": ["switch.v1"],
+                "hydraulic_weight": 2.0,
+                "floor_area_m2": 20.0,
+                "floor_type": "tile",
+                "covered_floor_pct": 0.0,
+                "envelope_loss_factor": 1.0,
+                "target_heat_c": 22.0,
+                "target_cool_c": 24.0,
+            },
+        )
+        p2 = cf_mod._zone_payload_from_input(
+            "z_attic",
+            {
+                "name": "Attic",
+                "temp_entity": "sensor.t2",
+                "valve_entities": ["switch.v2"],
+                "hydraulic_weight": 2.0,
+                "floor_area_m2": 20.0,
+                "floor_type": "tile",
+                "covered_floor_pct": 0.0,
+                "envelope_loss_factor": 1.6,
+                "target_heat_c": 22.0,
+                "target_cool_c": 24.0,
+            },
+        )
+        assert p2["envelope_loss_factor"] == 1.6
+        assert p2["u_out_wk"] == round(p1["u_out_wk"] * 1.6, 1)
+
+        hass = HomeAssistant(states_map)
+        entry = ConfigEntry(
+            "entry_brine_test",
+            {
+                "hub_name": "Hydronic Coupled MPC",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "outdoor_temp_entity": "sensor.t_out",
+                "luxtronik_correction_entity": "number.lux_corr",
+                "brine_in_entity": "sensor.brine_in",
+                "hp_target_temp_entity": "sensor.hp_target_temp",
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.t_liv",
+                        "valve_entities": ["switch.liv_1"],
+                        "normally_closed": True,
+                        "hydraulic_weight": 9.0,
+                        "target_heat_c": 22.0,
+                    }
+                ],
+                "tuning": {
+                    "brine_cycle_trim_enabled": True,
+                    "brine_trim_min_minutes": 75,
+                    "brine_trim_drop_k": 2.2,
+                    "brine_trim_max_offset_k": -2.0,
+                    "brine_trim_hold_minutes": 60,
+                },
+            },
+        )
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        coord.shadow_mode = True
+        coord.luxtronik_nudge_enabled = True
+        entry.runtime_data = coord
+
+        # 2. First 0..240s of heating: brine baseline NOT latched yet (flushing stagnant loop)
+        d0 = await coord._async_update_data()
+        assert coord._brine_baseline_c is None
+        assert d0.telemetry.brine_drop_k is None
+
+        # 3. After >= 240s circulation: brine baseline latches at 7.0 C
+        coord._heating_started_ts -= 300.0
+        states_map["sensor.brine_in"] = ("7.0", {})
+        d1 = await coord._async_update_data()
+        assert coord._brine_baseline_c == 7.0
+        assert d1.telemetry.brine_drop_k == 0.0
+
+        # 4. At 80 min & 2.5 K brine drop in shadow_mode: decision flags trim, but NO write & NO latch
+        coord._heating_started_ts -= 4800.0
+        states_map["sensor.brine_in"] = ("4.5", {})
+        d2 = await coord._async_update_data()
+        assert d2.telemetry.brine_drop_k == 2.5
+        assert d2.decision.brine_trim_active is True
+        assert coord._brine_trim_active is False
+        assert not [c for c in hass.services.calls if c[0] == "number"]
+
+        # 5. Stagnant pipe guard: when compressor stops & basement warms brine to 12 C, drop is None
+        states_map["binary_sensor.comp"] = ("off", {})
+        states_map["sensor.hp_status"] = ("no_request", {})
+        states_map["sensor.brine_in"] = ("12.0", {})
+        d3 = await coord._async_update_data()
+        assert coord._brine_baseline_c is None
+        assert d3.telemetry.brine_drop_k is None
+        assert coord._comp_stopped_ts is not None
+
+        # 6. Instantiate new Hub diagnostic sensors & enriched rolling_mae attributes
+        coord.data = d3
+        for metric in ("mae_30m", "mae_1h", "mae_2h", "mae_4h"):
+            s = sensor_mod.HubDiagnosticSensor(coord, entry, metric)
+            assert s.native_value == 0.0
+            assert s.extra_state_attributes["horizon"] == metric.removeprefix("mae_")
+        req_s = sensor_mod.HubDiagnosticSensor(coord, entry, "required_return_temp")
+        assert req_s.native_value is not None
+        assert req_s.extra_state_attributes["hp_target_temp_c"] == 26.5
+        mae_s = sensor_mod.HubDiagnosticSensor(coord, entry, "rolling_mae")
+        assert "mae_4h_c" in mae_s.extra_state_attributes
+        assert "u_out_scale" in mae_s.extra_state_attributes
+
+    asyncio.run(_run())
+
