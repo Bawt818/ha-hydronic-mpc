@@ -23,6 +23,8 @@ CONF_SOLAR_IRRADIANCE_ENTITY = "solar_irradiance_entity"
 CONF_PV_POWER_ENTITY = "pv_power_entity"
 CONF_GRID_EXPORT_ENTITY = "grid_export_entity"
 CONF_PV_FORECAST_ENTITIES = "pv_forecast_entities"
+CONF_BRINE_IN_ENTITY = "brine_in_entity"
+CONF_HP_TARGET_TEMP_ENTITY = "hp_target_temp_entity"
 CONF_HUB = "hub"
 
 # Topology collections stored in entry.data / entry.options

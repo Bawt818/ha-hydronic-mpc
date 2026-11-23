@@ -24,6 +24,7 @@ from homeassistant.helpers.selector import (
 )
 
 from .const import (
+    CONF_BRINE_IN_ENTITY,
     CONF_CLOUD_COVERAGE_ENTITY,
     CONF_COMPRESSOR_ENTITY,
     CONF_COOLING_ACTIVE_ENTITY,
@@ -34,6 +35,7 @@ from .const import (
     CONF_GRID_EXPORT_ENTITY,
     CONF_HP_HEAT_OUTPUT_ENTITY,
     CONF_HP_STATUS_ENTITY,
+    CONF_HP_TARGET_TEMP_ENTITY,
     CONF_HUB,
     CONF_HUB_NAME,
     CONF_LUXTRONIK_CORRECTION_ENTITY,
@@ -226,6 +228,12 @@ class HydronicMPCConfigFlow(ConfigFlow, domain=DOMAIN):
                 vol.Optional(CONF_LUXTRONIK_CORRECTION_ENTITY): EntitySelector(
                     EntitySelectorConfig(domain="number")
                 ),
+                vol.Optional(CONF_BRINE_IN_ENTITY): EntitySelector(
+                    EntitySelectorConfig(domain="sensor")
+                ),
+                vol.Optional(CONF_HP_TARGET_TEMP_ENTITY): EntitySelector(
+                    EntitySelectorConfig(domain="sensor")
+                ),
                 vol.Optional(CONF_COOLING_ACTIVE_ENTITY): EntitySelector(
                     EntitySelectorConfig(domain=["binary_sensor", "sensor"])
                 ),
@@ -329,6 +337,8 @@ class HydronicMPCOptionsFlow(OptionsFlow):
             CONF_FLOW_IN_ENTITY,
             CONF_FLOW_OUT_ENTITY,
             CONF_LUXTRONIK_CORRECTION_ENTITY,
+            CONF_BRINE_IN_ENTITY,
+            CONF_HP_TARGET_TEMP_ENTITY,
             CONF_COOLING_ACTIVE_ENTITY,
             CONF_WEATHER_ENTITY,
             CONF_CLOUD_COVERAGE_ENTITY,
@@ -373,6 +383,12 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                 _opt_entity_key(
                     CONF_LUXTRONIK_CORRECTION_ENTITY, cur.get(CONF_LUXTRONIK_CORRECTION_ENTITY)
                 ): EntitySelector(EntitySelectorConfig(domain="number")),
+                _opt_entity_key(
+                    CONF_BRINE_IN_ENTITY, cur.get(CONF_BRINE_IN_ENTITY)
+                ): EntitySelector(EntitySelectorConfig(domain="sensor")),
+                _opt_entity_key(
+                    CONF_HP_TARGET_TEMP_ENTITY, cur.get(CONF_HP_TARGET_TEMP_ENTITY)
+                ): EntitySelector(EntitySelectorConfig(domain="sensor")),
                 _opt_entity_key(
                     CONF_COOLING_ACTIVE_ENTITY, cur.get(CONF_COOLING_ACTIVE_ENTITY)
                 ): EntitySelector(EntitySelectorConfig(domain=["binary_sensor", "sensor"])),
@@ -883,6 +899,29 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                     "luxtronik_boost_offset_k", default=t["luxtronik_boost_offset_k"]
                 ): NumberSelector(
                     NumberSelectorConfig(min=0.0, max=3.0, step=0.1, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required(
+                    "brine_cycle_trim_enabled", default=bool(t["brine_cycle_trim_enabled"])
+                ): BooleanSelector(),
+                vol.Required(
+                    "brine_trim_min_minutes", default=t["brine_trim_min_minutes"]
+                ): NumberSelector(
+                    NumberSelectorConfig(min=30, max=180, step=5, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required(
+                    "brine_trim_drop_k", default=t["brine_trim_drop_k"]
+                ): NumberSelector(
+                    NumberSelectorConfig(min=0.5, max=6.0, step=0.1, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required(
+                    "brine_trim_max_offset_k", default=t["brine_trim_max_offset_k"]
+                ): NumberSelector(
+                    NumberSelectorConfig(min=-3.0, max=-0.5, step=0.5, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required(
+                    "brine_trim_hold_minutes", default=t["brine_trim_hold_minutes"]
+                ): NumberSelector(
+                    NumberSelectorConfig(min=15, max=180, step=5, mode=NumberSelectorMode.BOX)
                 ),
             }
         )

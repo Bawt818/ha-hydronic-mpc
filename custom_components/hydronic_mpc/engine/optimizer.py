@@ -237,6 +237,10 @@ class HydronicMPCOptimizer:
         q_int_now: dict[str, float] | None = None,
         schedule_enabled: bool = False,
         local_tz_name: str | None = None,
+        brine_trim_active: bool = False,
+        brine_trim_offset_k: float | None = None,
+        brine_trim_open_w: float | None = None,
+        comp_stopped_ts: float | None = None,
     ) -> ControlDecision:
         t_start = time.perf_counter()
         n = len(config.zones)
@@ -293,6 +297,10 @@ class HydronicMPCOptimizer:
             now_ts,
             luxtronik_write_history or [],
             t_start,
+            brine_trim_active=brine_trim_active,
+            brine_trim_offset_k=brine_trim_offset_k,
+            brine_trim_open_w=brine_trim_open_w,
+            comp_stopped_ts=comp_stopped_ts,
         )
 
     def _decide_cooling(
@@ -380,6 +388,10 @@ class HydronicMPCOptimizer:
         now_ts: float,
         luxtronik_write_history: list[float],
         t_start: float,
+        brine_trim_active: bool = False,
+        brine_trim_offset_k: float | None = None,
+        brine_trim_open_w: float | None = None,
+        comp_stopped_ts: float | None = None,
     ) -> ControlDecision:
         n = len(config.zones)
         tuning = config.tuning
@@ -785,8 +797,19 @@ class HydronicMPCOptimizer:
         open_w = sum(z.hydraulic_weight for z in config.zones if final_valves[z.id])
         total_w = tuning.always_on_weight + sum(z.hydraulic_weight for z in config.zones)
 
-        # Optional bounded Luxtronik heating-curve nudge (max N writes / 24h)
-        rec_offset = self._compute_luxtronik_nudge(
+        req_return_temp = self._compute_required_return_temp(
+            config,
+            observer,
+            t_out_h,
+            q_sol_h,
+            q_int_h,
+            low_h,
+            high_h,
+            cur_ops,
+        )
+
+        # Optional bounded Luxtronik heating-curve nudge + brine-drop long-cycle trim
+        rec_offset, next_trim_active, next_trim_offset = self._compute_luxtronik_nudge(
             config,
             telemetry,
             best_peaks,
@@ -797,6 +820,13 @@ class HydronicMPCOptimizer:
             pv_cov_0=pv_cov_h[0],
             final_valves=final_valves,
             cur_ops=cur_ops,
+            required_return_temp_c=req_return_temp,
+            open_w=open_w,
+            is_heating_now=is_heating_now,
+            brine_trim_active=brine_trim_active,
+            brine_trim_offset_k=brine_trim_offset_k,
+            brine_trim_open_w=brine_trim_open_w,
+            comp_stopped_ts=comp_stopped_ts,
         )
 
         if not schedule_enabled:
@@ -830,7 +860,77 @@ class HydronicMPCOptimizer:
             pv_forecast_peak_w=round(pv_peak_w, 1),
             effective_lower_target_c=eff_low,
             effective_upper_target_c=eff_high,
+            required_return_temp_c=req_return_temp,
+            brine_trim_active=next_trim_active,
+            brine_trim_offset_k=next_trim_offset,
         )
+
+    def _compute_required_return_temp(
+        self,
+        config: SystemConfig,
+        observer: CoupledThermalObserver,
+        t_out_h: list[float],
+        q_sol_h: list[list[float]],
+        q_int_h: list[list[float]],
+        low_h: list[list[float]],
+        high_h: list[list[float]],
+        cur_ops: list[float],
+    ) -> float | None:
+        """Estimate required hydronic return temperature (°C) over the next 4h."""
+        tuning = config.tuning
+        n_steps = len(t_out_h)
+        if n_steps == 0:
+            return None
+        steps_4h = min(n_steps, max(1, 240 // max(10, tuning.step_minutes)))
+        t_out_4h = sum(t_out_h[:steps_4h]) / steps_4h
+
+        all_reqs: list[tuple[Any, float]] = []
+        primary_reqs: list[tuple[Any, float]] = []
+        for i, z in enumerate(config.zones):
+            if z.hvac_mode != "heat":
+                continue
+            target_i = (
+                sum(0.5 * (low_h[k][i] + high_h[k][i]) for k in range(steps_4h)) / steps_4h
+            )
+            q_sol_4h = sum(q_sol_h[k][i] for k in range(steps_4h)) / steps_4h
+            q_int_4h = (sum(q_int_h[k][i] for k in range(steps_4h)) / steps_4h) + z.base_gain_w
+            u_eff = z.u_out_wk * observer.u_out_scale.get(z.id, 1.0)
+            q_steady_w = (
+                u_eff * (target_i - t_out_4h)
+                - q_sol_4h
+                - q_int_4h
+                - 0.5 * observer.d_bias[i]
+            )
+            c_tot_j_k = (z.c_slab_mj_k + z.c_air_mj_k) * 1e6
+            q_recharge_w = (c_tot_j_k / 14400.0) * (target_i - cur_ops[i])
+            q_req_w = max(0.0, q_steady_w + 0.5 * q_recharge_w)
+            if q_req_w <= 0.0:
+                t_req_i = target_i
+            else:
+                dt_sa = q_req_w / max(20.0, z.g_sa_wk)
+                t_req_i = target_i + 1.5 + 3.5 * dt_sa
+            t_req_i = clamp(t_req_i, 18.0, 38.0)
+            all_reqs.append((z, t_req_i))
+            if z.hydraulic_weight >= 1.5:
+                primary_reqs.append((z, t_req_i))
+
+        if not all_reqs:
+            return None
+
+        if primary_reqs:
+            w_sum = sum(z.hydraulic_weight for z, _ in primary_reqs)
+            base_req = sum(z.hydraulic_weight * r for z, r in primary_reqs) / max(0.1, w_sum)
+            small_max = max(
+                (r for z, r in all_reqs if z.hydraulic_weight < 1.5),
+                default=base_req,
+            )
+            extra_pull = clamp(small_max - base_req, 0.0, 0.5)
+            req_temp = base_req + extra_pull
+        else:
+            w_sum = sum(z.hydraulic_weight for z, _ in all_reqs)
+            req_temp = sum(z.hydraulic_weight * r for z, r in all_reqs) / max(0.1, w_sum)
+
+        return round(clamp(req_temp, 18.0, 38.0), 2)
 
     def _compute_luxtronik_nudge(
         self,
@@ -844,13 +944,78 @@ class HydronicMPCOptimizer:
         pv_cov_0: float = 0.0,
         final_valves: dict[str, bool] | None = None,
         cur_ops: list[float] | None = None,
-    ) -> float | None:
+        required_return_temp_c: float | None = None,
+        open_w: float = 0.0,
+        is_heating_now: bool = False,
+        brine_trim_active: bool = False,
+        brine_trim_offset_k: float | None = None,
+        brine_trim_open_w: float | None = None,
+        comp_stopped_ts: float | None = None,
+    ) -> tuple[float | None, bool, float | None]:
         tuning = config.tuning
         recent = [ts for ts in write_history if (now_ts - ts) < 86400.0]
-        if len(recent) >= tuning.max_luxtronik_writes_per_day:
-            return None
-        if recent and (now_ts - max(recent)) < tuning.luxtronik_cooldown_hours * 3600.0:
-            return None
+        budget_ok = len(recent) < tuning.max_luxtronik_writes_per_day
+        can_enter_offset = (
+            (len(recent) + 1) < tuning.max_luxtronik_writes_per_day
+            if tuning.max_luxtronik_writes_per_day >= 2
+            else budget_ok
+        )
+        cooldown_ok = (not recent) or (
+            (now_ts - max(recent)) >= tuning.luxtronik_cooldown_hours * 3600.0
+        )
+        cur_offset = (
+            telemetry.luxtronik_offset_k if telemetry.luxtronik_offset_k is not None else 0.0
+        )
+
+        # Priority 1: Optional Brine-Drop Long-Cycle Trim
+        bypass_cooldown = False
+        bypass_budget = False
+        if tuning.brine_cycle_trim_enabled:
+            if is_heating_now:
+                if brine_trim_active:
+                    held = (
+                        brine_trim_offset_k
+                        if brine_trim_offset_k is not None
+                        else max(-3.0, min(-0.5, tuning.brine_trim_max_offset_k))
+                    )
+                    if budget_ok and abs(held - cur_offset) >= 0.4:
+                        return held, True, held
+                    return None, True, held
+
+                age_min = (
+                    telemetry.heating_cycle_age_s / 60.0
+                    if telemetry.heating_cycle_age_s is not None
+                    else 0.0
+                )
+                drop_k = telemetry.brine_drop_k
+                if (
+                    drop_k is not None
+                    and age_min >= float(tuning.brine_trim_min_minutes)
+                    and drop_k >= float(tuning.brine_trim_drop_k)
+                ):
+                    trim_k = round(
+                        max(-3.0, min(-0.5, tuning.brine_trim_max_offset_k)) * 2.0
+                    ) / 2.0
+                    enter_ok = can_enter_offset if abs(cur_offset) < 0.25 else budget_ok
+                    if enter_ok:
+                        write_k = trim_k if abs(trim_k - cur_offset) >= 0.4 else None
+                        return write_k, True, trim_k
+                    return None, False, None
+            elif brine_trim_active:
+                rest_elapsed_s = (
+                    (now_ts - comp_stopped_ts) if comp_stopped_ts is not None else 0.0
+                )
+                hold_elapsed = rest_elapsed_s >= (float(tuning.brine_trim_hold_minutes) * 60.0)
+                flow_shifted = (brine_trim_open_w is not None) and (
+                    abs(open_w - brine_trim_open_w) >= 3.0
+                )
+                if not (hold_elapsed or flow_shifted):
+                    return None, True, brine_trim_offset_k
+                bypass_cooldown = True
+                bypass_budget = True
+        elif brine_trim_active:
+            bypass_cooldown = True
+            bypass_budget = True
 
         active = [
             (z, peaks_6h[i] - z.target_heat_c)
@@ -858,19 +1023,10 @@ class HydronicMPCOptimizer:
             if z.hvac_mode == "heat"
         ]
         if not active:
-            return None
+            return None, False, None
 
-        min_surplus = min(s for _, s in active)
-        mean_surplus = sum(z.hydraulic_weight * s for z, s in active) / max(
-            0.1, sum(z.hydraulic_weight for z, _ in active)
-        )
-
-        target_offset = 0.0
-        if min_surplus > 0.45:
-            target_offset = tuning.luxtronik_suppress_offset_k
-        elif mean_surplus < -0.40 and not telemetry.compressor_on:
-            target_offset = tuning.luxtronik_boost_offset_k
-        elif (
+        pv_boost_eligible = False
+        if (
             schedule_enabled
             and phase_0 == "day"
             and pv_cov_0 >= 0.70
@@ -878,7 +1034,7 @@ class HydronicMPCOptimizer:
             and final_valves is not None
             and cur_ops is not None
         ):
-            open_w = sum(
+            pv_open_w = sum(
                 z.hydraulic_weight
                 for z in config.zones
                 if z.hvac_mode == "heat" and final_valves.get(z.id, False)
@@ -890,14 +1046,50 @@ class HydronicMPCOptimizer:
                 and final_valves.get(z.id, False)
                 and z.pv_precharge_max_c > 0.0
             ]
-            if open_w >= tuning.min_active_flow_weight and pv_zones:
+            if pv_open_w >= tuning.min_active_flow_weight and pv_zones:
                 mean_headroom = sum(z.hydraulic_weight * h for z, h in pv_zones) / max(
                     0.1, sum(z.hydraulic_weight for z, _ in pv_zones)
                 )
                 if mean_headroom >= 0.25:
-                    target_offset = tuning.luxtronik_boost_offset_k
+                    pv_boost_eligible = True
 
-        cur_offset = telemetry.luxtronik_offset_k if telemetry.luxtronik_offset_k is not None else 0.0
-        if abs(target_offset - cur_offset) >= 0.4:
-            return target_offset
-        return None
+        # Priority 2: Physics-based return temp curve tracking when hp_target_temp is configured
+        if telemetry.hp_target_temp is not None and required_return_temp_c is not None:
+            base_curve_temp = telemetry.hp_target_temp - cur_offset
+            raw_offset = required_return_temp_c - base_curve_temp
+            stepped = round(raw_offset * 2.0) / 2.0
+            target_offset = clamp(
+                stepped,
+                tuning.luxtronik_suppress_offset_k,
+                tuning.luxtronik_boost_offset_k,
+            )
+            if pv_boost_eligible:
+                target_offset = max(target_offset, tuning.luxtronik_boost_offset_k)
+            if is_heating_now and target_offset > cur_offset:
+                target_offset = cur_offset
+        else:
+            # Legacy surplus/deficit fallback when no HP curve target entity is linked
+            min_surplus = min(s for _, s in active)
+            mean_surplus = sum(z.hydraulic_weight * s for z, s in active) / max(
+                0.1, sum(z.hydraulic_weight for z, _ in active)
+            )
+            target_offset = 0.0
+            if min_surplus > 0.45:
+                target_offset = tuning.luxtronik_suppress_offset_k
+            elif mean_surplus < -0.40 and not telemetry.compressor_on:
+                target_offset = tuning.luxtronik_boost_offset_k
+            elif pv_boost_eligible:
+                target_offset = tuning.luxtronik_boost_offset_k
+
+        if abs(target_offset - cur_offset) < 0.4:
+            return None, False, None
+
+        is_restoring = (abs(cur_offset) >= 0.4) and (abs(target_offset) < abs(cur_offset))
+        if not cooldown_ok and not bypass_cooldown:
+            return None, False, None
+
+        if bypass_budget or is_restoring:
+            return target_offset, False, None
+        if abs(cur_offset) < 0.25:
+            return (target_offset if can_enter_offset else None), False, None
+        return (target_offset if budget_ok else None), False, None

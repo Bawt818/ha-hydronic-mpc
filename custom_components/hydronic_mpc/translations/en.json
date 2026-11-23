@@ -13,6 +13,8 @@
           "flow_out_entity": "Return (Flow-Out) Temperature Sensor",
           "outdoor_temp_entity": "Outdoor Temperature Sensor",
           "luxtronik_correction_entity": "Luxtronik Target Correction Number (Optional)",
+          "brine_in_entity": "Brine Input / Heat Source Temperature Sensor (Optional)",
+          "hp_target_temp_entity": "Heat Pump Target Return Temperature Sensor (Optional)",
           "cooling_active_entity": "Passive Cooling Active Entity (Optional)",
           "weather_entity": "Weather Forecast Entity",
           "cloud_coverage_entity": "Cloud Coverage Sensor Override (%, Optional)",
@@ -35,6 +37,7 @@
           "floor_area_m2": "Floor Area (m²)",
           "floor_type": "Floor Finish (tile / mixed / hardwood / carpet)",
           "covered_floor_pct": "Floor Covered by Rugs/Beds (%)",
+          "envelope_loss_factor": "Envelope Heat-Loss Multiplier (1.0 = normal, >1 = high loss / attic)",
           "target_heat_c": "Default Heating Target (°C)",
           "target_cool_c": "Default Cooling Target (°C)",
           "cooling_priority_offset_c": "Cooling Priority Offset (°C)",
@@ -71,6 +74,8 @@
           "flow_out_entity": "Return (Flow-Out) Temperature Sensor",
           "outdoor_temp_entity": "Outdoor Temperature Sensor",
           "luxtronik_correction_entity": "Luxtronik Target Correction Number (Optional)",
+          "brine_in_entity": "Brine Input / Heat Source Temperature Sensor (Optional)",
+          "hp_target_temp_entity": "Heat Pump Target Return Temperature Sensor (Optional)",
           "cooling_active_entity": "Passive Cooling Active Entity (Optional)",
           "weather_entity": "Weather Forecast Entity",
           "cloud_coverage_entity": "Cloud Coverage Sensor Override (%, Optional)",
@@ -102,6 +107,7 @@
           "floor_area_m2": "Floor Area (m²)",
           "floor_type": "Floor Finish (tile / mixed / hardwood / carpet)",
           "covered_floor_pct": "Floor Covered by Rugs/Beds (%)",
+          "envelope_loss_factor": "Envelope Heat-Loss Multiplier (1.0 = normal, >1 = high loss / attic)",
           "target_heat_c": "Default Heating Target (°C)",
           "target_cool_c": "Default Cooling Target (°C)",
           "cooling_priority_offset_c": "Cooling Priority Offset (°C)",
@@ -128,6 +134,7 @@
           "floor_area_m2": "Floor Area (m²)",
           "floor_type": "Floor Finish (tile / mixed / hardwood / carpet)",
           "covered_floor_pct": "Floor Covered by Rugs/Beds (%)",
+          "envelope_loss_factor": "Envelope Heat-Loss Multiplier (1.0 = normal, >1 = high loss / attic)",
           "target_heat_c": "Default Heating Target (°C)",
           "target_cool_c": "Default Cooling Target (°C)",
           "cooling_priority_offset_c": "Cooling Priority Offset (°C)",
@@ -302,7 +309,12 @@
           "max_luxtronik_writes_per_day": "Max Luxtronik Writes per 24h",
           "luxtronik_cooldown_hours": "Luxtronik Write Cooldown (hours)",
           "luxtronik_suppress_offset_k": "Luxtronik Overheat Suppress Offset (K, e.g. -0.5)",
-          "luxtronik_boost_offset_k": "Luxtronik Underheat / PV Boost Offset (K, e.g. +0.5)"
+          "luxtronik_boost_offset_k": "Luxtronik Underheat / PV Boost Offset (K, e.g. +0.5)",
+          "brine_cycle_trim_enabled": "Enable Brine-Drop Long-Cycle Curve Trim",
+          "brine_trim_min_minutes": "Brine Trim Min Cycle Age (minutes)",
+          "brine_trim_drop_k": "Brine Drop Trigger Threshold (K)",
+          "brine_trim_max_offset_k": "Brine Trim Curve Offset (K, e.g. -2.0)",
+          "brine_trim_hold_minutes": "Brine Trim Post-Stop Hold Duration (minutes)"
         }
       }
     }

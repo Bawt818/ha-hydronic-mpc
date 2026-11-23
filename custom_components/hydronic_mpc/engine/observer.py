@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from collections import deque
 from typing import Any
 
 from .comfort import is_dew_point_safe, operative_temperature
