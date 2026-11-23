@@ -9,6 +9,13 @@ from .linalg import eye, mat_add, mat_inv, mat_mul, mat_sub, transpose, zeros
 from .models import SystemConfig, TelemetrySnapshot, ZoneEstimate
 from .thermal import compute_ufh_power_w, step_thermal_model
 
+HORIZON_TARGETS: dict[str, float] = {
+    "30m": 1800.0,
+    "1h": 3600.0,
+    "2h": 7200.0,
+    "4h": 14400.0,
+}
+
 
 class CoupledThermalObserver:
     """Tracks [T_air, T_slab, d_bias] across N coupled zones in pure Python."""
@@ -38,6 +45,11 @@ class CoupledThermalObserver:
         self.u_out_scale: dict[str, float] = {z.id: 1.0 for z in config.zones}
         self.solar_mult: dict[str, float] = {z.id: 1.0 for z in config.zones}
         self.rolling_mae_c: float = 0.0
+        self.horizon_mae_c: dict[str, float] = {k: 0.0 for k in HORIZON_TARGETS}
+        self.zone_horizon_mae_c: dict[str, dict[str, float]] = {
+            k: {} for k in HORIZON_TARGETS
+        }
+        self._ol_history: deque[dict[str, Any]] = deque(maxlen=1000)
         self._last_comp_on: bool = False
         self._last_seen_temp_ts: dict[str, float] = {}
         self._initialized_from_sensors: bool = bool(initial_temps)
@@ -80,6 +92,15 @@ class CoupledThermalObserver:
 
         if len(self.P) != 3 * self.n:
             self.P = self._initial_cov()
+        new_ids = [z.id for z in config.zones]
+        if new_ids != list(old_idx.keys()):
+            self._ol_history.clear()
+            valid_ids = set(new_ids)
+            for h_key in HORIZON_TARGETS:
+                existing = self.zone_horizon_mae_c.get(h_key, {})
+                self.zone_horizon_mae_c[h_key] = {
+                    zid: val for zid, val in existing.items() if zid in valid_ids
+                }
 
     def _build_jacobian(self, dt_s: float) -> list[list[float]]:
         """Build discrete-time Jacobian F (3N x 3N) for covariance propagation."""
@@ -331,6 +352,8 @@ class CoupledThermalObserver:
             "u_out_scale": dict(self.u_out_scale),
             "solar_mult": dict(self.solar_mult),
             "rolling_mae_c": self.rolling_mae_c,
+            "horizon_mae_c": dict(self.horizon_mae_c),
+            "zone_horizon_mae_c": {k: dict(v) for k, v in self.zone_horizon_mae_c.items()},
             "last_seen_temp_ts": dict(self._last_seen_temp_ts),
         }
 
@@ -364,6 +387,22 @@ class CoupledThermalObserver:
         for zid, val in data.get("solar_mult", {}).items():
             obs.solar_mult[str(zid)] = max(0.50, min(1.60, float(val)))
         obs.rolling_mae_c = float(data.get("rolling_mae_c", 0.0))
+        saved_hmae = data.get("horizon_mae_c", {})
+        if isinstance(saved_hmae, dict):
+            for h_key in HORIZON_TARGETS:
+                if h_key in saved_hmae:
+                    obs.horizon_mae_c[h_key] = max(0.0, float(saved_hmae[h_key]))
+        saved_zhmae = data.get("zone_horizon_mae_c", {})
+        if isinstance(saved_zhmae, dict):
+            valid_ids = {z.id for z in config.zones}
+            for h_key in HORIZON_TARGETS:
+                raw_map = saved_zhmae.get(h_key, {})
+                if isinstance(raw_map, dict):
+                    obs.zone_horizon_mae_c[h_key] = {
+                        str(k): max(0.0, float(v))
+                        for k, v in raw_map.items()
+                        if str(k) in valid_ids
+                    }
         obs._last_seen_temp_ts = {
             str(k): float(v) for k, v in data.get("last_seen_temp_ts", {}).items()
         }

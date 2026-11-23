@@ -42,6 +42,11 @@ async def async_setup_entry(
         [
             HubDiagnosticSensor(coordinator, entry, "active_flow_fraction"),
             HubDiagnosticSensor(coordinator, entry, "rolling_mae"),
+            HubDiagnosticSensor(coordinator, entry, "mae_30m"),
+            HubDiagnosticSensor(coordinator, entry, "mae_1h"),
+            HubDiagnosticSensor(coordinator, entry, "mae_2h"),
+            HubDiagnosticSensor(coordinator, entry, "mae_4h"),
+            HubDiagnosticSensor(coordinator, entry, "required_return_temp"),
             HubDiagnosticSensor(coordinator, entry, "luxtronik_writes_today"),
             HubDiagnosticSensor(coordinator, entry, "weather_forecast_status"),
             HubDiagnosticSensor(coordinator, entry, "schedule_pv_status"),
@@ -136,6 +141,19 @@ class HubDiagnosticSensor(CoordinatorEntity[HydronicMPCCoordinator], SensorEntit
             self._attr_device_class = SensorDeviceClass.TEMPERATURE
             self._attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
             self._attr_suggested_display_precision = 2
+        elif metric in ("mae_30m", "mae_1h", "mae_2h", "mae_4h"):
+            horizon_label = metric.removeprefix("mae_")
+            self._attr_name = f"Open-Loop Prediction MAE ({horizon_label})"
+            self._attr_device_class = SensorDeviceClass.TEMPERATURE
+            self._attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+            self._attr_suggested_display_precision = 2
+            self._attr_entity_category = EntityCategory.DIAGNOSTIC
+        elif metric == "required_return_temp":
+            self._attr_name = "Required Return Temperature"
+            self._attr_device_class = SensorDeviceClass.TEMPERATURE
+            self._attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+            self._attr_suggested_display_precision = 1
+            self._attr_entity_category = EntityCategory.DIAGNOSTIC
         elif metric == "weather_forecast_status":
             self._attr_name = "Weather Forecast Status"
             self._attr_state_class = None
@@ -156,6 +174,12 @@ class HubDiagnosticSensor(CoordinatorEntity[HydronicMPCCoordinator], SensorEntit
             return round(data.decision.active_flow_fraction * 100.0, 1)
         if self._metric == "rolling_mae":
             return round(self.coordinator.observer.rolling_mae_c, 3)
+        if self._metric in ("mae_30m", "mae_1h", "mae_2h", "mae_4h"):
+            h_key = self._metric.removeprefix("mae_")
+            return round(self.coordinator.observer.horizon_mae_c.get(h_key, 0.0), 3)
+        if self._metric == "required_return_temp":
+            req = data.decision.required_return_temp_c
+            return round(req, 1) if req is not None else None
         if self._metric == "weather_forecast_status":
             return data.weather.status
         if self._metric == "schedule_pv_status":
@@ -169,6 +193,39 @@ class HubDiagnosticSensor(CoordinatorEntity[HydronicMPCCoordinator], SensorEntit
         data = self.coordinator.data
         if not data:
             return {}
+        if self._metric == "rolling_mae":
+            obs = self.coordinator.observer
+            return {
+                "mae_30m_c": round(obs.horizon_mae_c.get("30m", 0.0), 3),
+                "mae_1h_c": round(obs.horizon_mae_c.get("1h", 0.0), 3),
+                "mae_2h_c": round(obs.horizon_mae_c.get("2h", 0.0), 3),
+                "mae_4h_c": round(obs.horizon_mae_c.get("4h", 0.0), 3),
+                "u_out_scale": {k: round(v, 3) for k, v in obs.u_out_scale.items()},
+                "solar_mult": {k: round(v, 3) for k, v in obs.solar_mult.items()},
+            }
+        if self._metric in ("mae_30m", "mae_1h", "mae_2h", "mae_4h"):
+            h_key = self._metric.removeprefix("mae_")
+            z_map = self.coordinator.observer.zone_horizon_mae_c.get(h_key, {})
+            return {
+                "horizon": h_key,
+                "zone_mae_c": {k: round(v, 3) for k, v in z_map.items()},
+            }
+        if self._metric == "required_return_temp":
+            tel = data.telemetry
+            return {
+                "brine_in_temp_c": (
+                    round(tel.brine_in_temp, 2) if tel.brine_in_temp is not None else None
+                ),
+                "brine_drop_k": (
+                    round(tel.brine_drop_k, 2) if tel.brine_drop_k is not None else None
+                ),
+                "brine_trim_active": data.decision.brine_trim_active,
+                "brine_trim_offset_k": data.decision.brine_trim_offset_k,
+                "hp_target_temp_c": (
+                    round(tel.hp_target_temp, 1) if tel.hp_target_temp is not None else None
+                ),
+                "recommended_luxtronik_offset_k": data.decision.recommended_luxtronik_offset_k,
+            }
         if self._metric == "schedule_pv_status":
             tuning = self.coordinator.system_config.tuning
             tel = data.telemetry
