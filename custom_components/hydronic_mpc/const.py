@@ -69,16 +69,18 @@ def compute_zone_thermal_params(
     floor_area_m2: float,
     floor_type: str = "hardwood",
     covered_floor_pct: float = 0.0,
+    envelope_loss_factor: float = 1.0,
 ) -> dict[str, float]:
     """Estimate coupled 2-node thermal parameters from room area and floor finish."""
     area = max(3.0, min(300.0, float(floor_area_m2)))
     cov = max(0.0, min(90.0, float(covered_floor_pct)))
+    env = max(0.5, min(2.5, float(envelope_loss_factor)))
     g_per_m2 = FLOOR_G_SA_PER_M2.get(floor_type, FLOOR_G_SA_PER_M2["hardwood"])
     return {
         "c_slab_mj_k": round(max(2.0, area * 0.42), 2),
         "c_air_mj_k": round(max(1.0, area * 0.14), 2),
         "g_sa_wk": round(max(30.0, area * g_per_m2 * (1.0 - 0.5 * cov / 100.0)), 1),
-        "u_out_wk": round(max(4.0, 4.0 + 0.32 * area), 1),
+        "u_out_wk": round(max(4.0, (4.0 + 0.32 * area) * env), 1),
     }
 
 

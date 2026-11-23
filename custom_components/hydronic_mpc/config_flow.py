@@ -122,6 +122,9 @@ def _zone_form_schema(defaults: dict[str, Any] | None = None, show_add_another: 
             "covered_floor_pct", default=float(d.get("covered_floor_pct", 0.0))
         ): NumberSelector(NumberSelectorConfig(min=0, max=90, step=1, mode=NumberSelectorMode.BOX)),
         vol.Required(
+            "envelope_loss_factor", default=float(d.get("envelope_loss_factor", 1.0))
+        ): NumberSelector(NumberSelectorConfig(min=0.5, max=2.5, step=0.05, mode=NumberSelectorMode.BOX)),
+        vol.Required(
             "target_heat_c", default=float(d.get("target_heat_c", 21.5))
         ): NumberSelector(NumberSelectorConfig(min=15.0, max=26.0, step=0.1, mode=NumberSelectorMode.BOX)),
         vol.Required(
@@ -146,7 +149,10 @@ def _zone_payload_from_input(zone_id: str, user_input: dict[str, Any], existing:
     floor_area = float(user_input["floor_area_m2"])
     floor_type = str(user_input.get("floor_type", "hardwood"))
     covered_pct = float(user_input.get("covered_floor_pct", 0.0))
-    thermal = compute_zone_thermal_params(floor_area, floor_type, covered_pct)
+    env_factor = float(user_input.get("envelope_loss_factor", 1.0))
+    thermal = compute_zone_thermal_params(
+        floor_area, floor_type, covered_pct, envelope_loss_factor=env_factor
+    )
     base = dict(existing or {})
     base.update(
         {
@@ -161,6 +167,7 @@ def _zone_payload_from_input(zone_id: str, user_input: dict[str, Any], existing:
             "floor_area_m2": floor_area,
             "floor_type": floor_type,
             "covered_floor_pct": covered_pct,
+            "envelope_loss_factor": env_factor,
             "c_slab_mj_k": thermal["c_slab_mj_k"],
             "c_air_mj_k": thermal["c_air_mj_k"],
             "g_sa_wk": thermal["g_sa_wk"],

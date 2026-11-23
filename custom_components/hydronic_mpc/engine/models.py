@@ -140,6 +140,7 @@ class ZoneConfig:
     cooling_priority_offset_c: float = 0.0
     night_setback_c: float = 0.0
     pv_precharge_max_c: float = 0.35
+    envelope_loss_factor: float = 1.0
     hvac_mode: str = "heat"  # "heat" | "cool" | "off"
 
     def to_dict(self) -> dict[str, Any]:
@@ -170,6 +171,7 @@ class ZoneConfig:
             cooling_priority_offset_c=float(data.get("cooling_priority_offset_c", 0.0)),
             night_setback_c=min(4.0, max(0.0, float(data.get("night_setback_c", 0.0)))),
             pv_precharge_max_c=min(2.0, max(0.0, float(data.get("pv_precharge_max_c", 0.35)))),
+            envelope_loss_factor=min(2.5, max(0.5, float(data.get("envelope_loss_factor", 1.0)))),
             hvac_mode=str(data.get("hvac_mode", "heat")),
         )
 
@@ -211,6 +213,11 @@ class TuningConfig:
     pv_baseload_w: float = 400.0
     pv_self_consumption_bonus: float = 0.22
     rh_comfort_coeff: float = 0.01
+    brine_cycle_trim_enabled: bool = False
+    brine_trim_min_minutes: int = 75
+    brine_trim_drop_k: float = 2.2
+    brine_trim_max_offset_k: float = -2.0
+    brine_trim_hold_minutes: int = 60
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -294,6 +301,9 @@ class TelemetrySnapshot:
     pv_power_w: float | None = None
     grid_export_w: float | None = None
     pv_forecast_next_hour_w: float | None = None
+    brine_in_temp: float | None = None
+    brine_drop_k: float | None = None
+    hp_target_temp: float | None = None
 
 
 @dataclass
@@ -341,3 +351,6 @@ class ControlDecision:
     pv_forecast_peak_w: float = 0.0
     effective_lower_target_c: dict[str, float] = field(default_factory=dict)
     effective_upper_target_c: dict[str, float] = field(default_factory=dict)
+    required_return_temp_c: float | None = None
+    brine_trim_active: bool = False
+    brine_trim_offset_k: float | None = None

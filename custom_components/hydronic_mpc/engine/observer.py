@@ -296,12 +296,33 @@ class CoupledThermalObserver:
                     continue
                 delta_t = self.t_air[i] - telemetry.outdoor_temp
                 if delta_t > 6.0 and q_sol_list[i] < 40.0 and not telemetry.compressor_on:
-                    # err = T_meas - T_pred: if colder than predicted, increase U_out slightly
+                    # d_bias absorbs steady envelope errors; slowly shift them into u_out_scale
+                    # (tau ~ 5 days of quiet hours) while preserving net heat balance.
                     cur = self.u_out_scale.get(z.id, 1.0)
-                    self.u_out_scale[z.id] = max(0.55, min(1.75, cur - 0.004 * err))
+                    u_eff = max(1.0, z.u_out_wk)
+                    scale_err = -self.d_bias[i] / (u_eff * delta_t)
+                    step_frac = min(dt_s, 900.0) / 432000.0
+                    new_scale = max(0.55, min(1.75, cur + step_frac * scale_err))
+                    delta_scale = new_scale - cur
+                    if delta_scale != 0.0:
+                        self.u_out_scale[z.id] = new_scale
+                        self.d_bias[i] = max(
+                            -1500.0,
+                            min(1500.0, self.d_bias[i] + delta_scale * u_eff * delta_t),
+                        )
                 if q_sol_list[i] > 120.0:
                     cur_s = self.solar_mult.get(z.id, 1.0)
                     self.solar_mult[z.id] = max(0.50, min(1.60, cur_s + 0.004 * err))
+
+        # 4b. Open-loop multi-horizon prediction validation (30m, 1h, 2h, 4h)
+        self._update_open_loop_metrics(
+            now_ts,
+            telemetry.zone_temps,
+            q_ufh,
+            q_sol_list,
+            q_int_list,
+            telemetry.outdoor_temp,
+        )
 
         # 5. Build diagnostic zone estimates
         estimates: list[ZoneEstimate] = []
@@ -341,6 +362,97 @@ class CoupledThermalObserver:
                 )
             )
         return estimates
+
+    def _update_open_loop_metrics(
+        self,
+        now_ts: float,
+        measured_temps: dict[str, float | None],
+        q_ufh: list[float],
+        q_sol: list[float],
+        q_int: list[float],
+        t_out: float,
+    ) -> None:
+        """Roll forward stored past states open-loop (no EKF updates) to measure multi-horizon MAE."""
+        if self.n == 0:
+            return
+        if not self._ol_history or now_ts > float(self._ol_history[-1]["ts"]):
+            self._ol_history.append(
+                {
+                    "ts": float(now_ts),
+                    "t_air": self.t_air[:],
+                    "t_slab": self.t_slab[:],
+                    "d_bias": self.d_bias[:],
+                    "u_scales": [self.u_out_scale.get(z.id, 1.0) for z in self.config.zones],
+                    "q_ufh": list(q_ufh),
+                    "q_sol": list(q_sol),
+                    "q_int": list(q_int),
+                    "t_out": float(t_out),
+                }
+            )
+        while self._ol_history and (now_ts - float(self._ol_history[0]["ts"])) > 17100.0:
+            self._ol_history.popleft()
+
+        if len(self._ol_history) < 2:
+            return
+
+        valid_meas: list[tuple[int, str, float]] = []
+        for i, z in enumerate(self.config.zones):
+            val = measured_temps.get(z.id)
+            if val is not None and math.isfinite(val):
+                valid_meas.append((i, z.id, float(val)))
+        if not valid_meas:
+            return
+
+        hist = list(self._ol_history)
+        last_idx = len(hist) - 1
+        for h_key, horizon_s in HORIZON_TARGETS.items():
+            target_ts = now_ts - horizon_s
+            tol_s = max(300.0, 0.15 * horizon_s)
+            best_idx: int | None = None
+            best_diff = tol_s + 1.0
+            for idx in range(last_idx):
+                diff = abs(float(hist[idx]["ts"]) - target_ts)
+                if diff <= tol_s and diff < best_diff:
+                    best_diff = diff
+                    best_idx = idx
+            if best_idx is None:
+                continue
+
+            start = hist[best_idx]
+            ta = list(start["t_air"])
+            ts = list(start["t_slab"])
+            db = list(start["d_bias"])
+            u_scales = list(start["u_scales"])
+            for j in range(best_idx + 1, last_idx + 1):
+                step_dt = float(hist[j]["ts"]) - float(hist[j - 1]["ts"])
+                if step_dt <= 0.0:
+                    continue
+                ta, ts, db = step_thermal_model(
+                    self.config,
+                    ta,
+                    ts,
+                    db,
+                    step_dt,
+                    hist[j]["q_ufh"],
+                    hist[j]["q_sol"],
+                    hist[j]["q_int"],
+                    hist[j]["t_out"],
+                    u_out_scales=u_scales,
+                )
+
+            errs: list[float] = []
+            z_map = self.zone_horizon_mae_c.setdefault(h_key, {})
+            for zi, zid, meas_val in valid_meas:
+                err = abs(meas_val - ta[zi])
+                errs.append(err)
+                prev_z = z_map.get(zid, 0.0)
+                z_map[zid] = err if prev_z <= 0.0 else (0.95 * prev_z + 0.05 * err)
+            if errs:
+                mean_err = sum(errs) / len(errs)
+                prev_h = self.horizon_mae_c.get(h_key, 0.0)
+                self.horizon_mae_c[h_key] = (
+                    mean_err if prev_h <= 0.0 else (0.95 * prev_h + 0.05 * mean_err)
+                )
 
     def to_dict(self) -> dict[str, Any]:
         return {
