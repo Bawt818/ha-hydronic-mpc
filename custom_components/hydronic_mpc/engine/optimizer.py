@@ -893,8 +893,14 @@ class HydronicMPCOptimizer:
         low_h: list[list[float]],
         high_h: list[list[float]],
         cur_ops: list[float],
+        final_valves: dict[str, bool] | None = None,
     ) -> float | None:
-        """Estimate required hydronic return temperature (°C) over the next 4h."""
+        """Estimate required hydronic return temperature (°C) over the next 4h.
+
+        Uses calling/open zones when any are open so closed coasting zones do not drag
+        the curve down. When all controlled valves are closed, evaluates steady-state
+        envelope demand at nominal daytime setpoints to protect Always-On loops.
+        """
         tuning = config.tuning
         n_steps = len(t_out_h)
         if n_steps == 0:
@@ -902,26 +908,52 @@ class HydronicMPCOptimizer:
         steps_4h = min(n_steps, max(1, 240 // max(10, tuning.step_minutes)))
         t_out_4h = sum(t_out_h[:steps_4h]) / steps_4h
 
+        open_indices = [
+            i
+            for i, z in enumerate(config.zones)
+            if z.hvac_mode == "heat" and final_valves and final_valves.get(z.id, False)
+        ]
+        use_open_only = bool(open_indices)
+        eval_indices = (
+            open_indices
+            if use_open_only
+            else [i for i, z in enumerate(config.zones) if z.hvac_mode == "heat"]
+        )
+        if not eval_indices:
+            return None
+
         all_reqs: list[tuple[Any, float]] = []
         primary_reqs: list[tuple[Any, float]] = []
-        for i, z in enumerate(config.zones):
-            if z.hvac_mode != "heat":
-                continue
-            target_i = (
-                sum(0.5 * (low_h[k][i] + high_h[k][i]) for k in range(steps_4h)) / steps_4h
-            )
-            q_sol_4h = sum(q_sol_h[k][i] for k in range(steps_4h)) / steps_4h
-            q_int_4h = (sum(q_int_h[k][i] for k in range(steps_4h)) / steps_4h) + z.base_gain_w
+        for i in eval_indices:
+            z = config.zones[i]
+            q_sol_4h = 0.8 * (sum(q_sol_h[k][i] for k in range(steps_4h)) / steps_4h)
+            q_int_4h = 0.9 * (sum(q_int_h[k][i] for k in range(steps_4h)) / steps_4h) + z.base_gain_w
             u_eff = z.u_out_wk * observer.u_out_scale.get(z.id, 1.0)
-            q_steady_w = (
-                u_eff * (target_i - t_out_4h)
-                - q_sol_4h
-                - q_int_4h
-                - 0.5 * observer.d_bias[i]
-            )
-            c_tot_j_k = (z.c_slab_mj_k + z.c_air_mj_k) * 1e6
-            q_recharge_w = (c_tot_j_k / 14400.0) * (target_i - cur_ops[i])
-            q_req_w = max(0.0, q_steady_w + 0.5 * q_recharge_w)
+
+            if use_open_only:
+                target_i = (
+                    sum(0.5 * (low_h[k][i] + high_h[k][i]) for k in range(steps_4h)) / steps_4h
+                )
+                q_steady_w = (
+                    u_eff * (target_i - t_out_4h)
+                    - q_sol_4h
+                    - q_int_4h
+                    - 0.5 * observer.d_bias[i]
+                )
+                c_tot_j_k = (z.c_slab_mj_k + z.c_air_mj_k) * 1e6
+                q_recharge_w = (c_tot_j_k / 14400.0) * (target_i - cur_ops[i])
+                q_req_w = max(0.0, q_steady_w + 0.5 * q_recharge_w)
+            else:
+                # All controlled valves closed: protect Always-On loops via nominal steady demand
+                target_i = z.target_heat_c
+                q_steady_w = (
+                    u_eff * (target_i - t_out_4h)
+                    - q_sol_4h
+                    - q_int_4h
+                    - 0.5 * observer.d_bias[i]
+                )
+                q_req_w = max(0.0, q_steady_w)
+
             if q_req_w <= 0.0:
                 t_req_i = target_i
             else:
@@ -931,9 +963,6 @@ class HydronicMPCOptimizer:
             all_reqs.append((z, t_req_i))
             if z.hydraulic_weight >= 1.5:
                 primary_reqs.append((z, t_req_i))
-
-        if not all_reqs:
-            return None
 
         if primary_reqs:
             w_sum = sum(z.hydraulic_weight for z, _ in primary_reqs)
