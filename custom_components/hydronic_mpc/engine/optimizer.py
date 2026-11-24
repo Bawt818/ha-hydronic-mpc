@@ -511,6 +511,7 @@ class HydronicMPCOptimizer:
                     else:
                         high_val = z.target_heat_c + tuning.deadband_c
                 else:
+                    night_target = z.target_heat_c - z.night_setback_c
                     if phase_h[k] == "evening":
                         low_val = z.target_heat_c - tuning.deadband_c
                         high_val = z.target_heat_c + (
@@ -519,10 +520,10 @@ class HydronicMPCOptimizer:
                             else tuning.deadband_c
                         )
                     elif phase_h[k] == "night":
-                        low_val = z.target_heat_c - z.night_setback_c - forgive
-                        high_val = z.target_heat_c + min(tuning.deadband_c, 0.05)
+                        low_val = night_target - forgive
+                        high_val = night_target + tuning.deadband_c
                     else:  # "day"
-                        low_val = z.target_heat_c - z.night_setback_c - 0.5 * forgive
+                        low_val = night_target - 0.5 * forgive
                         if pv_cov_h[k] > 0.25 and z.pv_precharge_max_c > 0.0:
                             high_val = z.target_heat_c + max(
                                 tuning.deadband_c, z.pv_precharge_max_c * pv_cov_h[k]
@@ -774,12 +775,20 @@ class HydronicMPCOptimizer:
                     if (now_ts - last_change_ts.get(z.id, 0.0)) < dwell_s:
                         cost += 0.35
                     if is_heating_now and cur_vec[i] and not cand[i]:
-                        allow_night_close = (
+                        in_setback_hold = (
                             schedule_enabled
                             and z.night_setback_c > 0.0
-                            and phase_h[0] == "night"
-                            and cur_ops[i] >= z.target_heat_c
+                            and (
+                                phase_h[0] == "night"
+                                or (
+                                    phase_h[0] == "day"
+                                    and hrs_to_ev_h[0] > 3.5
+                                    and pv_cov_h[0] <= 0.25
+                                )
+                            )
                         )
+                        night_upper = z.target_heat_c - z.night_setback_c + tuning.deadband_c
+                        allow_night_close = in_setback_hold and (cur_ops[i] >= night_upper)
                         if (
                             not allow_night_close
                             and max(cur_ops[i], peaks[i]) < z.target_heat_c + tuning.hard_overheat_c
@@ -824,6 +833,10 @@ class HydronicMPCOptimizer:
             high_h,
             cur_ops,
             final_valves=final_valves,
+            schedule_enabled=schedule_enabled,
+            phase_h=phase_h,
+            hrs_to_ev_h=hrs_to_ev_h,
+            pv_cov_h=pv_cov_h,
         )
 
         # Optional bounded Luxtronik heating-curve nudge + brine-drop long-cycle trim
@@ -894,6 +907,10 @@ class HydronicMPCOptimizer:
         high_h: list[list[float]],
         cur_ops: list[float],
         final_valves: dict[str, bool] | None = None,
+        schedule_enabled: bool = False,
+        phase_h: list[str] | None = None,
+        hrs_to_ev_h: list[float] | None = None,
+        pv_cov_h: list[float] | None = None,
     ) -> float | None:
         """Estimate required hydronic return temperature (°C) over the next 4h.
 
@@ -931,9 +948,27 @@ class HydronicMPCOptimizer:
             u_eff = z.u_out_wk * observer.u_out_scale.get(z.id, 1.0)
 
             if use_open_only:
-                target_i = (
-                    sum(0.5 * (low_h[k][i] + high_h[k][i]) for k in range(steps_4h)) / steps_4h
-                )
+                step_targets: list[float] = []
+                for k in range(steps_4h):
+                    if (
+                        schedule_enabled
+                        and z.night_setback_c > 0.0
+                        and phase_h is not None
+                        and (
+                            phase_h[k] == "night"
+                            or (
+                                phase_h[k] == "day"
+                                and hrs_to_ev_h is not None
+                                and pv_cov_h is not None
+                                and hrs_to_ev_h[k] > 3.5
+                                and pv_cov_h[k] <= 0.25
+                            )
+                        )
+                    ):
+                        step_targets.append(z.target_heat_c - z.night_setback_c)
+                    else:
+                        step_targets.append(0.5 * (low_h[k][i] + high_h[k][i]))
+                target_i = sum(step_targets) / steps_4h
                 q_steady_w = (
                     u_eff * (target_i - t_out_4h)
                     - q_sol_4h
@@ -941,8 +976,15 @@ class HydronicMPCOptimizer:
                     - 0.5 * observer.d_bias[i]
                 )
                 c_tot_j_k = (z.c_slab_mj_k + z.c_air_mj_k) * 1e6
-                q_recharge_w = (c_tot_j_k / 14400.0) * (target_i - cur_ops[i])
-                q_req_w = max(0.0, q_steady_w + 0.5 * q_recharge_w)
+                raw_def = target_i - cur_ops[i]
+                if abs(raw_def) <= tuning.deadband_c:
+                    eff_def = 0.0
+                elif raw_def > 0.0:
+                    eff_def = raw_def - tuning.deadband_c
+                else:
+                    eff_def = raw_def + tuning.deadband_c
+                q_recharge_w = (c_tot_j_k / 14400.0) * eff_def
+                q_req_w = max(0.0, q_steady_w + 0.35 * q_recharge_w)
             else:
                 # All controlled valves closed: protect Always-On loops via nominal steady demand
                 target_i = z.target_heat_c
