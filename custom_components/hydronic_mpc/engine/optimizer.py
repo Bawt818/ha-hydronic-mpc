@@ -120,8 +120,14 @@ class HydronicMPCOptimizer:
         for k in range(n_steps):
             step_ts_epoch = telemetry.timestamp_utc.timestamp() + (k + 0.5) * dt_s
             step_dt = datetime.fromtimestamp(step_ts_epoch, tz=base_tz)
-            step_dt_local = step_dt.astimezone(local_tz)
-            h_local = step_dt_local.hour + step_dt_local.minute / 60.0 + step_dt_local.second / 3600.0
+            phase_dt_local = (telemetry.timestamp_utc if k == 0 else step_dt).astimezone(
+                local_tz
+            )
+            h_local = (
+                phase_dt_local.hour
+                + phase_dt_local.minute / 60.0
+                + phase_dt_local.second / 3600.0
+            )
             step_local_hours.append(h_local)
 
             # Match closest forecast step
