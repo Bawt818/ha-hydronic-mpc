@@ -744,6 +744,17 @@ class HydronicMPCOptimizer:
                     * (pv_eligible_open_w / max_ctrl_w)
                 )
 
+            # Night coast-down: proactively close setback zones comfortably above night floor
+            if schedule_enabled and phase_h[0] == "night":
+                coast_close_cost = max(0.035, tuning.switch_penalty + 0.015)
+                for i, z in enumerate(config.zones):
+                    if (
+                        cand[i]
+                        and z.night_setback_c > 0.0
+                        and cur_ops[i] > low_h[0][i] + 0.15
+                    ):
+                        cost += coast_close_cost
+
             # Minimum active flow penalty (prevent 1-2 loop solo short-cycling without drafting overheated zones)
             open_ctrl_w = sum(
                 z.hydraulic_weight
@@ -812,6 +823,7 @@ class HydronicMPCOptimizer:
             low_h,
             high_h,
             cur_ops,
+            final_valves=final_valves,
         )
 
         # Optional bounded Luxtronik heating-curve nudge + brine-drop long-cycle trim
