@@ -1140,15 +1140,23 @@ def test_required_return_temp_physics_and_small_zone_cap():
     opt = HydronicMPCOptimizer()
     t0 = datetime(2026, 11, 23, 20, 0, tzinfo=timezone.utc)
 
-    def _run(t_out: float, d_bias: list[float], off_temp: float = 22.0, ghi_cloud: float = 95.0):
-        obs = CoupledThermalObserver(cfg, {"living": 22.0, "office": off_temp})
-        obs.t_slab = [22.3, off_temp + 0.2]
+    def _run(
+        t_out: float,
+        d_bias: list[float],
+        off_temp: float = 22.0,
+        liv_temp: float = 22.0,
+        ghi_cloud: float = 95.0,
+        init_valves: dict[str, bool] | None = None,
+    ):
+        obs = CoupledThermalObserver(cfg, {"living": liv_temp, "office": off_temp})
+        obs.t_slab = [liv_temp + 0.3, off_temp + 0.2]
         obs.d_bias = d_bias[:]
+        valves_in = init_valves or {"living": False, "office": False}
         tel = TelemetrySnapshot(
             timestamp_utc=t0,
-            zone_temps={"living": 22.0, "office": off_temp},
+            zone_temps={"living": liv_temp, "office": off_temp},
             zone_humidities={},
-            valve_open={"living": False, "office": False},
+            valve_open=valves_in,
             compressor_on=False,
             hp_status="no_request",
             hp_heat_output_w=0.0,
@@ -1164,7 +1172,7 @@ def test_required_return_temp_physics_and_small_zone_cap():
             obs,
             tel,
             fc,
-            {"living": False, "office": False},
+            valves_in,
             {"living": 0.0, "office": 0.0},
             t0.timestamp(),
             season_mode="heating",
@@ -1177,13 +1185,40 @@ def test_required_return_temp_physics_and_small_zone_cap():
     assert dec_cold.required_return_temp_c > dec_mild.required_return_temp_c
 
     dec_gain = _run(2.0, [600.0, 200.0])
-    dec_even = _run(2.0, [0.0, 0.0])
+    dec_even = _run(2.0, [0.0, 0.0], liv_temp=21.6)
     assert dec_gain.required_return_temp_c < dec_even.required_return_temp_c
 
     # A single small cold zone (hydraulic_weight < 1.5) pulls required_return_temp up by at most +0.5 K
-    dec_cold_small = _run(2.0, [0.0, 0.0], off_temp=18.5)
-    assert dec_cold_small.required_return_temp_c >= dec_even.required_return_temp_c
-    assert dec_cold_small.required_return_temp_c - dec_even.required_return_temp_c <= 0.51
+    # when both Living (primary) and Office (small) are calling together.
+    obs_pair = CoupledThermalObserver(cfg, {"living": 21.6, "office": 22.0})
+    obs_pair.t_slab = [21.9, 22.2]
+    req_pair_even = opt._compute_required_return_temp(
+        cfg,
+        obs_pair,
+        [2.0] * 8,
+        [[0.0, 0.0]] * 8,
+        [[0.0, 0.0]] * 8,
+        [[21.85, 21.85]] * 8,
+        [[22.15, 22.15]] * 8,
+        [21.6, 22.0],
+        final_valves={"living": True, "office": True},
+    )
+    obs_pair_cold = CoupledThermalObserver(cfg, {"living": 21.6, "office": 18.5})
+    obs_pair_cold.t_slab = [21.9, 18.7]
+    req_pair_cold_small = opt._compute_required_return_temp(
+        cfg,
+        obs_pair_cold,
+        [2.0] * 8,
+        [[0.0, 0.0]] * 8,
+        [[0.0, 0.0]] * 8,
+        [[21.85, 21.85]] * 8,
+        [[22.15, 22.15]] * 8,
+        [21.6, 18.5],
+        final_valves={"living": True, "office": True},
+    )
+    assert req_pair_cold_small is not None and req_pair_even is not None
+    assert req_pair_cold_small >= req_pair_even
+    assert req_pair_cold_small - req_pair_even <= 0.51
 
 
 def test_luxtronik_return_temp_tracking_and_no_oscillation():
@@ -1635,6 +1670,320 @@ def test_luxtronik_restore_never_blocked_and_reserves_return_slot():
         luxtronik_write_history=four_writes_old,
     )
     assert dec_restore.recommended_luxtronik_offset_k == 0.0
+
+
+def test_schedule_phase_clock_aligned_at_2330():
+    cfg = _build_schedule_cfg()
+    opt = HydronicMPCOptimizer()
+    obs = CoupledThermalObserver(cfg, {"living": 22.6, "bedroom": 19.9, "pola": 21.8})
+    obs.t_slab = [22.8, 20.0, 22.0]
+
+    for utc_hr, utc_min, expected in [
+        (22, 17, "evening"),  # 23:17 CET
+        (22, 29, "evening"),  # 23:29 CET
+        (22, 30, "night"),    # 23:30 CET exact transition
+    ]:
+        t_cur = datetime(2026, 11, 23, utc_hr, utc_min, tzinfo=timezone.utc)
+        tel = TelemetrySnapshot(
+            timestamp_utc=t_cur,
+            zone_temps={"living": 22.6, "bedroom": 19.9, "pola": 21.8},
+            zone_humidities={},
+            valve_open={"living": False, "bedroom": False, "pola": False},
+            compressor_on=False,
+            hp_status="no_request",
+            hp_heat_output_w=0.0,
+            flow_in_temp=24.0,
+            flow_out_temp=23.5,
+            outdoor_temp=0.2,
+            cloud_coverage_pct=95.0,
+            weather_condition="cloudy",
+        )
+        fc = [ForecastStep(t_cur + timedelta(hours=h), 0.2, 95.0, "cloudy") for h in range(1, 9)]
+        dec = opt.decide(
+            cfg,
+            obs,
+            tel,
+            fc,
+            {"living": False, "bedroom": False, "pola": False},
+            {},
+            t_cur.timestamp(),
+            season_mode="heating",
+            schedule_enabled=True,
+            local_tz_name="Europe/Warsaw",
+        )
+        assert dec.schedule_phase == expected
+
+
+def test_night_coast_down_closes_open_setback_zones_above_floor():
+    zones = [
+        ZoneConfig(
+            id="living_room",
+            name="Living",
+            temp_entity="sensor.t_liv",
+            valve_entities=["switch.v_liv"],
+            hydraulic_weight=9.1,
+            c_slab_mj_k=35.28,
+            c_air_mj_k=11.76,
+            g_sa_wk=752.2,
+            u_out_wk=30.9,
+            target_heat_c=22.6,
+            night_setback_c=0.3,
+        ),
+        ZoneConfig(
+            id="office",
+            name="Office",
+            temp_entity="sensor.t_off",
+            valve_entities=["switch.v_off"],
+            hydraulic_weight=1.0,
+            c_slab_mj_k=5.04,
+            c_air_mj_k=1.68,
+            g_sa_wk=84.0,
+            u_out_wk=7.8,
+            target_heat_c=22.4,
+            night_setback_c=0.4,
+        ),
+        ZoneConfig(
+            id="pola",
+            name="Pola",
+            temp_entity="sensor.t_pola",
+            valve_entities=["switch.v_pola"],
+            hydraulic_weight=2.4,
+            c_slab_mj_k=15.54,
+            c_air_mj_k=5.18,
+            g_sa_wk=287.1,
+            u_out_wk=19.8,
+            target_heat_c=21.7,
+            night_setback_c=0.5,
+        ),
+    ]
+    cfg = SystemConfig(
+        latitude=51.82,
+        longitude=19.57,
+        zones=zones,
+        tuning=TuningConfig(switch_penalty=0.02, min_active_flow_weight=2.5, min_flow_penalty=0.04),
+    )
+    opt = HydronicMPCOptimizer()
+    t_night = datetime(2026, 11, 23, 22, 40, tzinfo=timezone.utc)  # 23:40 CET
+
+    # 1) Pola & Office open and well above night floor -> both proactively close to coast down
+    obs_above = CoupledThermalObserver(cfg, {"living_room": 22.5, "office": 22.2, "pola": 21.6})
+    obs_above.t_slab = [23.4, 22.9, 22.2]
+    tel_above = TelemetrySnapshot(
+        timestamp_utc=t_night,
+        zone_temps={"living_room": 22.5, "office": 22.2, "pola": 21.6},
+        zone_humidities={},
+        valve_open={"living_room": False, "office": True, "pola": True},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.6,
+        flow_out_temp=24.5,
+        outdoor_temp=0.2,
+        cloud_coverage_pct=95.0,
+        weather_condition="cloudy",
+    )
+    fc = [ForecastStep(t_night + timedelta(hours=h), 0.2, 95.0, "cloudy") for h in range(1, 9)]
+    dec_coast = opt.decide(
+        cfg,
+        obs_above,
+        tel_above,
+        fc,
+        {"living_room": False, "office": True, "pola": True},
+        {"living_room": 0.0, "office": 0.0, "pola": 0.0},
+        t_night.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+    )
+    assert dec_coast.schedule_phase == "night"
+    assert dec_coast.recommended_valves["pola"] is False
+    assert dec_coast.recommended_valves["office"] is False
+
+    # 2) Pola already down near/below night floor (21.1 vs 21.2) -> NOT forced closed
+    obs_low = CoupledThermalObserver(cfg, {"living_room": 22.5, "office": 22.2, "pola": 21.05})
+    obs_low.t_slab = [23.4, 22.9, 21.15]
+    tel_low = TelemetrySnapshot(
+        timestamp_utc=t_night,
+        zone_temps={"living_room": 22.5, "office": 22.2, "pola": 21.05},
+        zone_humidities={},
+        valve_open={"living_room": False, "office": False, "pola": True},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.6,
+        flow_out_temp=24.5,
+        outdoor_temp=0.2,
+        cloud_coverage_pct=95.0,
+        weather_condition="cloudy",
+    )
+    dec_hold_floor = opt.decide(
+        cfg,
+        obs_low,
+        tel_low,
+        fc,
+        {"living_room": False, "office": False, "pola": True},
+        {"living_room": 0.0, "office": 0.0, "pola": 0.0},
+        t_night.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+    )
+    assert dec_hold_floor.recommended_valves["pola"] is True
+
+
+def test_required_return_temp_uses_open_zones_only_and_protects_ao_when_all_closed():
+    zones = [
+        ZoneConfig(
+            id="living_room",
+            name="Living",
+            temp_entity="sensor.t_liv",
+            valve_entities=["switch.v_liv"],
+            hydraulic_weight=9.1,
+            c_slab_mj_k=35.28,
+            c_air_mj_k=11.76,
+            g_sa_wk=752.2,
+            u_out_wk=30.9,
+            target_heat_c=22.6,
+            night_setback_c=0.3,
+        ),
+        ZoneConfig(
+            id="pola",
+            name="Pola",
+            temp_entity="sensor.t_pola",
+            valve_entities=["switch.v_pola"],
+            hydraulic_weight=2.4,
+            c_slab_mj_k=15.54,
+            c_air_mj_k=5.18,
+            g_sa_wk=287.1,
+            u_out_wk=19.8,
+            target_heat_c=21.7,
+            night_setback_c=0.5,
+        ),
+    ]
+    cfg = SystemConfig(latitude=51.82, longitude=19.57, zones=zones)
+    opt = HydronicMPCOptimizer()
+    t_night = datetime(2026, 11, 23, 22, 40, tzinfo=timezone.utc)
+    fc = [ForecastStep(t_night + timedelta(hours=h), 0.2, 95.0, "cloudy") for h in range(1, 9)]
+
+    # 1) When Pola is open & calling and Living is closed+warm, Living must NOT drag down req_return
+    obs = CoupledThermalObserver(cfg, {"living_room": 23.2, "pola": 21.0})
+    obs.t_slab = [23.6, 21.2]
+    tel = TelemetrySnapshot(
+        timestamp_utc=t_night,
+        zone_temps={"living_room": 23.2, "pola": 21.0},
+        zone_humidities={},
+        valve_open={"living_room": False, "pola": True},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.6,
+        flow_out_temp=24.5,
+        outdoor_temp=0.2,
+        cloud_coverage_pct=95.0,
+        weather_condition="cloudy",
+    )
+    dec_pola_only = opt.decide(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {"living_room": False, "pola": True},
+        {"living_room": 0.0, "pola": 0.0},
+        t_night.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+    )
+    assert dec_pola_only.recommended_valves == {"living_room": False, "pola": True}
+
+    # Even if Living becomes much hotter (25.0 C), req_return stays identical because Living is closed
+    obs_hot = CoupledThermalObserver(cfg, {"living_room": 25.0, "pola": 21.0})
+    obs_hot.t_slab = [25.2, 21.2]
+    dec_pola_hot_liv = opt.decide(
+        cfg,
+        obs_hot,
+        tel,
+        fc,
+        {"living_room": False, "pola": True},
+        {"living_room": 0.0, "pola": 0.0},
+        t_night.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+    )
+    assert dec_pola_hot_liv.required_return_temp_c == dec_pola_only.required_return_temp_c
+
+    # 2) All controlled zones closed on a cold night (HASC night setback active):
+    # uses nominal target_heat_c & non-negative steady demand so Always-On bathrooms stay warm
+    obs_all_closed = CoupledThermalObserver(cfg, {"living_room": 22.5, "pola": 21.6})
+    obs_all_closed.t_slab = [23.4, 22.3]
+    tel_closed = TelemetrySnapshot(
+        timestamp_utc=t_night,
+        zone_temps={"living_room": 22.5, "pola": 21.6},
+        zone_humidities={},
+        valve_open={"living_room": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.6,
+        flow_out_temp=24.5,
+        outdoor_temp=0.2,
+        cloud_coverage_pct=95.0,
+        weather_condition="cloudy",
+    )
+    dec_ao = opt.decide(
+        cfg,
+        obs_all_closed,
+        tel_closed,
+        fc,
+        {"living_room": False, "pola": False},
+        {"living_room": 0.0, "pola": 0.0},
+        t_night.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+    )
+    assert dec_ao.recommended_valves == {"living_room": False, "pola": False}
+    assert dec_ao.required_return_temp_c is not None
+    assert dec_ao.required_return_temp_c >= 26.5
+
+    # 3) Verify conservative gain discounts (0.8 solar / 0.9 internal) via direct helper call
+    req_zero_q = opt._compute_required_return_temp(
+        cfg,
+        obs_all_closed,
+        [2.0] * 8,
+        [[0.0, 0.0]] * 8,
+        [[0.0, 0.0]] * 8,
+        [[22.0, 21.2]] * 8,
+        [[22.6, 21.7]] * 8,
+        [22.5, 21.6],
+        final_valves={"living_room": False, "pola": False},
+    )
+    req_with_q = opt._compute_required_return_temp(
+        cfg,
+        obs_all_closed,
+        [2.0] * 8,
+        [[300.0, 200.0]] * 8,
+        [[200.0, 100.0]] * 8,
+        [[22.0, 21.2]] * 8,
+        [[22.6, 21.7]] * 8,
+        [22.5, 21.6],
+        final_valves={"living_room": False, "pola": False},
+    )
+    # Full undiscounted 300+200=500W / 200+100=300W would lower more; discounted retains higher return temp
+    req_full_q = opt._compute_required_return_temp(
+        cfg,
+        obs_all_closed,
+        [2.0] * 8,
+        [[300.0 / 0.8, 200.0 / 0.8]] * 8,
+        [[200.0 / 0.9, 100.0 / 0.9]] * 8,
+        [[22.0, 21.2]] * 8,
+        [[22.6, 21.7]] * 8,
+        [22.5, 21.6],
+        final_valves={"living_room": False, "pola": False},
+    )
+    assert req_zero_q > req_with_q > req_full_q
+
 
 
 
