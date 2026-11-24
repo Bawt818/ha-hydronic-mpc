@@ -1462,17 +1462,17 @@ def test_brine_drop_trim_trigger_hold_and_release_modes():
     assert dec_hold.brine_trim_active is True
     assert dec_hold.recommended_luxtronik_offset_k is None
 
-    # Release on >= 60 min rest even while DHW is active & inside 4h write cooldown (bypass_cooldown=True)
+    # Release on >= 60 min post-compressor rest even inside 4h write cooldown (bypass_cooldown=True)
     tel_dhw_after_rest = TelemetrySnapshot(
         timestamp_utc=t0,
         zone_temps={"living": 21.8, "office": 21.8, "pola": 21.6},
         zone_humidities={},
         valve_open={"living": True, "office": False, "pola": True},
-        compressor_on=True,
-        hp_status="hot_water",
-        hp_heat_output_w=10500.0,
-        flow_in_temp=48.0,
-        flow_out_temp=42.0,
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
         outdoor_temp=2.0,
         luxtronik_offset_k=-2.0,
         hp_target_temp=25.0,
@@ -1984,6 +1984,304 @@ def test_required_return_temp_uses_open_zones_only_and_protects_ao_when_all_clos
     )
     assert req_zero_q > req_with_q > req_full_q
 
+
+def test_brine_trim_not_released_when_valves_close_or_too_soon_after_stop():
+    cfg = _build_test_cfg()
+    cfg.tuning.brine_cycle_trim_enabled = True
+    cfg.tuning.brine_trim_hold_minutes = 45
+    cfg.tuning.luxtronik_cooldown_hours = 1.0
+    opt = HydronicMPCOptimizer()
+    t0 = datetime(2026, 11, 24, 9, 30, 39, tzinfo=timezone.utc)
+    now_ts = t0.timestamp()
+    fc = [ForecastStep(t0 + timedelta(hours=h), 1.0, 80.0, "cloudy") for h in range(1, 9)]
+
+    # Compressor just stopped and previously calling zones closed (open_w 4.0 -> 0.0):
+    # Closing valves MUST NOT release brine trim either 3s or 20 min after stop.
+    obs_warm = CoupledThermalObserver(cfg, {"living": 22.6, "office": 22.0, "pola": 22.0})
+    obs_warm.t_slab = [23.2, 22.6, 22.6]
+    tel_closed = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 22.6, "office": 22.0, "pola": 22.0},
+        zone_humidities={},
+        valve_open={"living": False, "office": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.6,
+        flow_out_temp=24.5,
+        outdoor_temp=1.0,
+        luxtronik_offset_k=-2.0,
+        hp_target_temp=24.7,
+    )
+    for rest_s in (3.0, 1200.0):
+        dec_hold = opt.decide(
+            cfg,
+            obs_warm,
+            tel_closed,
+            fc,
+            {"living": False, "office": False, "pola": False},
+            {"living": 0.0, "office": 0.0, "pola": 0.0},
+            now_ts,
+            season_mode="heating",
+            luxtronik_write_history=[now_ts - rest_s],
+            brine_trim_active=True,
+            brine_trim_offset_k=-2.0,
+            brine_trim_open_w=4.0,
+            comp_stopped_ts=now_ts - rest_s,
+        )
+        assert dec_hold.brine_trim_active is True
+        assert dec_hold.recommended_luxtronik_offset_k is None
+
+    # Open flow increases significantly (4.0 -> 8.0 = +4.0 >= 3.0), but < 300s rest: still held
+    obs_open = CoupledThermalObserver(cfg, {"living": 21.4, "office": 21.8, "pola": 21.7})
+    obs_open.t_slab = [21.6, 22.0, 21.9]
+    tel_open = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.4, "office": 21.8, "pola": 21.7},
+        zone_humidities={},
+        valve_open={"living": True, "office": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.6,
+        flow_out_temp=24.5,
+        outdoor_temp=1.0,
+        luxtronik_offset_k=-2.0,
+        hp_target_temp=24.7,
+    )
+    dec_too_soon = opt.decide(
+        cfg,
+        obs_open,
+        tel_open,
+        fc,
+        {"living": True, "office": False, "pola": False},
+        {"living": 0.0, "office": 0.0, "pola": 0.0},
+        now_ts,
+        season_mode="heating",
+        luxtronik_write_history=[now_ts - 120.0],
+        brine_trim_active=True,
+        brine_trim_offset_k=-2.0,
+        brine_trim_open_w=4.0,
+        comp_stopped_ts=now_ts - 120.0,
+    )
+    assert dec_too_soon.brine_trim_active is True
+    assert dec_too_soon.recommended_luxtronik_offset_k is None
+
+    # Once >= 300s post-stop rest elapsed AND flow increased by >= 3.0 -> releases cleanly
+    dec_rel = opt.decide(
+        cfg,
+        obs_open,
+        tel_open,
+        fc,
+        {"living": True, "office": False, "pola": False},
+        {"living": 0.0, "office": 0.0, "pola": 0.0},
+        now_ts,
+        season_mode="heating",
+        luxtronik_write_history=[now_ts - 360.0],
+        brine_trim_active=True,
+        brine_trim_offset_k=-2.0,
+        brine_trim_open_w=4.0,
+        comp_stopped_ts=now_ts - 360.0,
+    )
+    assert dec_rel.brine_trim_active is False
+    assert dec_rel.recommended_luxtronik_offset_k is not None
+
+
+def test_night_setback_behaves_as_true_setpoint_not_deadband_expansion():
+    zones = [
+        ZoneConfig(
+            id="living_room",
+            name="Living",
+            temp_entity="sensor.t_liv",
+            valve_entities=["switch.v_liv"],
+            hydraulic_weight=9.1,
+            c_slab_mj_k=35.28,
+            c_air_mj_k=11.76,
+            g_sa_wk=752.2,
+            u_out_wk=30.9,
+            target_heat_c=22.6,
+            night_setback_c=0.3,
+        ),
+        ZoneConfig(
+            id="kuba",
+            name="Kuba",
+            temp_entity="sensor.t_kuba",
+            valve_entities=["switch.v_kuba"],
+            hydraulic_weight=3.0,
+            c_slab_mj_k=13.44,
+            c_air_mj_k=4.48,
+            g_sa_wk=239.4,
+            u_out_wk=17.8,
+            target_heat_c=20.8,
+            night_setback_c=0.7,
+        ),
+    ]
+    cfg = SystemConfig(
+        latitude=51.82,
+        longitude=19.57,
+        zones=zones,
+        tuning=TuningConfig(
+            deadband_c=0.15,
+            switch_penalty=0.02,
+            mid_cycle_close_penalty=0.15,
+            min_active_flow_weight=2.5,
+            min_flow_penalty=0.04,
+            luxtronik_suppress_offset_k=-1.5,
+            luxtronik_boost_offset_k=0.5,
+        ),
+    )
+    opt = HydronicMPCOptimizer()
+    t_morn = datetime(2026, 11, 24, 5, 53, tzinfo=timezone.utc)  # 06:53 CET (night phase)
+    fc = [ForecastStep(t_morn + timedelta(hours=h), 0.2, 95.0, "cloudy") for h in range(1, 9)]
+
+    # 1) At 06:53 CET with Kuba slightly below 20.1 night floor (t_op = 19.97):
+    #    opens Kuba, keeps night upper bound at 20.25 (NOT 20.85), and avoids +0.5 K spike
+    obs_open = CoupledThermalObserver(cfg, {"living_room": 22.6, "kuba": 19.7})
+    obs_open.t_slab = [23.0, 20.6]  # operative(19.7, 20.6, alpha=0.72) == 19.95
+    tel_open = TelemetrySnapshot(
+        timestamp_utc=t_morn,
+        zone_temps={"living_room": 22.6, "kuba": 19.7},
+        zone_humidities={},
+        valve_open={"living_room": False, "kuba": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.6,
+        flow_out_temp=24.5,
+        outdoor_temp=0.2,
+        cloud_coverage_pct=95.0,
+        weather_condition="cloudy",
+        luxtronik_offset_k=0.0,
+        hp_target_temp=26.4,
+    )
+    dec_open = opt.decide(
+        cfg,
+        obs_open,
+        tel_open,
+        fc,
+        {"living_room": False, "kuba": False},
+        {"living_room": 0.0, "kuba": 0.0},
+        t_morn.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+    )
+    assert dec_open.schedule_phase == "night"
+    assert dec_open.recommended_valves["kuba"] is True
+    assert abs(dec_open.effective_upper_target_c["kuba"] - 20.25) < 0.01
+    assert dec_open.required_return_temp_c is not None
+    assert dec_open.required_return_temp_c < 27.5
+    assert dec_open.recommended_luxtronik_offset_k is None
+
+    # 2) Once Kuba warms above night_target + deadband (t_op > 20.25) even mid-heating cycle:
+    #    Kuba closes cleanly rather than continuing to heat toward 20.8 C
+    obs_done = CoupledThermalObserver(cfg, {"living_room": 22.6, "kuba": 19.95})
+    obs_done.t_slab = [23.0, 21.4]  # operative(19.95, 21.4, alpha=0.72) == 20.36 > 20.25
+    tel_heating = TelemetrySnapshot(
+        timestamp_utc=t_morn + timedelta(minutes=30),
+        zone_temps={"living_room": 22.6, "kuba": 19.95},
+        zone_humidities={},
+        valve_open={"living_room": False, "kuba": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=10500.0,
+        flow_in_temp=31.0,
+        flow_out_temp=26.5,
+        outdoor_temp=0.2,
+        cloud_coverage_pct=95.0,
+        weather_condition="cloudy",
+        heating_cycle_age_s=1800.0,
+    )
+    dec_done = opt.decide(
+        cfg,
+        obs_done,
+        tel_heating,
+        fc,
+        {"living_room": False, "kuba": True},
+        {"living_room": 0.0, "kuba": 0.0},
+        (t_morn + timedelta(minutes=30)).timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+    )
+    assert dec_done.recommended_valves["kuba"] is False
+
+
+def test_brine_trim_persists_and_triggers_across_heating_dhw_heating():
+    cfg = _build_test_cfg()
+    cfg.tuning.brine_cycle_trim_enabled = True
+    obs = CoupledThermalObserver(cfg, {"living": 21.8, "office": 21.8, "pola": 21.6})
+    obs.t_slab = [22.5, 22.3, 22.1]
+    opt = HydronicMPCOptimizer()
+    t0 = datetime(2026, 11, 24, 14, 15, tzinfo=timezone.utc)
+    fc = [ForecastStep(t0 + timedelta(hours=h), 2.0, 95.0, "cloudy") for h in range(1, 9)]
+
+    # 1) Second heating sub-cycle right after DHW: heating_cycle_age_s only 10 min,
+    #    but continuous compressor_cycle_age_s is 90 min and brine dropped 3.0 K -> triggers -2.0 K
+    tel_post_dhw_heat = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.8, "office": 21.8, "pola": 21.6},
+        zone_humidities={},
+        valve_open={"living": True, "office": False, "pola": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=10500.0,
+        flow_in_temp=32.0,
+        flow_out_temp=27.0,
+        outdoor_temp=2.0,
+        luxtronik_offset_k=0.0,
+        heating_cycle_age_s=600.0,
+        compressor_cycle_age_s=5400.0,
+        brine_in_temp=3.5,
+        brine_drop_k=3.0,
+    )
+    dec_heat = opt.decide(
+        cfg,
+        obs,
+        tel_post_dhw_heat,
+        fc,
+        {"living": True, "office": False, "pola": False},
+        {"living": 0.0, "office": 0.0, "pola": 0.0},
+        t0.timestamp(),
+        season_mode="heating",
+    )
+    assert dec_heat.brine_trim_active is True
+    assert dec_heat.recommended_luxtronik_offset_k == -2.0
+
+    # 2) While DHW is still running (compressor_on=True), brine trim holds/triggers and never starts rest release
+    tel_during_dhw = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.8, "office": 21.8, "pola": 21.6},
+        zone_humidities={},
+        valve_open={"living": True, "office": False, "pola": False},
+        compressor_on=True,
+        hp_status="hot_water",
+        hp_heat_output_w=10500.0,
+        flow_in_temp=48.0,
+        flow_out_temp=42.0,
+        outdoor_temp=2.0,
+        luxtronik_offset_k=-2.0,
+        heating_cycle_age_s=None,
+        compressor_cycle_age_s=5400.0,
+        brine_in_temp=3.5,
+        brine_drop_k=3.0,
+    )
+    dec_dhw = opt.decide(
+        cfg,
+        obs,
+        tel_during_dhw,
+        fc,
+        {"living": True, "office": False, "pola": False},
+        {"living": 0.0, "office": 0.0, "pola": 0.0},
+        t0.timestamp(),
+        season_mode="heating",
+        brine_trim_active=True,
+        brine_trim_offset_k=-2.0,
+        brine_trim_open_w=8.0,
+        comp_stopped_ts=t0.timestamp() - 4000.0,
+    )
+    assert dec_dhw.brine_trim_active is True
+    assert dec_dhw.recommended_luxtronik_offset_k is None
 
 
 

@@ -755,16 +755,29 @@ def test_brine_baseline_stagnant_guard_shadow_safety_and_new_sensors():
         assert d0.telemetry.brine_drop_k is None
 
         # 3. After >= 240s circulation: brine baseline latches at 7.0 C
+        coord._comp_started_ts -= 300.0
         coord._heating_started_ts -= 300.0
         states_map["sensor.brine_in"] = ("7.0", {})
         d1 = await coord._async_update_data()
         assert coord._brine_baseline_c == 7.0
         assert d1.telemetry.brine_drop_k == 0.0
 
-        # 4. At 80 min & 2.5 K brine drop in shadow_mode: decision flags trim, but NO write & NO latch
-        coord._heating_started_ts -= 4800.0
+        # 3b. Switch to hot_water (DHW) while compressor stays ON -> baseline & compressor timer preserved!
+        saved_comp_ts = coord._comp_started_ts
+        states_map["sensor.hp_status"] = ("hot_water", {})
+        states_map["sensor.brine_in"] = ("5.5", {})
+        d_dhw = await coord._async_update_data()
+        assert coord._comp_started_ts == saved_comp_ts
+        assert coord._heating_started_ts is None
+        assert coord._brine_baseline_c == 7.0
+        assert d_dhw.telemetry.brine_drop_k == 1.5
+
+        # Switch back to heating right before reaching 80 min compressor age -> preserves cumulative brine drop
+        states_map["sensor.hp_status"] = ("heating", {})
+        coord._comp_started_ts -= 4800.0
         states_map["sensor.brine_in"] = ("4.5", {})
         d2 = await coord._async_update_data()
+        assert d2.telemetry.compressor_cycle_age_s >= 4800.0
         assert d2.telemetry.brine_drop_k == 2.5
         assert d2.decision.brine_trim_active is True
         assert coord._brine_trim_active is False

@@ -298,6 +298,7 @@ class TelemetrySnapshot:
     weather_condition: str | None = None
     luxtronik_offset_k: float | None = None
     heating_cycle_age_s: float | None = None
+    compressor_cycle_age_s: float | None = None
     pv_power_w: float | None = None
     grid_export_w: float | None = None
     pv_forecast_next_hour_w: float | None = None

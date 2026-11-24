@@ -1060,7 +1060,7 @@ class HydronicMPCOptimizer:
         bypass_cooldown = False
         bypass_budget = False
         if tuning.brine_cycle_trim_enabled:
-            if is_heating_now:
+            if telemetry.compressor_on:
                 if brine_trim_active:
                     held = (
                         brine_trim_offset_k
@@ -1071,11 +1071,12 @@ class HydronicMPCOptimizer:
                         return held, True, held
                     return None, True, held
 
-                age_min = (
-                    telemetry.heating_cycle_age_s / 60.0
-                    if telemetry.heating_cycle_age_s is not None
-                    else 0.0
+                cycle_age_s = (
+                    telemetry.compressor_cycle_age_s
+                    if telemetry.compressor_cycle_age_s is not None
+                    else telemetry.heating_cycle_age_s
                 )
+                age_min = cycle_age_s / 60.0 if cycle_age_s is not None else 0.0
                 drop_k = telemetry.brine_drop_k
                 if (
                     drop_k is not None
@@ -1095,8 +1096,10 @@ class HydronicMPCOptimizer:
                     (now_ts - comp_stopped_ts) if comp_stopped_ts is not None else 0.0
                 )
                 hold_elapsed = rest_elapsed_s >= (float(tuning.brine_trim_hold_minutes) * 60.0)
-                flow_shifted = (brine_trim_open_w is not None) and (
-                    abs(open_w - brine_trim_open_w) >= 3.0
+                flow_shifted = (
+                    (brine_trim_open_w is not None)
+                    and (rest_elapsed_s >= 300.0)
+                    and ((open_w - brine_trim_open_w) >= 3.0)
                 )
                 if not (hold_elapsed or flow_shifted):
                     return None, True, brine_trim_offset_k

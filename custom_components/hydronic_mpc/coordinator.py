@@ -131,7 +131,8 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._last_tick_ts: float | None = None
         self._tick_count: int = 0
         self._heating_started_ts: float | None = None
-        self._was_heating: bool = False
+        self._comp_started_ts: float | None = None
+        self._was_comp_on: bool = False
         self._comp_stopped_ts: float | None = None
         self._brine_baseline_c: float | None = None
         self._brine_trim_active: bool = False
@@ -542,13 +543,21 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         if is_heating_now:
             if self._heating_started_ts is None:
                 self._heating_started_ts = now_ts
-                self._brine_baseline_c = None
             heating_cycle_age_s: float | None = max(0.0, now_ts - self._heating_started_ts)
+        else:
+            self._heating_started_ts = None
+            heating_cycle_age_s = None
+
+        if comp_on:
+            if self._comp_started_ts is None:
+                self._comp_started_ts = now_ts
+                self._brine_baseline_c = None
+            compressor_cycle_age_s: float | None = max(0.0, now_ts - self._comp_started_ts)
             self._comp_stopped_ts = None
             if (
                 brine_in_c is not None
                 and self._brine_baseline_c is None
-                and heating_cycle_age_s >= 240.0
+                and compressor_cycle_age_s >= 240.0
             ):
                 self._brine_baseline_c = brine_in_c
             brine_drop_k: float | None = (
@@ -556,16 +565,16 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 if (brine_in_c is not None and self._brine_baseline_c is not None)
                 else None
             )
-            self._was_heating = True
+            self._was_comp_on = True
         else:
-            if self._was_heating or (
+            if self._was_comp_on or (
                 self._brine_trim_active and self._comp_stopped_ts is None
             ):
                 self._comp_stopped_ts = now_ts
-            self._was_heating = False
-            self._heating_started_ts = None
+            self._was_comp_on = False
+            self._comp_started_ts = None
             self._brine_baseline_c = None
-            heating_cycle_age_s = None
+            compressor_cycle_age_s = None
             brine_drop_k = None
 
         pv_power_w = self._read_power_w(self._hub_val(CONF_PV_POWER_ENTITY))
@@ -597,6 +606,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 self._hub_val(CONF_LUXTRONIK_CORRECTION_ENTITY)
             ),
             heating_cycle_age_s=heating_cycle_age_s,
+            compressor_cycle_age_s=compressor_cycle_age_s,
             pv_power_w=pv_power_w,
             grid_export_w=grid_export_w,
             pv_forecast_next_hour_w=pv_forecast_next_hour_w,
