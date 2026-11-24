@@ -61,6 +61,7 @@ from .engine.solar import compute_zone_solar_watts, solar_position
 
 _LOGGER = logging.getLogger(__name__)
 _UNAVAILABLE = {"unavailable", "unknown", "none", ""}
+_DHW_STATUSES = {"hot_water", "domestic_water", "dhw", "domestic_hot_water"}
 
 
 @dataclass
@@ -134,6 +135,8 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._comp_started_ts: float | None = None
         self._was_comp_on: bool = False
         self._comp_stopped_ts: float | None = None
+        self._was_dhw_active: bool = False
+        self._dhw_ended_ts: float | None = None
         self._brine_baseline_c: float | None = None
         self._brine_trim_active: bool = False
         self._brine_trim_offset_k: float | None = None
@@ -240,6 +243,8 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._brine_trim_open_w = float(raw_trim_w) if raw_trim_w is not None else None
         raw_stop_ts = stored.get("comp_stopped_ts")
         self._comp_stopped_ts = float(raw_stop_ts) if raw_stop_ts is not None else None
+        raw_dhw_ts = stored.get("dhw_ended_ts")
+        self._dhw_ended_ts = float(raw_dhw_ts) if raw_dhw_ts is not None else None
         self._apply_runtime_zone_overrides()
 
     async def async_save_storage(self) -> None:
@@ -264,6 +269,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 "brine_trim_offset_k": self._brine_trim_offset_k,
                 "brine_trim_open_w": self._brine_trim_open_w,
                 "comp_stopped_ts": self._comp_stopped_ts,
+                "dhw_ended_ts": self._dhw_ended_ts,
             }
         )
 
@@ -562,6 +568,26 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             self._heating_started_ts = None
             heating_cycle_age_s = None
 
+        is_dhw_now = comp_on and hp_status.lower() in _DHW_STATUSES
+        if is_dhw_now:
+            self._was_dhw_active = True
+            self._dhw_ended_ts = None
+        else:
+            if self._was_dhw_active:
+                self._dhw_ended_ts = now_ts
+                self._was_dhw_active = False
+            if (
+                is_heating_now
+                and heating_cycle_age_s is not None
+                and heating_cycle_age_s >= 180.0
+            ):
+                self._dhw_ended_ts = None
+        seconds_since_dhw_end: float | None = (
+            max(0.0, now_ts - self._dhw_ended_ts)
+            if (not is_dhw_now and self._dhw_ended_ts is not None)
+            else None
+        )
+
         if comp_on:
             if self._comp_started_ts is None:
                 self._comp_started_ts = now_ts
@@ -627,6 +653,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             brine_in_temp=brine_in_c,
             brine_drop_k=brine_drop_k,
             hp_target_temp=hp_target_temp_c,
+            seconds_since_dhw_end=seconds_since_dhw_end,
         )
 
         cur_el, _ = solar_position(
@@ -786,6 +813,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 blocking=True,
             )
             self.luxtronik_write_history.append(now_ts)
+            await self.async_save_storage()
 
         if self.luxtronik_nudge_enabled and corr_entity:
             was_active = self._brine_trim_active

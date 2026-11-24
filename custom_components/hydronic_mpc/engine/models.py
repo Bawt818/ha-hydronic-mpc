@@ -218,6 +218,10 @@ class TuningConfig:
     brine_trim_drop_k: float = 2.2
     brine_trim_max_offset_k: float = -2.0
     brine_trim_hold_minutes: int = 60
+    post_dhw_bonus_enabled: bool = False
+    post_dhw_delay_minutes: int = 10
+    post_dhw_window_end_minutes: int = 40
+    post_dhw_bonus: float = 0.06
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -305,6 +309,7 @@ class TelemetrySnapshot:
     brine_in_temp: float | None = None
     brine_drop_k: float | None = None
     hp_target_temp: float | None = None
+    seconds_since_dhw_end: float | None = None
 
 
 @dataclass
@@ -355,3 +360,4 @@ class ControlDecision:
     required_return_temp_c: float | None = None
     brine_trim_active: bool = False
     brine_trim_offset_k: float | None = None
+    post_dhw_bonus_active: bool = False

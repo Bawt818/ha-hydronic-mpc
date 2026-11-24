@@ -923,6 +923,24 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                 ): NumberSelector(
                     NumberSelectorConfig(min=15, max=180, step=5, mode=NumberSelectorMode.BOX)
                 ),
+                vol.Required(
+                    "post_dhw_bonus_enabled", default=bool(t["post_dhw_bonus_enabled"])
+                ): BooleanSelector(),
+                vol.Required(
+                    "post_dhw_delay_minutes", default=t["post_dhw_delay_minutes"]
+                ): NumberSelector(
+                    NumberSelectorConfig(min=0, max=30, step=1, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required(
+                    "post_dhw_window_end_minutes", default=t["post_dhw_window_end_minutes"]
+                ): NumberSelector(
+                    NumberSelectorConfig(min=15, max=90, step=5, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required(
+                    "post_dhw_bonus", default=t["post_dhw_bonus"]
+                ): NumberSelector(
+                    NumberSelectorConfig(min=0.0, max=0.25, step=0.01, mode=NumberSelectorMode.BOX)
+                ),
             }
         )
         return self.async_show_form(step_id="tuning", data_schema=schema)

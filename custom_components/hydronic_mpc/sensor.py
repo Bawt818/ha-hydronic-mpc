@@ -225,6 +225,12 @@ class HubDiagnosticSensor(CoordinatorEntity[HydronicMPCCoordinator], SensorEntit
                     round(tel.hp_target_temp, 1) if tel.hp_target_temp is not None else None
                 ),
                 "recommended_luxtronik_offset_k": data.decision.recommended_luxtronik_offset_k,
+                "post_dhw_bonus_active": data.decision.post_dhw_bonus_active,
+                "minutes_since_dhw_end": (
+                    round(tel.seconds_since_dhw_end / 60.0, 1)
+                    if tel.seconds_since_dhw_end is not None
+                    else None
+                ),
             }
         if self._metric == "schedule_pv_status":
             tuning = self.coordinator.system_config.tuning

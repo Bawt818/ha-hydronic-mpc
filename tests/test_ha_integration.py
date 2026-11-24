@@ -53,6 +53,7 @@ def test_json_manifests_and_syntax():
     assert "switch_penalty" in strings["options"]["step"]["tuning"]["data"]
     assert "luxtronik_suppress_offset_k" in strings["options"]["step"]["tuning"]["data"]
     assert "brine_cycle_trim_enabled" in strings["options"]["step"]["tuning"]["data"]
+    assert "post_dhw_bonus_enabled" in strings["options"]["step"]["tuning"]["data"]
     assert "brine_in_entity" in strings["options"]["step"]["hub_settings"]["data"]
     assert "hp_target_temp_entity" in strings["options"]["step"]["hub_settings"]["data"]
     assert "envelope_loss_factor" in strings["options"]["step"]["zone_edit_form"]["data"]
@@ -891,6 +892,171 @@ def test_internal_gains_split_power_burst_vs_state_step():
         assert q_burst["living"] == 2979.0  # oven burst >600W only; state_step fireplace excluded
         assert q_total["kuba"] == 200.0
         assert q_burst["kuba"] == 0.0
+
+    asyncio.run(_run())
+
+
+def test_coordinator_dhw_end_tracking_persistence_and_heating_reset():
+    states_map = {
+        "binary_sensor.comp": ("on", {}),
+        "sensor.hp_status": ("hot_water", {}),
+        "sensor.t_out": ("8.0", {}),
+        "sensor.t_liv": ("21.95", {}),
+        "switch.liv_1": ("off", {}),
+        "sensor.hp_target_temp": ("26.5", {}),
+    }
+
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        sensor_mod = importlib.import_module("custom_components.hydronic_mpc.sensor")
+        hass = HomeAssistant(states_map)
+        entry = ConfigEntry(
+            "entry_dhw_track",
+            {
+                "hub_name": "Hydronic Coupled MPC",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "outdoor_temp_entity": "sensor.t_out",
+                "hp_target_temp_entity": "sensor.hp_target_temp",
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.t_liv",
+                        "valve_entities": ["switch.liv_1"],
+                        "normally_closed": True,
+                        "hydraulic_weight": 8.0,
+                        "target_heat_c": 22.0,
+                    }
+                ],
+                "tuning": {
+                    "post_dhw_bonus_enabled": True,
+                    "post_dhw_delay_minutes": 10,
+                    "post_dhw_window_end_minutes": 40,
+                    "post_dhw_bonus": 0.06,
+                },
+            },
+        )
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+
+        # 1. During DHW: active flag set, _dhw_ended_ts is None
+        d_dhw = await coord._async_update_data()
+        assert coord._was_dhw_active is True
+        assert coord._dhw_ended_ts is None
+        assert d_dhw.telemetry.seconds_since_dhw_end is None
+
+        # 2. DHW ends (no_request): latches _dhw_ended_ts and starts elapsed timer
+        states_map["binary_sensor.comp"] = ("off", {})
+        states_map["sensor.hp_status"] = ("no_request", {})
+        d_end = await coord._async_update_data()
+        assert coord._was_dhw_active is False
+        assert coord._dhw_ended_ts is not None
+        assert d_end.telemetry.seconds_since_dhw_end is not None
+        assert d_end.telemetry.seconds_since_dhw_end < 5.0
+
+        # 3. 15 min after DHW end: bonus becomes active and sensor exposes attributes
+        coord._dhw_ended_ts -= 900.0
+        d_15m = await coord._async_update_data()
+        assert 895.0 <= d_15m.telemetry.seconds_since_dhw_end <= 910.0
+        assert d_15m.decision.post_dhw_bonus_active is True
+        coord.data = d_15m
+        req_s = sensor_mod.HubDiagnosticSensor(coord, entry, "required_return_temp")
+        assert req_s.extra_state_attributes["post_dhw_bonus_active"] is True
+        assert req_s.extra_state_attributes["minutes_since_dhw_end"] >= 15.0
+
+        # 4. Persistence across save/load restores _dhw_ended_ts
+        saved_ts = coord._dhw_ended_ts
+        await coord.async_save_storage()
+        coord2 = coord_mod.HydronicMPCCoordinator(hass, entry)
+        await coord2.async_load_storage()
+        assert coord2._dhw_ended_ts == saved_ts
+
+        # 5. Sustained heating run (>= 180s) clears _dhw_ended_ts so it won't re-trigger later
+        states_map["binary_sensor.comp"] = ("on", {})
+        states_map["sensor.hp_status"] = ("heating", {})
+        d_heat0 = await coord._async_update_data()
+        assert d_heat0.telemetry.heating_cycle_age_s == 0.0
+        coord._heating_started_ts -= 200.0
+        d_heat1 = await coord._async_update_data()
+        assert coord._dhw_ended_ts is None
+        assert d_heat1.telemetry.seconds_since_dhw_end is None
+        assert d_heat1.decision.post_dhw_bonus_active is False
+
+    asyncio.run(_run())
+
+
+def test_luxtronik_write_persisted_immediately_to_storage():
+    states_map = {
+        "binary_sensor.comp": ("off", {}),
+        "sensor.hp_status": ("no_request", {}),
+        "sensor.t_out": ("8.0", {}),
+        "sensor.t_liv": ("21.85", {}),
+        "switch.liv_1": ("on", {}),
+        "sensor.hp_target_temp": ("28.5", {}),
+        "number.lux_corr": ("0.0", {}),
+    }
+
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        hass = HomeAssistant(states_map)
+        entry = ConfigEntry(
+            "entry_lux_persist",
+            {
+                "hub_name": "Hydronic Coupled MPC",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "outdoor_temp_entity": "sensor.t_out",
+                "luxtronik_correction_entity": "number.lux_corr",
+                "hp_target_temp_entity": "sensor.hp_target_temp",
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.t_liv",
+                        "valve_entities": ["switch.liv_1"],
+                        "normally_closed": True,
+                        "hydraulic_weight": 8.0,
+                        "c_slab_mj_k": 20.0,
+                        "c_air_mj_k": 3.0,
+                        "g_sa_wk": 500.0,
+                        "u_out_wk": 28.0,
+                        "target_heat_c": 22.0,
+                    }
+                ],
+                "tuning": {
+                    "min_active_flow_weight": 4.5,
+                    "luxtronik_suppress_offset_k": -1.5,
+                    "luxtronik_cooldown_hours": 1.0,
+                    "max_luxtronik_writes_per_day": 6,
+                },
+            },
+        )
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        coord.shadow_mode = False
+        coord.luxtronik_nudge_enabled = True
+
+        # Tick 1 alone (_tick_count == 1, NOT a multiple of 6): triggers Luxtronik write and saves immediately
+        await coord._async_update_data()
+        num_calls = [c for c in hass.services.calls if c[0] == "number" and c[1] == "set_value"]
+        assert len(num_calls) == 1
+        assert len(coord.luxtronik_write_history) == 1
+        saved_ts = coord.luxtronik_write_history[0]
+
+        # Simulate integration reload right after the write -> cooldown & history preserved!
+        states_map["number.lux_corr"] = (str(num_calls[0][2]["value"]), {})
+        states_map["sensor.hp_target_temp"] = ("27.0", {})
+        coord2 = coord_mod.HydronicMPCCoordinator(hass, entry)
+        await coord2.async_load_storage()
+        assert len(coord2.luxtronik_write_history) == 1
+        assert coord2.luxtronik_write_history[0] == saved_ts
+
+        # Immediately afterward with no open zones -> cooldown blocks flipping back right away
+        states_map["switch.liv_1"] = ("off", {})
+        states_map["sensor.t_liv"] = ("22.6", {})
+        await coord2._async_update_data()
+        assert len([c for c in hass.services.calls if c[0] == "number"]) == 1
 
     asyncio.run(_run())
 

@@ -1223,19 +1223,19 @@ def test_required_return_temp_physics_and_small_zone_cap():
 
 def test_luxtronik_return_temp_tracking_and_no_oscillation():
     cfg = _build_test_cfg()
-    obs = CoupledThermalObserver(cfg, {"living": 22.4, "office": 22.4, "pola": 22.2})
-    obs.t_slab = [22.6, 22.6, 22.4]
+    obs = CoupledThermalObserver(cfg, {"living": 21.85, "office": 22.0, "pola": 22.0})
+    obs.t_slab = [21.95, 22.0, 22.0]
     obs.d_bias = [500.0, 150.0, 150.0]  # warm gains reduce required return temp
     opt = HydronicMPCOptimizer()
     t0 = datetime(2026, 11, 23, 19, 0, tzinfo=timezone.utc)
     fc = [ForecastStep(t0 + timedelta(hours=h), 8.0, 80.0, "cloudy") for h in range(1, 9)]
 
-    # Tick 1: cur_offset=0.0, Luxtronik curve reads 26.5 -> suppress by -0.5 K
+    # Tick 1: Living open (open_w > 0), cur_offset=0.0, Luxtronik curve reads 27.5 -> suppress by -0.5 K
     tel1 = TelemetrySnapshot(
         timestamp_utc=t0,
-        zone_temps={"living": 22.4, "office": 22.4, "pola": 22.2},
+        zone_temps={"living": 21.85, "office": 22.0, "pola": 22.0},
         zone_humidities={},
-        valve_open={"living": False, "office": False, "pola": False},
+        valve_open={"living": True, "office": False, "pola": False},
         compressor_on=False,
         hp_status="no_request",
         hp_heat_output_w=0.0,
@@ -1243,29 +1243,30 @@ def test_luxtronik_return_temp_tracking_and_no_oscillation():
         flow_out_temp=23.5,
         outdoor_temp=8.0,
         luxtronik_offset_k=0.0,
-        hp_target_temp=26.5,
+        hp_target_temp=27.5,
     )
     dec1 = opt.decide(
         cfg,
         obs,
         tel1,
         fc,
-        {"living": False, "office": False, "pola": False},
+        {"living": True, "office": False, "pola": False},
         {"living": 0.0, "office": 0.0, "pola": 0.0},
         t0.timestamp(),
         season_mode="heating",
     )
+    assert dec1.recommended_valves["living"] is True
     assert dec1.recommended_luxtronik_offset_k == -0.5
 
-    # Tick 2 (after cooldown): Luxtronik now reflects offset=-0.5 so hp_target_temp=26.0
-    # base_curve_temp remains 26.5 -> should hold -0.5 and NOT oscillate back to 0.0
+    # Tick 2 (after cooldown): Luxtronik now reflects offset=-0.5 so hp_target_temp=27.0
+    # base_curve_temp remains 27.5 -> should hold -0.5 and NOT oscillate back to 0.0
     t1 = t0 + timedelta(hours=5)
     fc1 = [ForecastStep(t1 + timedelta(hours=h), 8.0, 80.0, "cloudy") for h in range(1, 9)]
     tel2 = TelemetrySnapshot(
         timestamp_utc=t1,
-        zone_temps={"living": 22.4, "office": 22.4, "pola": 22.2},
+        zone_temps={"living": 21.85, "office": 22.0, "pola": 22.0},
         zone_humidities={},
-        valve_open={"living": False, "office": False, "pola": False},
+        valve_open={"living": True, "office": False, "pola": False},
         compressor_on=False,
         hp_status="no_request",
         hp_heat_output_w=0.0,
@@ -1273,14 +1274,14 @@ def test_luxtronik_return_temp_tracking_and_no_oscillation():
         flow_out_temp=23.5,
         outdoor_temp=8.0,
         luxtronik_offset_k=-0.5,
-        hp_target_temp=26.0,
+        hp_target_temp=27.0,
     )
     dec2 = opt.decide(
         cfg,
         obs,
         tel2,
         fc1,
-        {"living": False, "office": False, "pola": False},
+        {"living": True, "office": False, "pola": False},
         {"living": 0.0, "office": 0.0, "pola": 0.0},
         t1.timestamp(),
         season_mode="heating",
@@ -2556,6 +2557,261 @@ def test_cold_weather_setback_scaling_and_synchronized_ramp_lead():
     )
     assert dec_ramp.recommended_valves["living_room"] is True
     assert dec_ramp.recommended_valves["pola"] is True
+
+
+def test_post_dhw_alignment_bonus_window_decay_and_guards():
+    opt = HydronicMPCOptimizer()
+    t0 = datetime(2026, 11, 24, 17, 0, tzinfo=timezone.utc)  # 18:00 CET (evening, >5h to 23:30)
+    fc = [ForecastStep(t0 + timedelta(hours=h), 12.0, 90.0, "cloudy") for h in range(1, 9)]
+
+    def _run(
+        *,
+        enabled: bool,
+        sec_since_dhw: float | None,
+        liv_t: float = 21.98,
+        office_t: float = 21.8,
+        pola_t: float = 21.8,
+        comp_on: bool = False,
+        hp_status: str = "no_request",
+        when_utc: datetime = t0,
+        night_sb: float = 0.0,
+        cloud_pct: float = 90.0,
+        cond: str = "cloudy",
+    ):
+        cfg = _build_test_cfg()
+        cfg.zones[0].night_setback_c = night_sb
+        cfg.tuning.post_dhw_bonus_enabled = enabled
+        obs = CoupledThermalObserver(cfg, {"living": liv_t, "office": office_t, "pola": pola_t})
+        obs.t_slab = [liv_t, office_t, pola_t]
+        fc_local = [ForecastStep(when_utc + timedelta(hours=h), 12.0, cloud_pct, cond) for h in range(1, 9)]
+        tel = TelemetrySnapshot(
+            timestamp_utc=when_utc,
+            zone_temps={"living": liv_t, "office": office_t, "pola": pola_t},
+            zone_humidities={},
+            valve_open={"living": False, "office": False, "pola": False},
+            compressor_on=comp_on,
+            hp_status=hp_status,
+            hp_heat_output_w=9000.0 if comp_on else 0.0,
+            flow_in_temp=24.0,
+            flow_out_temp=23.5,
+            outdoor_temp=12.0,
+            cloud_coverage_pct=cloud_pct,
+            weather_condition=cond,
+            seconds_since_dhw_end=sec_since_dhw,
+        )
+        return opt.decide(
+            cfg,
+            obs,
+            tel,
+            fc_local,
+            {"living": False, "office": False, "pola": False},
+            {},
+            when_utc.timestamp(),
+            season_mode="heating",
+            schedule_enabled=True,
+            local_tz_name="Europe/Warsaw",
+        )
+
+    # 1) Disabled by default -> borderline Living stays closed
+    dec_disabled = _run(enabled=False, sec_since_dhw=720.0, liv_t=21.98)
+    assert dec_disabled.post_dhw_bonus_active is False
+    assert dec_disabled.recommended_valves["living"] is False
+
+    # 2) At 5 min (< 10 min delay): brine still recovering -> bonus inactive, stays closed
+    dec_too_soon = _run(enabled=True, sec_since_dhw=300.0, liv_t=21.98)
+    assert dec_too_soon.post_dhw_bonus_active is False
+    assert dec_too_soon.recommended_valves["living"] is False
+
+    # 3) At 12 min (early in [10, 40] min window): gently opens borderline Living
+    dec_early = _run(enabled=True, sec_since_dhw=720.0, liv_t=22.00)
+    assert dec_early.post_dhw_bonus_active is True
+    assert dec_early.recommended_valves["living"] is True
+
+    # 4) Linear decay at 38 min (near 40 min end): bonus active but too gentle to tip 22.00
+    dec_late_decay = _run(enabled=True, sec_since_dhw=2280.0, liv_t=22.00)
+    assert dec_late_decay.post_dhw_bonus_active is True
+    assert dec_late_decay.recommended_valves["living"] is False
+
+    # 5) At 45 min (> 40 min end): expired -> inactive, stays closed
+    dec_expired = _run(enabled=True, sec_since_dhw=2700.0, liv_t=21.98)
+    assert dec_expired.post_dhw_bonus_active is False
+    assert dec_expired.recommended_valves["living"] is False
+
+    # 6) Warm zone (22.05 > low + 0.15) stays closed even at 12 min
+    dec_warm = _run(enabled=True, sec_since_dhw=720.0, liv_t=22.05)
+    assert dec_warm.post_dhw_bonus_active is True
+    assert dec_warm.recommended_valves["living"] is False
+
+    # 7) High daytime solar peak (peaks > high_h) blocks bonus opening
+    t_sunny = datetime(2026, 3, 20, 10, 30, tzinfo=timezone.utc)
+    dec_solar = _run(
+        enabled=True,
+        sec_since_dhw=720.0,
+        liv_t=22.00,
+        when_utc=t_sunny,
+        night_sb=0.0,
+        cloud_pct=0.0,
+        cond="sunny",
+    )
+    assert dec_solar.recommended_valves["living"] is False
+
+    # 8) Solo small zone below min_active_flow_weight (office=1.0 < 4.5) does not solo-open
+    dec_small = _run(
+        enabled=True,
+        sec_since_dhw=720.0,
+        liv_t=22.30,
+        office_t=21.48,
+        pola_t=21.90,
+    )
+    assert dec_small.post_dhw_bonus_active is True
+    assert dec_small.recommended_valves["office"] is False
+
+    # 9) Within 1h of night setback (22:45 CET, hrs_to_night=0.75 <= 1.0): setback zone stays closed
+    t_pre_night = datetime(2026, 11, 24, 21, 45, tzinfo=timezone.utc)
+    dec_pre_night = _run(
+        enabled=True,
+        sec_since_dhw=720.0,
+        liv_t=21.98,
+        when_utc=t_pre_night,
+        night_sb=0.5,
+    )
+    assert dec_pre_night.recommended_valves["living"] is False
+
+    # 10) Already running heating or DHW disables bonus flag
+    dec_heating = _run(
+        enabled=True,
+        sec_since_dhw=720.0,
+        liv_t=21.98,
+        comp_on=True,
+        hp_status="heating",
+    )
+    assert dec_heating.post_dhw_bonus_active is False
+
+
+def test_luxtronik_no_suppress_when_all_closed_and_step_hysteresis():
+    cfg = _build_test_cfg()
+    cfg.tuning.luxtronik_suppress_offset_k = -1.5
+    opt = HydronicMPCOptimizer()
+    t0 = datetime(2026, 11, 24, 18, 0, tzinfo=timezone.utc)
+    now_ts = t0.timestamp()
+    peaks = [22.0, 21.5, 21.5]
+
+    # 1) All controlled zones closed (open_w == 0.0): never suppress below 0.0
+    tel_closed = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 22.4, "office": 22.4, "pola": 22.4},
+        zone_humidities={},
+        valve_open={"living": False, "office": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=2.0,
+        luxtronik_offset_k=0.0,
+        hp_target_temp=27.5,
+    )
+    off_closed, _, _ = opt._compute_luxtronik_nudge(
+        cfg,
+        tel_closed,
+        peaks,
+        now_ts,
+        [],
+        required_return_temp_c=24.8,
+        open_w=0.0,
+    )
+    assert off_closed is None
+
+    # If currently suppressed while all controlled zones are closed, restores to 0.0 after cooldown
+    tel_closed_restore = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 22.4, "office": 22.4, "pola": 22.4},
+        zone_humidities={},
+        valve_open={"living": False, "office": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=2.0,
+        luxtronik_offset_k=-1.5,
+        hp_target_temp=26.0,
+    )
+    off_restore, _, _ = opt._compute_luxtronik_nudge(
+        cfg,
+        tel_closed_restore,
+        peaks,
+        now_ts,
+        [],
+        required_return_temp_c=24.8,
+        open_w=0.0,
+    )
+    assert off_restore == 0.0
+
+    # 2) Step-boundary hysteresis when open_w > 0.0:
+    # At cur_offset=0.0, raw_offset=-0.30 K (past -0.25 rounding edge, < 0.45 hysteresis) -> hold 0.0
+    tel_edge = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.85, "office": 22.0, "pola": 22.0},
+        zone_humidities={},
+        valve_open={"living": True, "office": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=2.0,
+        luxtronik_offset_k=0.0,
+        hp_target_temp=26.0,
+    )
+    off_edge_hold, _, _ = opt._compute_luxtronik_nudge(
+        cfg,
+        tel_edge,
+        peaks,
+        now_ts,
+        [],
+        required_return_temp_c=25.70,
+        open_w=8.0,
+    )
+    assert off_edge_hold is None
+
+    # Once raw_offset reaches -0.50 K (>= 0.45), steps cleanly to -0.5 K
+    off_step, _, _ = opt._compute_luxtronik_nudge(
+        cfg,
+        tel_edge,
+        peaks,
+        now_ts,
+        [],
+        required_return_temp_c=25.50,
+        open_w=8.0,
+    )
+    assert off_step == -0.5
+
+    # Once at -0.5 K, a small wobble to raw_offset=-0.20 K (delta=0.30 < 0.45) holds -0.5 K
+    tel_hold = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.85, "office": 22.0, "pola": 22.0},
+        zone_humidities={},
+        valve_open={"living": True, "office": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=2.0,
+        luxtronik_offset_k=-0.5,
+        hp_target_temp=25.5,
+    )
+    off_wobble_hold, _, _ = opt._compute_luxtronik_nudge(
+        cfg,
+        tel_hold,
+        peaks,
+        now_ts,
+        [],
+        required_return_temp_c=25.80,
+        open_w=8.0,
+    )
+    assert off_wobble_hold is None
 
 
 

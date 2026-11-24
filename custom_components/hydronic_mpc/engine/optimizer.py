@@ -18,6 +18,8 @@ from .observer import CoupledThermalObserver
 from .solar import compute_zone_solar_watts, estimate_pv_watts, solar_position
 from .thermal import compute_ufh_power_w, step_thermal_model
 
+_DHW_STATUSES = {"hot_water", "domestic_water", "dhw", "domestic_hot_water"}
+
 
 def _in_hour_range(h: float, start: float, end: float) -> bool:
     """Return True if local hour h in [0, 24) falls in modular interval [start, end)."""
@@ -586,6 +588,24 @@ class HydronicMPCOptimizer:
         best_peaks = [observer.t_air[i] for i in range(n)]
         best_end_op = [observer.t_air[i] for i in range(n)]
 
+        is_dhw_now = telemetry.compressor_on and telemetry.hp_status.lower() in _DHW_STATUSES
+        post_dhw_frac = 0.0
+        if (
+            tuning.post_dhw_bonus_enabled
+            and tuning.post_dhw_bonus > 0.0
+            and not is_heating_now
+            and not is_dhw_now
+            and telemetry.seconds_since_dhw_end is not None
+        ):
+            delay_s = max(0.0, float(tuning.post_dhw_delay_minutes) * 60.0)
+            end_s = max(delay_s + 60.0, float(tuning.post_dhw_window_end_minutes) * 60.0)
+            if delay_s <= telemetry.seconds_since_dhw_end <= end_s:
+                post_dhw_frac = clamp(
+                    (end_s - telemetry.seconds_since_dhw_end) / (end_s - delay_s),
+                    0.0,
+                    1.0,
+                )
+
         for cand in cands:
             ta = observer.t_air[:]
             ts = observer.t_slab[:]
@@ -788,6 +808,36 @@ class HydronicMPCOptimizer:
                     * (pv_eligible_open_w / max_ctrl_w)
                 )
 
+            # Post-DHW heating alignment bonus (gentle decay over post-DHW window)
+            if post_dhw_frac > 0.0:
+                post_dhw_open_w = 0.0
+                for i, (z, u) in enumerate(zip(config.zones, cand)):
+                    if not u or z.hvac_mode != "heat":
+                        continue
+                    if max(cur_ops[i], peaks[i]) > high_h[0][i]:
+                        continue
+                    call_floor_i = (
+                        z.target_heat_c - tuning.deadband_c
+                        if (schedule_enabled and phase_h[0] == "day" and hrs_to_ev_h[0] <= sync_ramp_h)
+                        else low_h[0][i]
+                    )
+                    if schedule_enabled and z.night_setback_c > 0.0:
+                        if phase_h[0] == "evening" and hrs_to_night_h[0] <= 1.0:
+                            continue
+                        if phase_h[0] == "night" or (
+                            phase_h[0] == "day"
+                            and hrs_to_ev_h[0] > sync_ramp_h
+                            and pv_cov_h[0] <= 0.25
+                        ):
+                            if cur_ops[i] > low_h[0][i] + 0.10:
+                                continue
+                        elif cur_ops[i] > call_floor_i + 0.15:
+                            continue
+                    elif cur_ops[i] > call_floor_i + 0.15:
+                        continue
+                    post_dhw_open_w += z.hydraulic_weight
+                cost -= tuning.post_dhw_bonus * post_dhw_frac * (post_dhw_open_w / max_ctrl_w)
+
             # Night coast-down: proactively close setback zones comfortably above night floor
             if schedule_enabled and phase_h[0] == "night":
                 coast_close_cost = max(0.035, tuning.switch_penalty + 0.015)
@@ -939,6 +989,7 @@ class HydronicMPCOptimizer:
             required_return_temp_c=req_return_temp,
             brine_trim_active=next_trim_active,
             brine_trim_offset_k=next_trim_offset,
+            post_dhw_bonus_active=(post_dhw_frac > 0.0),
         )
 
     def _compute_required_return_temp(
@@ -1195,18 +1246,29 @@ class HydronicMPCOptimizer:
 
         # Priority 2: Suppress-only curve tracking when hp_target_temp is configured + optional PV boost
         if telemetry.hp_target_temp is not None and required_return_temp_c is not None:
-            base_curve_temp = telemetry.hp_target_temp - cur_offset
-            raw_offset = required_return_temp_c - base_curve_temp
-            stepped = round(raw_offset * 2.0) / 2.0
-            target_offset = clamp(
-                stepped,
-                tuning.luxtronik_suppress_offset_k,
-                0.0,
-            )
-            if pv_boost_eligible:
-                target_offset = max(target_offset, tuning.luxtronik_boost_offset_k)
-            if is_heating_now and target_offset > cur_offset:
-                target_offset = cur_offset
+            if open_w <= 0.0:
+                target_offset = 0.0
+            else:
+                base_curve_temp = telemetry.hp_target_temp - cur_offset
+                raw_offset = required_return_temp_c - base_curve_temp
+                raw_clamped = clamp(raw_offset, tuning.luxtronik_suppress_offset_k, 0.0)
+                if (
+                    not pv_boost_eligible
+                    and not bypass_cooldown
+                    and abs(raw_clamped - cur_offset) < 0.45
+                ):
+                    target_offset = cur_offset
+                else:
+                    stepped = round(raw_clamped * 2.0) / 2.0
+                    target_offset = clamp(
+                        stepped,
+                        tuning.luxtronik_suppress_offset_k,
+                        0.0,
+                    )
+                if pv_boost_eligible:
+                    target_offset = max(target_offset, tuning.luxtronik_boost_offset_k)
+                if is_heating_now and target_offset > cur_offset:
+                    target_offset = cur_offset
         else:
             # Legacy surplus/deficit fallback when no HP curve target entity is linked
             min_surplus = min(s for _, s in active)

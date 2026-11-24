@@ -314,7 +314,11 @@
           "brine_trim_min_minutes": "Brine Trim Min Cycle Age (minutes)",
           "brine_trim_drop_k": "Brine Drop Trigger Threshold (K)",
           "brine_trim_max_offset_k": "Brine Trim Curve Offset (K, e.g. -2.0)",
-          "brine_trim_hold_minutes": "Brine Trim Post-Stop Hold Duration (minutes)"
+          "brine_trim_hold_minutes": "Brine Trim Post-Stop Hold Duration (minutes)",
+          "post_dhw_bonus_enabled": "Enable Post-DHW Heating Alignment Bonus",
+          "post_dhw_delay_minutes": "Post-DHW Bonus Start Delay (minutes)",
+          "post_dhw_window_end_minutes": "Post-DHW Bonus End Time (minutes after DHW)",
+          "post_dhw_bonus": "Post-DHW Heating Alignment Bonus Weight"
         }
       }
     }
