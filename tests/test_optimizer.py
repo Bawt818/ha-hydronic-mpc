@@ -1288,7 +1288,7 @@ def test_luxtronik_return_temp_tracking_and_no_oscillation():
     )
     assert dec2.recommended_luxtronik_offset_k is None
 
-    # Cold deficit needing boost: blocked while actively heating, allowed once compressor stops
+    # Cold non-PV deficit with hp_target_temp: suppress-only curve tracking does NOT boost above 0.0
     obs_cold = CoupledThermalObserver(cfg, {"living": 20.8, "office": 20.8, "pola": 20.6})
     obs_cold.t_slab = [21.0, 21.0, 20.8]
     tel_heat = TelemetrySnapshot(
@@ -1341,7 +1341,42 @@ def test_luxtronik_return_temp_tracking_and_no_oscillation():
         t1.timestamp(),
         season_mode="heating",
     )
-    assert dec_idle.recommended_luxtronik_offset_k == 0.5
+    assert dec_idle.recommended_luxtronik_offset_k is None
+
+    # Daytime PV surplus while idle STILL boosts to +0.5 K even when hp_target_temp is linked
+    t_pv = datetime(2026, 11, 21, 10, 0, tzinfo=timezone.utc)
+    fc_pv = [ForecastStep(t_pv + timedelta(hours=h), 6.0, 80.0, "cloudy") for h in range(1, 9)]
+    obs_pv = CoupledThermalObserver(cfg, {"living": 21.2, "office": 21.3, "pola": 21.2})
+    obs_pv.t_slab = [21.3, 21.4, 21.3]
+    tel_pv_boost = TelemetrySnapshot(
+        timestamp_utc=t_pv,
+        zone_temps={"living": 21.2, "office": 21.3, "pola": 21.2},
+        zone_humidities={},
+        valve_open={"living": True, "office": True, "pola": True},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=6.0,
+        luxtronik_offset_k=0.0,
+        hp_target_temp=25.0,
+        pv_power_w=3000.0,
+        grid_export_w=2200.0,
+    )
+    dec_pv = opt.decide(
+        cfg,
+        obs_pv,
+        tel_pv_boost,
+        fc_pv,
+        {"living": True, "office": True, "pola": True},
+        {"living": 0.0, "office": 0.0, "pola": 0.0},
+        t_pv.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+    )
+    assert dec_pv.recommended_luxtronik_offset_k == 0.5
 
 
 def test_brine_drop_trim_trigger_hold_and_release_modes():
@@ -2132,9 +2167,9 @@ def test_night_setback_behaves_as_true_setpoint_not_deadband_expansion():
     )
     opt = HydronicMPCOptimizer()
     t_morn = datetime(2026, 11, 24, 5, 53, tzinfo=timezone.utc)  # 06:53 CET (night phase)
-    fc = [ForecastStep(t_morn + timedelta(hours=h), 0.2, 95.0, "cloudy") for h in range(1, 9)]
+    fc = [ForecastStep(t_morn + timedelta(hours=h), 4.0, 95.0, "cloudy") for h in range(1, 9)]
 
-    # 1) At 06:53 CET with Kuba slightly below 20.1 night floor (t_op = 19.97):
+    # 1) At 06:53 CET (+4 C outdoor => cold_setback_scale=1.0) with Kuba slightly below 20.1 night floor:
     #    opens Kuba, keeps night upper bound at 20.25 (NOT 20.85), and avoids +0.5 K spike
     obs_open = CoupledThermalObserver(cfg, {"living_room": 22.6, "kuba": 19.7})
     obs_open.t_slab = [23.0, 20.6]  # operative(19.7, 20.6, alpha=0.72) == 19.95
@@ -2148,11 +2183,11 @@ def test_night_setback_behaves_as_true_setpoint_not_deadband_expansion():
         hp_heat_output_w=0.0,
         flow_in_temp=24.6,
         flow_out_temp=24.5,
-        outdoor_temp=0.2,
+        outdoor_temp=4.0,
         cloud_coverage_pct=95.0,
         weather_condition="cloudy",
         luxtronik_offset_k=0.0,
-        hp_target_temp=26.4,
+        hp_target_temp=25.4,
     )
     dec_open = opt.decide(
         cfg,
@@ -2282,6 +2317,249 @@ def test_brine_trim_persists_and_triggers_across_heating_dhw_heating():
     )
     assert dec_dhw.brine_trim_active is True
     assert dec_dhw.recommended_luxtronik_offset_k is None
+
+
+def test_power_sensor_burst_vs_sustained_internal_gain_decay():
+    cfg = _build_schedule_cfg()
+    cfg.tuning.evening_start_hour = 16.5
+    opt = HydronicMPCOptimizer()
+    t0 = datetime(2026, 11, 24, 14, 0, tzinfo=timezone.utc)  # 15:00 CET (afternoon ramp)
+    obs = CoupledThermalObserver(cfg, {"living": 21.9, "bedroom": 19.8, "pola": 21.5})
+    obs.t_slab = [23.0, 20.0, 21.8]  # t_op living = 22.21 C (< 22.6 evening target)
+    fc = [ForecastStep(t0 + timedelta(hours=h), 1.8, 95.0, "cloudy") for h in range(1, 9)]
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.9, "bedroom": 19.8, "pola": 21.5},
+        zone_humidities={},
+        valve_open={"living": True, "bedroom": False, "pola": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=10500.0,
+        flow_in_temp=31.0,
+        flow_out_temp=26.5,
+        outdoor_temp=1.8,
+        cloud_coverage_pct=95.0,
+        weather_condition="cloudy",
+        heating_cycle_age_s=7200.0,
+    )
+
+    # 1) 3579 W oven preheat burst (600 W sustained + 2979 W fast 15-min burst):
+    #    must NOT cause phantom +0.5C peak spike or close Living Room during ramp
+    dec_burst = opt.decide(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {"living": True, "bedroom": False, "pola": False},
+        {"living": 0.0, "bedroom": 0.0, "pola": 0.0},
+        t0.timestamp(),
+        season_mode="heating",
+        q_int_now={"living": 3579.0},
+        q_int_burst_now={"living": 2979.0},
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+    )
+    assert dec_burst.predicted_6h_peak_c["living"] < 22.85
+    assert dec_burst.recommended_valves["living"] is True
+
+    # 2) Same 3579 W treated as sustained state_step load (fireplace, burst=0):
+    #    decays slowly (tau=2h), predicts higher peak and closes Living Room
+    dec_sust = opt.decide(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {"living": True, "bedroom": False, "pola": False},
+        {"living": 0.0, "bedroom": 0.0, "pola": 0.0},
+        t0.timestamp(),
+        season_mode="heating",
+        q_int_now={"living": 3579.0},
+        q_int_burst_now=None,
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+    )
+    assert dec_sust.predicted_6h_peak_c["living"] > dec_burst.predicted_6h_peak_c["living"] + 0.25
+    assert dec_sust.recommended_valves["living"] is False
+
+    # 3) Persistent 300 W PC load has zero burst and keeps full 2h decay
+    _, _, q_int_h_pc, _, _, _ = opt._build_horizon_inputs(
+        cfg, obs, tel, fc, {"pola": 300.0}, q_int_burst_now={"pola": 0.0}
+    )
+    # At step k=1 (midpoint 45 min = 2700s): 300 * exp(-2700/7200) ~= 206 W
+    assert q_int_h_pc[1][2] > 195.0
+
+
+def test_cold_weather_setback_scaling_and_synchronized_ramp_lead():
+    zones = [
+        ZoneConfig(
+            id="living_room",
+            name="Living",
+            temp_entity="sensor.t_liv",
+            valve_entities=["switch.v_liv"],
+            hydraulic_weight=9.1,
+            c_slab_mj_k=35.28,
+            c_air_mj_k=11.76,
+            g_sa_wk=752.2,
+            u_out_wk=30.9,
+            target_heat_c=22.6,
+            night_setback_c=0.3,
+        ),
+        ZoneConfig(
+            id="office",
+            name="Office",
+            temp_entity="sensor.t_off",
+            valve_entities=["switch.v_off"],
+            hydraulic_weight=1.0,
+            c_slab_mj_k=5.04,
+            c_air_mj_k=1.68,
+            g_sa_wk=84.0,
+            u_out_wk=7.8,
+            target_heat_c=22.4,
+            night_setback_c=0.4,
+        ),
+        ZoneConfig(
+            id="pola",
+            name="Pola",
+            temp_entity="sensor.t_pola",
+            valve_entities=["switch.v_pola"],
+            hydraulic_weight=2.4,
+            c_slab_mj_k=15.54,
+            c_air_mj_k=5.18,
+            g_sa_wk=287.1,
+            u_out_wk=19.8,
+            target_heat_c=21.7,
+            night_setback_c=0.5,
+        ),
+    ]
+    cfg = SystemConfig(
+        latitude=51.82,
+        longitude=19.57,
+        zones=zones,
+        windows=[WindowConfig("w_pola", "pola", "Pola S", 200, 300, azimuth_deg=180, tilt_deg=90)],
+        tuning=TuningConfig(
+            evening_start_hour=16.5,
+            brine_cycle_trim_enabled=True,
+            deadband_c=0.15,
+            switch_penalty=0.02,
+            min_active_flow_weight=2.5,
+            min_flow_penalty=0.04,
+            pv_installed_kwp=0.0,
+        ),
+    )
+    opt = HydronicMPCOptimizer()
+    t_night = datetime(2026, 11, 24, 0, 0, tzinfo=timezone.utc)  # 01:00 CET
+
+    def _eff_low(t_out: float, cloud: float = 95.0, sunny_cond: str = "cloudy"):
+        obs = CoupledThermalObserver(cfg, {"living_room": 22.0, "office": 21.8, "pola": 21.0})
+        obs.t_slab = [22.1, 21.9, 21.1]
+        tel = TelemetrySnapshot(
+            timestamp_utc=t_night,
+            zone_temps={"living_room": 22.0, "office": 21.8, "pola": 21.0},
+            zone_humidities={},
+            valve_open={"living_room": False, "office": False, "pola": False},
+            compressor_on=False,
+            hp_status="no_request",
+            hp_heat_output_w=0.0,
+            flow_in_temp=24.0,
+            flow_out_temp=23.5,
+            outdoor_temp=t_out,
+            cloud_coverage_pct=cloud,
+            weather_condition=sunny_cond,
+        )
+        fc = [ForecastStep(t_night + timedelta(hours=h), t_out, cloud, sunny_cond) for h in range(1, 9)]
+        return opt.decide(
+            cfg,
+            obs,
+            tel,
+            fc,
+            {"living_room": False, "office": False, "pola": False},
+            {"living_room": 0.0, "office": 0.0, "pola": 0.0},
+            t_night.timestamp(),
+            season_mode="heating",
+            schedule_enabled=True,
+            local_tz_name="Europe/Warsaw",
+        )
+
+    # 1) Cold-weather setback scaling (cloudy): 100% at +4 C, ~51% at -5 C, 30% at -10 C
+    dec_mild = _eff_low(4.0)
+    dec_mid = _eff_low(-5.0)
+    dec_arctic = _eff_low(-10.0)
+    assert abs(dec_mild.effective_lower_target_c["pola"] - (21.7 - 0.5)) < 0.02
+    assert abs(dec_mid.effective_lower_target_c["pola"] - (21.7 - 0.5 * 0.51)) < 0.03
+    assert abs(dec_arctic.effective_lower_target_c["pola"] - (21.7 - 0.5 * 0.30)) < 0.02
+
+    # Morning solar forgiveness restores full setback headroom even in sub-zero weather
+    t_pre_dawn = datetime(2026, 6, 21, 1, 0, tzinfo=timezone.utc)  # 03:00 CEST before bright 06:00-09:00 sun
+    obs_sun = CoupledThermalObserver(cfg, {"living_room": 22.0, "office": 21.8, "pola": 21.0})
+    obs_sun.t_slab = [22.1, 21.9, 21.1]
+    tel_sun = TelemetrySnapshot(
+        timestamp_utc=t_pre_dawn,
+        zone_temps={"living_room": 22.0, "office": 21.8, "pola": 21.0},
+        zone_humidities={},
+        valve_open={"living_room": False, "office": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=-5.0,
+        cloud_coverage_pct=0.0,
+        weather_condition="sunny",
+    )
+    fc_sun = [ForecastStep(t_pre_dawn + timedelta(hours=h), -5.0, 0.0, "sunny") for h in range(1, 9)]
+    dec_sun = opt.decide(
+        cfg,
+        obs_sun,
+        tel_sun,
+        fc_sun,
+        {"living_room": False, "office": False, "pola": False},
+        {},
+        t_pre_dawn.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+    )
+    assert dec_sun.effective_lower_target_c["pola"] < dec_mid.effective_lower_target_c["pola"] - 0.15
+
+    # 2) Synchronized physics ramp lead > 3.5h in cold weather with brine trim enabled:
+    #    At 12:30 CET (4.0h before 16:30), cold Living (21.9 C) triggers > 3.5h sync_ramp_h,
+    #    synchronizing both Living and smaller Pola/Office to ramp up cleanly together.
+    t_aft = datetime(2026, 11, 24, 11, 30, tzinfo=timezone.utc)  # 12:30 CET (4.0h before 16:30)
+    obs_ramp = CoupledThermalObserver(cfg, {"living_room": 21.85, "office": 22.15, "pola": 21.45})
+    obs_ramp.t_slab = [22.0, 22.2, 21.5]
+    tel_ramp = TelemetrySnapshot(
+        timestamp_utc=t_aft,
+        zone_temps={"living_room": 21.85, "office": 22.15, "pola": 21.45},
+        zone_humidities={},
+        valve_open={"living_room": False, "office": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=-1.0,
+        cloud_coverage_pct=95.0,
+        weather_condition="cloudy",
+    )
+    fc_ramp = [ForecastStep(t_aft + timedelta(hours=h), -1.0, 95.0, "cloudy") for h in range(1, 9)]
+    dec_ramp = opt.decide(
+        cfg,
+        obs_ramp,
+        tel_ramp,
+        fc_ramp,
+        {"living_room": False, "office": False, "pola": False},
+        {"living_room": 0.0, "office": 0.0, "pola": 0.0},
+        t_aft.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+    )
+    assert dec_ramp.recommended_valves["living_room"] is True
+    assert dec_ramp.recommended_valves["pola"] is True
+
+
+
+
 
 
 

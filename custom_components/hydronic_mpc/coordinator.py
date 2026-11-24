@@ -364,14 +364,22 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             closures[eid] = 1.0 if str(state.state).lower() == "closed" else 0.0
         return closures
 
-    def _read_internal_gains(self) -> dict[str, float]:
+    def _read_internal_gains_split(self) -> tuple[dict[str, float], dict[str, float]]:
+        """Return (total_watts, fast_burst_watts) per zone for observer vs. horizon decay.
+
+        Power sensors above 600 W (e.g., oven preheat, kettle) have their excess treated
+        as short bursts (15-min tau in MPC horizon) while still credited in full to EKF.
+        """
         q_int: dict[str, float] = {z.id: 0.0 for z in self.system_config.zones}
+        q_burst: dict[str, float] = {z.id: 0.0 for z in self.system_config.zones}
         for gain in self.system_config.gains:
             w = 0.0
+            w_burst = 0.0
             if gain.gain_type == "power_sensor":
                 p = self._read_float(gain.entity_id)
                 if p is not None and p > 0.0:
                     w = p * gain.efficiency
+                    w_burst = max(0.0, w - 600.0)
             else:
                 st = self._read_str(gain.entity_id).lower()
                 if st in [s.lower() for s in gain.active_states]:
@@ -382,11 +390,17 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             if gain.secondary_zone_id and gain.secondary_zone_id in q_int:
                 frac = max(0.0, min(1.0, gain.secondary_fraction))
                 q_int[gain.secondary_zone_id] += w * frac
+                q_burst[gain.secondary_zone_id] += w_burst * frac
                 if gain.zone_id in q_int:
                     q_int[gain.zone_id] += w * (1.0 - frac)
+                    q_burst[gain.zone_id] += w_burst * (1.0 - frac)
             elif gain.zone_id in q_int:
                 q_int[gain.zone_id] += w
-        return q_int
+                q_burst[gain.zone_id] += w_burst
+        return q_int, q_burst
+
+    def _read_internal_gains(self) -> dict[str, float]:
+        return self._read_internal_gains_split()[0]
 
     async def _fetch_weather_forecast(
         self,
@@ -637,7 +651,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 scale = max(0.1, min(1.5, solar_override_wm2 / ghi_now))
                 q_sol_now = {zid: val * scale for zid, val in q_sol_now.items()}
 
-        q_int_now = self._read_internal_gains()
+        q_int_now, q_int_burst_now = self._read_internal_gains_split()
 
         estimates_list = self.observer.predict_and_update(
             dt_s, telemetry, q_sol_now, q_int_now
@@ -668,6 +682,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             season_mode=self.season_mode,
             luxtronik_write_history=self.luxtronik_write_history,
             q_int_now=q_int_now,
+            q_int_burst_now=q_int_burst_now,
             schedule_enabled=self.night_setback_enabled,
             local_tz_name=getattr(self.hass.config, "time_zone", None),
             brine_trim_active=self._brine_trim_active,

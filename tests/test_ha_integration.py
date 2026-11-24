@@ -807,3 +807,91 @@ def test_brine_baseline_stagnant_guard_shadow_safety_and_new_sensors():
 
     asyncio.run(_run())
 
+
+def test_internal_gains_split_power_burst_vs_state_step():
+    states_map = {
+        "binary_sensor.comp": ("off", {}),
+        "sensor.hp_status": ("no_request", {}),
+        "sensor.t_out": ("2.0", {}),
+        "sensor.t_liv": ("21.8", {}),
+        "switch.liv_1": ("off", {}),
+        "sensor.oven": ("3579", {}),
+        "sensor.kuba_pc": ("200", {}),
+        "binary_sensor.fireplace": ("on", {}),
+    }
+
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        hass = HomeAssistant(states_map)
+        entry = ConfigEntry(
+            "entry_gains_split",
+            {
+                "hub_name": "Hydronic Coupled MPC",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "outdoor_temp_entity": "sensor.t_out",
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.t_liv",
+                        "valve_entities": ["switch.liv_1"],
+                        "normally_closed": True,
+                        "hydraulic_weight": 9.0,
+                        "target_heat_c": 22.0,
+                    },
+                    {
+                        "id": "kuba",
+                        "name": "Kuba",
+                        "temp_entity": "sensor.t_liv",
+                        "valve_entities": ["switch.liv_1"],
+                        "normally_closed": True,
+                        "hydraulic_weight": 3.0,
+                        "target_heat_c": 21.0,
+                    },
+                ],
+                "gains": [
+                    {
+                        "id": "oven",
+                        "name": "Oven",
+                        "zone_id": "living",
+                        "entity_id": "sensor.oven",
+                        "gain_type": "power_sensor",
+                        "efficiency": 1.0,
+                        "fixed_watts": 0.0,
+                        "active_states": [],
+                    },
+                    {
+                        "id": "kuba_pc",
+                        "name": "Kuba PC",
+                        "zone_id": "kuba",
+                        "entity_id": "sensor.kuba_pc",
+                        "gain_type": "power_sensor",
+                        "efficiency": 1.0,
+                        "fixed_watts": 0.0,
+                        "active_states": [],
+                    },
+                    {
+                        "id": "fireplace",
+                        "name": "Fireplace",
+                        "zone_id": "living",
+                        "entity_id": "binary_sensor.fireplace",
+                        "gain_type": "state_step",
+                        "efficiency": 1.0,
+                        "fixed_watts": 3200.0,
+                        "active_states": ["on"],
+                    },
+                ],
+            },
+        )
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        q_total, q_burst = coord._read_internal_gains_split()
+        assert q_total["living"] == 3579.0 + 3200.0
+        assert q_burst["living"] == 2979.0  # oven burst >600W only; state_step fireplace excluded
+        assert q_total["kuba"] == 200.0
+        assert q_burst["kuba"] == 0.0
+
+    asyncio.run(_run())
+
+
