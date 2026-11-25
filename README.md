@@ -27,12 +27,12 @@ Every 5 minutes (plus event-driven refreshes on compressor/status changes), the 
 
 1. **Coupled 2-Node Extended Kalman Filter (EKF) Observer**
    * Tracks air temperature ($T_{\text{air}}$), slab temperature ($T_{\text{slab}}$), and unmeasured heat disturbance bias ($d_{\text{bias}}$) for every zone.
-   * Models inter-room thermal conductance (`couplings`), orientation-aware solar heat gain through windows (azimuth, tilt, overhangs, side-wall shading, and motorized shutter attenuation), and mapped internal gains (both sustained loads and short high-power spikes).
-   * Online adaptation learns each zone's effective envelope heat-loss factor (`u_out_scale`) and solar multiplier while logging multi-horizon open-loop prediction MAEs (`30m`, `1h`, `2h`, `4h`).
+   * Models inter-room thermal conductance, orientation-aware solar heat gain through windows (azimuth, tilt, overhangs, side-wall shading, and motorized shutter attenuation), and mapped internal gains (both sustained loads and short high-power spikes).
+   * Online adaptation learns each zone's effective envelope heat-loss factor and solar multiplier while logging multi-horizon open-loop prediction MAEs (`30m`, `1h`, `2h`, `4h`).
 
 2. **8-Hour Horizon MPC Optimizer**
    * Evaluates feasible valve combinations over an 8-hour forecast (30-minute steps) using **operative temperature** (a comfort blend of air temperature, slab temperature, and optional humidity).
-   * Enforces minimum active hydraulic flow (`min_active_flow_weight`), minimum valve dwell times, and mid-cycle switching stability to protect compressor longevity and hydraulic balance.
+   * Enforces minimum active hydraulic flow, minimum valve dwell times, and mid-cycle switching stability to protect compressor longevity and hydraulic balance.
 
 ---
 
@@ -41,7 +41,7 @@ Every 5 minutes (plus event-driven refreshes on compressor/status changes), the 
 * **Shadow Mode First:** Starts in read-only Shadow Mode, publishing recommended valves (`binary_sensor`), zone climates (`climate`), and full diagnostics without toggling any physical relays or heat-pump settings.
 * **Night Setback & Daytime Deferral:** Weather-scaled cold-weather setback floors, morning solar/PV forgiveness, predictive night coast-down, and largest-room synchronized afternoon ramp-up.
 * **Daytime PV Pre-Charging:** Stores surplus PV energy in the concrete slab within configurable per-zone temperature caps.
-* **Optional Heat-Pump Curve Nudging:** Bounded adjustment of `heating_target_correction` (or equivalent offset) for mild-weather overheat suppression, PV pre-charge boost, and brine-drop long-cycle trimming—protected by daily write budgets, cooldowns, and hysteresis.
+* **Optional Heat-Pump Curve Nudging:** Bounded adjustment of the heat pump's target curve offset for mild-weather overheat suppression, PV pre-charge boost, and brine-drop long-cycle trimming—protected by daily write budgets, cooldowns, and hysteresis.
 * **Passive Cooling & Dew-Point Guard:** Supports passive cooling prioritization with optional dew-point condensation lockout per zone.
 * **Post-DHW Alignment (Opt-In):** Gentle optional opening bias after domestic hot water cycles finish to reduce future DHW interruptions.
 * **Diagnostics:** Per-zone slab temp, operative temp, solar/UFH/internal gains, disturbance bias, 6 h predicted peak, required return temperature, active hydraulic flow fraction, and observer prediction MAEs.
