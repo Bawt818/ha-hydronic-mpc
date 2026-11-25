@@ -785,6 +785,7 @@ class HydronicMPCOptimizer:
                     for i, (z, u) in enumerate(zip(config.zones, cand))
                     if u
                     and max(cur_ops[i], peaks[i]) <= z.target_heat_c + 0.20
+                    and (cur_vec[i] or cur_ops[i] < z.target_heat_c)
                     and (
                         not schedule_enabled
                         or (
@@ -859,6 +860,30 @@ class HydronicMPCOptimizer:
                     and max(cur_ops[i], peaks[i]) <= high_h[0][i]
                 )
                 cost -= (tuning.switch_penalty + 0.025) * ramp_ready_count
+
+            # Evening cycle-start co-opening: small/ready zones join an active/calling evening cycle
+            if (
+                schedule_enabled
+                and phase_h[0] == "evening"
+                and hrs_to_night_h[0] > 1.0
+                and not (is_heating_now and mid_cycle_mature)
+            ):
+                cand_open_w = sum(
+                    z.hydraulic_weight for z, u in zip(config.zones, cand) if u
+                )
+                if cand_open_w >= tuning.min_active_flow_weight and any(
+                    u and (cur_ops[j] < low_h[0][j] or cur_vec[j])
+                    for j, u in enumerate(cand)
+                ):
+                    ev_ready_count = sum(
+                        1
+                        for i, (z, u) in enumerate(zip(config.zones, cand))
+                        if u
+                        and z.hvac_mode == "heat"
+                        and cur_ops[i] < z.target_heat_c
+                        and max(cur_ops[i], peaks[i]) <= high_h[0][i]
+                    )
+                    cost -= (tuning.switch_penalty + 0.025) * ev_ready_count
 
             # Night coast-down: proactively close setback zones comfortably above night floor
             if schedule_enabled and phase_h[0] == "night":

@@ -3027,6 +3027,79 @@ def test_synchronized_ramp_co_opens_cold_zones_and_allows_mid_cycle_join():
     assert dec_cold_mid.recommended_valves["pola"] is True
 
 
+def test_cold_keep_open_skips_warm_closed_zone_and_evening_co_opens_small_zone():
+    cfg = _build_test_cfg()
+    opt = HydronicMPCOptimizer()
+    t_ev = datetime(2026, 11, 25, 17, 20, tzinfo=timezone.utc)  # 18:20 CET (evening)
+    fc = [ForecastStep(t_ev + timedelta(hours=h), 2.0, 95.0, "cloudy") for h in range(1, 9)]
+
+    # 1) A closed zone already above target_heat_c (Living at 22.12 vs 22.0 target,
+    #    within +0.20 C) must NOT be opened by cold_keep_open_bonus.
+    obs_warm = CoupledThermalObserver(cfg, {"living": 22.12, "office": 21.8, "pola": 21.8})
+    obs_warm.t_slab = [22.25, 21.85, 21.85]
+    tel_warm = TelemetrySnapshot(
+        timestamp_utc=t_ev,
+        zone_temps={"living": 22.12, "office": 21.8, "pola": 21.8},
+        zone_humidities={},
+        valve_open={"living": False, "office": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=2.0,
+        cloud_coverage_pct=95.0,
+        weather_condition="cloudy",
+    )
+    dec_warm = opt.decide(
+        cfg,
+        obs_warm,
+        tel_warm,
+        fc,
+        {"living": False, "office": False, "pola": False},
+        {},
+        t_ev.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+    )
+    assert dec_warm.recommended_valves["living"] is False
+
+    # 2) When Living calls genuinely in evening (21.65 < low_h 21.85), small Office
+    #    inside its deadband (21.42 in [21.35, 21.65], < 21.5 target) co-opens with Living!
+    obs_co = CoupledThermalObserver(cfg, {"living": 21.65, "office": 21.42, "pola": 21.8})
+    obs_co.t_slab = [21.70, 21.44, 21.85]
+    tel_co = TelemetrySnapshot(
+        timestamp_utc=t_ev,
+        zone_temps={"living": 21.65, "office": 21.42, "pola": 21.8},
+        zone_humidities={},
+        valve_open={"living": False, "office": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=10.0,
+        cloud_coverage_pct=90.0,
+        weather_condition="cloudy",
+    )
+    fc_mild = [ForecastStep(t_ev + timedelta(hours=h), 10.0, 90.0, "cloudy") for h in range(1, 9)]
+    dec_co = opt.decide(
+        cfg,
+        obs_co,
+        tel_co,
+        fc_mild,
+        {"living": False, "office": False, "pola": False},
+        {},
+        t_ev.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+    )
+    assert dec_co.recommended_valves["living"] is True
+    assert dec_co.recommended_valves["office"] is True
+
+
 
 
 
