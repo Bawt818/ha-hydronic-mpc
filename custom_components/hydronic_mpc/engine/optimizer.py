@@ -1029,7 +1029,7 @@ class HydronicMPCOptimizer:
                 if held_by_dwell and cur_ops[i] >= low_h[0][i] and (
                     not schedule_enabled or cur_ops[i] >= z.target_heat_c - tuning.deadband_c
                 ):
-                    zone_reasons[z.id] = "dwell_hold"
+                    zone_reasons[z.id] = "dwell_hold_open"
                 elif is_heating_now and cur_vec[i] and cur_ops[i] >= low_h[0][i] and (
                     not in_ramp_window or cur_ops[i] >= z.target_heat_c - tuning.deadband_c
                 ):
@@ -1063,7 +1063,7 @@ class HydronicMPCOptimizer:
                     zone_reasons[z.id] = "flow_buddy"
             else:
                 if held_by_dwell and cur_ops[i] < low_h[0][i]:
-                    zone_reasons[z.id] = "dwell_hold"
+                    zone_reasons[z.id] = "dwell_hold_closed"
                 elif (
                     is_heating_now
                     and mid_cycle_mature

@@ -3276,6 +3276,37 @@ def test_zone_decision_reasons_and_coast_6h_peak():
     assert dec_mid.recommended_valves["pola"] is False
     assert dec_mid.zone_reasons["pola"] == "mid_cycle_open_blocked"
 
+    # 5) Symmetric dwell reasons: dwell_hold_closed and dwell_hold_open
+    dec_dwell_closed = opt.decide(
+        cfg,
+        obs_heat,
+        tel_heat,
+        fc_mild,
+        {"living": False, "office": False, "pola": False},
+        {"living": t_ev.timestamp() - 300.0},
+        t_ev.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+    )
+    assert dec_dwell_closed.recommended_valves["living"] is False
+    assert dec_dwell_closed.zone_reasons["living"] == "dwell_hold_closed"
+
+    dec_dwell_open = opt.decide(
+        cfg,
+        obs_at,
+        tel_at,
+        fc_15,
+        {"living": True, "office": False, "pola": False},
+        {"living": t_ev.timestamp() - 300.0},
+        t_ev.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+    )
+    assert dec_dwell_open.recommended_valves["living"] is True
+    assert dec_dwell_open.zone_reasons["living"] == "dwell_hold_open"
+
 
 def test_luxtronik_nudge_ignores_unavailable_offset_and_target_temp():
     cfg = _build_test_cfg()
