@@ -2895,15 +2895,15 @@ def test_synchronized_ramp_co_opens_cold_zones_and_allows_mid_cycle_join():
     opt = HydronicMPCOptimizer()
 
     # 10:30 CET (6.0h before 16:30): Living is cold enough to trigger 6.0h sync_ramp_h.
-    # Pola is at 21.25 C (above night_floor 21.0, but well below day target 21.8).
-    # Both should open TOGETHER on tick 0 instead of Pola waiting 15+ min behind Living.
+    # Pola is at 21.66 C (above deadband floor 21.65 C, below day target 21.8 C).
+    # 1) At cycle start (idle): both Living and Pola co-open together on tick 0.
     t_ramp = datetime(2026, 11, 25, 9, 30, tzinfo=timezone.utc)  # 10:30 CET
-    obs = CoupledThermalObserver(cfg, {"living": 21.1, "bedroom": 19.9, "pola": 21.25})
-    obs.t_slab = [21.15, 20.0, 21.30]
+    obs_border = CoupledThermalObserver(cfg, {"living": 21.1, "bedroom": 19.9, "pola": 21.66})
+    obs_border.t_slab = [21.15, 20.0, 21.67]
     fc = [ForecastStep(t_ramp + timedelta(hours=h), -3.0, 95.0, "cloudy") for h in range(1, 9)]
     tel_idle = TelemetrySnapshot(
         timestamp_utc=t_ramp,
-        zone_temps={"living": 21.1, "bedroom": 19.9, "pola": 21.25},
+        zone_temps={"living": 21.1, "bedroom": 19.9, "pola": 21.66},
         zone_humidities={},
         valve_open={"living": False, "bedroom": False, "pola": False},
         compressor_on=False,
@@ -2917,7 +2917,7 @@ def test_synchronized_ramp_co_opens_cold_zones_and_allows_mid_cycle_join():
     )
     dec_sync = opt.decide(
         cfg,
-        obs,
+        obs_border,
         tel_idle,
         fc,
         {"living": False, "bedroom": False, "pola": False},
@@ -2930,9 +2930,74 @@ def test_synchronized_ramp_co_opens_cold_zones_and_allows_mid_cycle_join():
     assert dec_sync.recommended_valves["living"] is True
     assert dec_sync.recommended_valves["pola"] is True
 
-    # Even if Living already started heating (is_heating_now=True, age >= 180s),
-    # Pola below target_heat_c - deadband is NOT blocked by mid_cycle_open_penalty.
-    tel_mid = TelemetrySnapshot(
+    # 2) Within the 5-min startup grace period (240s < 300s): Pola (21.62 C) still co-opens.
+    obs_shallow = CoupledThermalObserver(cfg, {"living": 21.1, "bedroom": 19.9, "pola": 21.62})
+    obs_shallow.t_slab = [21.15, 20.0, 21.63]
+    tel_grace = TelemetrySnapshot(
+        timestamp_utc=t_ramp,
+        zone_temps={"living": 21.1, "bedroom": 19.9, "pola": 21.62},
+        zone_humidities={},
+        valve_open={"living": True, "bedroom": False, "pola": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=9500.0,
+        flow_in_temp=29.0,
+        flow_out_temp=25.0,
+        outdoor_temp=-3.0,
+        cloud_coverage_pct=95.0,
+        weather_condition="cloudy",
+        heating_cycle_age_s=240.0,
+    )
+    dec_grace = opt.decide(
+        cfg,
+        obs_shallow,
+        tel_grace,
+        fc,
+        {"living": True, "bedroom": False, "pola": False},
+        {"living": t_ramp.timestamp() - 240.0},
+        t_ramp.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+    )
+    assert dec_grace.recommended_valves["pola"] is True
+
+    # 3) Mature cycle (35 min = 2100s >= 300s): exact same shallow dip (21.62 C)
+    #    is blocked from barging in mid-cycle and plunging flow temperature.
+    tel_shallow_mid = TelemetrySnapshot(
+        timestamp_utc=t_ramp,
+        zone_temps={"living": 21.1, "bedroom": 19.9, "pola": 21.62},
+        zone_humidities={},
+        valve_open={"living": True, "bedroom": False, "pola": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=9500.0,
+        flow_in_temp=29.0,
+        flow_out_temp=25.0,
+        outdoor_temp=-3.0,
+        cloud_coverage_pct=95.0,
+        weather_condition="cloudy",
+        heating_cycle_age_s=2100.0,
+    )
+    dec_shallow_mid = opt.decide(
+        cfg,
+        obs_shallow,
+        tel_shallow_mid,
+        fc,
+        {"living": True, "bedroom": False, "pola": False},
+        {"living": t_ramp.timestamp() - 2100.0},
+        t_ramp.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+    )
+    assert dec_shallow_mid.recommended_valves["pola"] is False
+
+    # 4) Mature cycle (35 min): a genuinely cold zone (21.25 C, >= 0.40 C below deadband)
+    #    still joins mid-cycle so it does not starve.
+    obs_cold = CoupledThermalObserver(cfg, {"living": 21.1, "bedroom": 19.9, "pola": 21.25})
+    obs_cold.t_slab = [21.15, 20.0, 21.30]
+    tel_cold_mid = TelemetrySnapshot(
         timestamp_utc=t_ramp,
         zone_temps={"living": 21.1, "bedroom": 19.9, "pola": 21.25},
         zone_humidities={},
@@ -2945,21 +3010,21 @@ def test_synchronized_ramp_co_opens_cold_zones_and_allows_mid_cycle_join():
         outdoor_temp=-3.0,
         cloud_coverage_pct=95.0,
         weather_condition="cloudy",
-        heating_cycle_age_s=300.0,
+        heating_cycle_age_s=2100.0,
     )
-    dec_mid = opt.decide(
+    dec_cold_mid = opt.decide(
         cfg,
-        obs,
-        tel_mid,
+        obs_cold,
+        tel_cold_mid,
         fc,
         {"living": True, "bedroom": False, "pola": False},
-        {"living": t_ramp.timestamp() - 300.0},
+        {"living": t_ramp.timestamp() - 2100.0},
         t_ramp.timestamp(),
         season_mode="heating",
         schedule_enabled=True,
         local_tz_name="Europe/Warsaw",
     )
-    assert dec_mid.recommended_valves["pola"] is True
+    assert dec_cold_mid.recommended_valves["pola"] is True
 
 
 

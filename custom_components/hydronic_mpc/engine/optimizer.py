@@ -467,7 +467,7 @@ class HydronicMPCOptimizer:
         )
         cur_open_w = sum(z.hydraulic_weight for z, u in zip(config.zones, cur_vec) if u)
         mid_cycle_mature = (
-            telemetry.heating_cycle_age_s is None or telemetry.heating_cycle_age_s >= 180.0
+            telemetry.heating_cycle_age_s is None or telemetry.heating_cycle_age_s >= 300.0
         )
 
         # Precompute time-of-day comfort bounds & PV coverage per step
@@ -841,23 +841,24 @@ class HydronicMPCOptimizer:
                     post_dhw_open_w += z.hydraulic_weight
                 cost -= tuning.post_dhw_bonus * post_dhw_frac * (post_dhw_open_w / max_ctrl_w)
 
-            # Synchronized afternoon ramp co-opening bonus: bring ready setback zones in together
+            # Synchronized afternoon ramp co-opening bonus: bring ready setback zones in at cycle start
             if (
                 schedule_enabled
                 and phase_h[0] == "day"
                 and hrs_to_ev_h[0] <= sync_ramp_h
                 and pv_cov_h[0] <= 0.25
+                and not (is_heating_now and mid_cycle_mature)
             ):
-                ramp_open_w = sum(
-                    z.hydraulic_weight
+                ramp_ready_count = sum(
+                    1
                     for i, (z, u) in enumerate(zip(config.zones, cand))
                     if u
                     and z.hvac_mode == "heat"
                     and z.night_setback_c > 0.0
-                    and cur_ops[i] < z.target_heat_c - tuning.deadband_c
+                    and cur_ops[i] < z.target_heat_c
                     and max(cur_ops[i], peaks[i]) <= high_h[0][i]
                 )
-                cost -= 0.12 * (ramp_open_w / max_ctrl_w)
+                cost -= (tuning.switch_penalty + 0.025) * ramp_ready_count
 
             # Night coast-down: proactively close setback zones comfortably above night floor
             if schedule_enabled and phase_h[0] == "night":
@@ -912,14 +913,14 @@ class HydronicMPCOptimizer:
                             cost += tuning.mid_cycle_close_penalty
                     if is_heating_now and mid_cycle_mature and (not cur_vec[i]) and cand[i]:
                         open_thresh = (
-                            z.target_heat_c - tuning.deadband_c
+                            z.target_heat_c - tuning.deadband_c - 0.25
                             if (
                                 schedule_enabled
                                 and phase_h[0] == "day"
                                 and hrs_to_ev_h[0] <= sync_ramp_h
                             )
                             else (
-                                low_h[0][i] + 0.05
+                                low_h[0][i] - 0.20
                                 if schedule_enabled
                                 else z.target_heat_c - 0.50
                             )
