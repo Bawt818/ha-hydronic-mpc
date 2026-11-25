@@ -309,6 +309,7 @@ class TelemetrySnapshot:
     brine_in_temp: float | None = None
     brine_drop_k: float | None = None
     hp_target_temp: float | None = None
+    hp_target_temp_unavailable: bool = False
     seconds_since_dhw_end: float | None = None
 
 

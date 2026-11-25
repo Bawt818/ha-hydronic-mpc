@@ -141,6 +141,11 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._brine_trim_active: bool = False
         self._brine_trim_offset_k: float | None = None
         self._brine_trim_open_w: float | None = None
+        self._last_known_valves: dict[str, bool] = {}
+        self._last_comp_on: bool = False
+        self._last_hp_status: str = "no_request"
+        self._last_cooling_active: bool = False
+        self._last_valid_outdoor_temp: float | None = None
         self._shadow_valves: dict[str, bool] | None = None
         self._shadow_last_change_ts: dict[str, float] = {}
         self._unsub_listeners: list[Callable[[], None]] = []
@@ -245,6 +250,8 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._comp_stopped_ts = float(raw_stop_ts) if raw_stop_ts is not None else None
         raw_dhw_ts = stored.get("dhw_ended_ts")
         self._dhw_ended_ts = float(raw_dhw_ts) if raw_dhw_ts is not None else None
+        raw_out_temp = stored.get("last_valid_outdoor_temp")
+        self._last_valid_outdoor_temp = float(raw_out_temp) if raw_out_temp is not None else None
         self._apply_runtime_zone_overrides()
 
     async def async_save_storage(self) -> None:
@@ -270,6 +277,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 "brine_trim_open_w": self._brine_trim_open_w,
                 "comp_stopped_ts": self._comp_stopped_ts,
                 "dhw_ended_ts": self._dhw_ended_ts,
+                "last_valid_outdoor_temp": self._last_valid_outdoor_temp,
             }
         )
 
@@ -304,7 +312,12 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             self._debounce_handle = None
 
     @callback
-    def _handle_important_state_change(self, _event: Event) -> None:
+    def _handle_important_state_change(self, event: Event) -> None:
+        data = getattr(event, "data", None)
+        if isinstance(data, dict):
+            new_state = data.get("new_state")
+            if new_state is not None and str(new_state.state).lower() in _UNAVAILABLE:
+                return
         if self._debounce_handle is not None:
             self._debounce_handle.cancel()
         self._debounce_handle = self.hass.loop.call_later(
@@ -348,6 +361,22 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         state = self.hass.states.get(entity_id)
         if state is None or str(state.state).lower() in _UNAVAILABLE:
             return default
+        return str(state.state)
+
+    def _read_bool_opt(self, entity_id: str | None) -> bool | None:
+        if not entity_id:
+            return None
+        state = self.hass.states.get(entity_id)
+        if state is None or str(state.state).lower() in _UNAVAILABLE:
+            return None
+        return str(state.state).lower() == "on"
+
+    def _read_str_opt(self, entity_id: str | None) -> str | None:
+        if not entity_id:
+            return None
+        state = self.hass.states.get(entity_id)
+        if state is None or str(state.state).lower() in _UNAVAILABLE:
+            return None
         return str(state.state)
 
     def _read_shutter_closures(self) -> dict[str, float]:
@@ -525,7 +554,13 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         # Read Luxtronik & sensor telemetry
         t_out_raw = self._read_float(self._hub_val(CONF_OUTDOOR_TEMP_ENTITY))
         outdoor_temp_valid = t_out_raw is not None
-        t_out = t_out_raw if t_out_raw is not None else 5.0
+        if t_out_raw is not None:
+            self._last_valid_outdoor_temp = t_out_raw
+            t_out = t_out_raw
+        elif self._last_valid_outdoor_temp is not None:
+            t_out = self._last_valid_outdoor_temp
+        else:
+            t_out = 5.0
 
         weather_ent = self._hub_val(CONF_WEATHER_ENTITY)
         cloud_ent = self._hub_val(CONF_CLOUD_COVERAGE_ENTITY)
@@ -542,12 +577,36 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             if not z.valve_entities:
                 valve_open[z.id] = False
                 continue
-            states_on = [self._read_bool(eid) for eid in z.valve_entities]
-            raw_on = any(states_on)
-            valve_open[z.id] = raw_on if z.normally_closed else (not raw_on)
+            raw_vals = [self._read_bool_opt(eid) for eid in z.valve_entities]
+            known = [v for v in raw_vals if v is not None]
+            if not known:
+                valve_open[z.id] = self._last_known_valves.get(z.id, False)
+            else:
+                raw_on = any(known)
+                val = raw_on if z.normally_closed else (not raw_on)
+                valve_open[z.id] = val
+                self._last_known_valves[z.id] = val
 
-        comp_on = self._read_bool(self._hub_val(CONF_COMPRESSOR_ENTITY))
-        hp_status = self._read_str(self._hub_val(CONF_HP_STATUS_ENTITY), "no_request")
+        comp_ent = self._hub_val(CONF_COMPRESSOR_ENTITY)
+        comp_raw = self._read_bool_opt(comp_ent)
+        if comp_raw is not None:
+            self._last_comp_on = comp_raw
+            comp_on = comp_raw
+        elif comp_ent:
+            comp_on = self._last_comp_on
+        else:
+            comp_on = False
+
+        status_ent = self._hub_val(CONF_HP_STATUS_ENTITY)
+        status_raw = self._read_str_opt(status_ent)
+        if status_raw is not None:
+            self._last_hp_status = status_raw
+            hp_status = status_raw
+        elif status_ent:
+            hp_status = self._last_hp_status
+        else:
+            hp_status = "no_request"
+
         hp_heat_raw = self._read_float(self._hub_val(CONF_HP_HEAT_OUTPUT_ENTITY))
         # Handle either kW or W sensor automatically
         hp_heat_w = (
@@ -558,7 +617,9 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
 
         is_heating_now = comp_on and hp_status.lower() == "heating"
         brine_in_c = self._read_float(self._hub_val(CONF_BRINE_IN_ENTITY))
-        hp_target_temp_c = self._read_float(self._hub_val(CONF_HP_TARGET_TEMP_ENTITY))
+        hp_target_ent = self._hub_val(CONF_HP_TARGET_TEMP_ENTITY)
+        hp_target_temp_c = self._read_float(hp_target_ent)
+        hp_target_temp_unavail = bool(hp_target_ent) and (hp_target_temp_c is None)
 
         if is_heating_now:
             if self._heating_started_ts is None:
@@ -627,6 +688,16 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         ]
         pv_forecast_next_hour_w = sum(pv_fc_vals) if pv_fc_vals else None
 
+        cool_ent = self._hub_val(CONF_COOLING_ACTIVE_ENTITY)
+        cool_raw = self._read_bool_opt(cool_ent)
+        if cool_raw is not None:
+            self._last_cooling_active = cool_raw
+            cooling_active = cool_raw
+        elif cool_ent:
+            cooling_active = self._last_cooling_active
+        else:
+            cooling_active = False
+
         telemetry = TelemetrySnapshot(
             timestamp_utc=now_utc,
             zone_temps=zone_temps,
@@ -638,7 +709,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             flow_in_temp=self._read_float(self._hub_val(CONF_FLOW_IN_ENTITY)),
             flow_out_temp=self._read_float(self._hub_val(CONF_FLOW_OUT_ENTITY)),
             outdoor_temp=t_out,
-            cooling_active=self._read_bool(self._hub_val(CONF_COOLING_ACTIVE_ENTITY)),
+            cooling_active=cooling_active,
             shutter_closures=self._read_shutter_closures(),
             cloud_coverage_pct=cur_cloud,
             weather_condition=cur_cond,
@@ -653,6 +724,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             brine_in_temp=brine_in_c,
             brine_drop_k=brine_drop_k,
             hp_target_temp=hp_target_temp_c,
+            hp_target_temp_unavailable=hp_target_temp_unavail,
             seconds_since_dhw_end=seconds_since_dhw_end,
         )
 
@@ -788,7 +860,9 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             changed = False
             for eid in z.valve_entities:
                 cur_state = self.hass.states.get(eid)
-                if cur_state is None or str(cur_state.state).lower() != target_state:
+                if cur_state is None or str(cur_state.state).lower() in _UNAVAILABLE:
+                    continue
+                if str(cur_state.state).lower() != target_state:
                     await self.hass.services.async_call(
                         "switch", service, {"entity_id": eid}, blocking=True
                     )
@@ -798,9 +872,14 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
 
         # Optional bounded Luxtronik nudge & brine-trim state sync
         corr_entity = self._hub_val(CONF_LUXTRONIK_CORRECTION_ENTITY)
+        corr_state = self.hass.states.get(corr_entity) if corr_entity else None
+        corr_available = (
+            corr_state is not None and str(corr_state.state).lower() not in _UNAVAILABLE
+        )
         if (
             self.luxtronik_nudge_enabled
             and corr_entity
+            and corr_available
             and decision.recommended_luxtronik_offset_k is not None
         ):
             await self.hass.services.async_call(
@@ -816,17 +895,18 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             await self.async_save_storage()
 
         if self.luxtronik_nudge_enabled and corr_entity:
-            was_active = self._brine_trim_active
-            self._brine_trim_active = decision.brine_trim_active
-            self._brine_trim_offset_k = decision.brine_trim_offset_k
-            if decision.brine_trim_active and not was_active:
-                self._brine_trim_open_w = sum(
-                    z.hydraulic_weight
-                    for z in self.system_config.zones
-                    if decision.recommended_valves.get(z.id, False)
-                )
-            elif not decision.brine_trim_active:
-                self._brine_trim_open_w = None
+            if corr_available:
+                was_active = self._brine_trim_active
+                self._brine_trim_active = decision.brine_trim_active
+                self._brine_trim_offset_k = decision.brine_trim_offset_k
+                if decision.brine_trim_active and not was_active:
+                    self._brine_trim_open_w = sum(
+                        z.hydraulic_weight
+                        for z in self.system_config.zones
+                        if decision.recommended_valves.get(z.id, False)
+                    )
+                elif not decision.brine_trim_active:
+                    self._brine_trim_open_w = None
         else:
             self._brine_trim_active = False
             self._brine_trim_offset_k = None

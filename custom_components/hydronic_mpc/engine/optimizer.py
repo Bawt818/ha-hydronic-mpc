@@ -1327,6 +1327,8 @@ class HydronicMPCOptimizer:
         comp_stopped_ts: float | None = None,
     ) -> tuple[float | None, bool, float | None]:
         tuning = config.tuning
+        if telemetry.luxtronik_offset_k is None:
+            return None, brine_trim_active, brine_trim_offset_k
         recent = [ts for ts in write_history if (now_ts - ts) < 86400.0]
         budget_ok = len(recent) < tuning.max_luxtronik_writes_per_day
         can_enter_offset = (
@@ -1431,6 +1433,8 @@ class HydronicMPCOptimizer:
                     pv_boost_eligible = True
 
         # Priority 2: Suppress-only curve tracking when hp_target_temp is configured + optional PV boost
+        if telemetry.hp_target_temp_unavailable:
+            return None, False, None
         if telemetry.hp_target_temp is not None and required_return_temp_c is not None:
             if open_w <= 0.0:
                 target_offset = 0.0

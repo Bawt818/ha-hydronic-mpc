@@ -3277,6 +3277,74 @@ def test_zone_decision_reasons_and_coast_6h_peak():
     assert dec_mid.zone_reasons["pola"] == "mid_cycle_open_blocked"
 
 
+def test_luxtronik_nudge_ignores_unavailable_offset_and_target_temp():
+    cfg = _build_test_cfg()
+    cfg.tuning.brine_cycle_trim_enabled = True
+    opt = HydronicMPCOptimizer()
+    t0 = datetime(2026, 11, 25, 22, 0, tzinfo=timezone.utc)
+    now_ts = t0.timestamp()
+    peaks = [22.8, 22.8, 22.8]
+
+    # 1) Unavailable luxtronik_offset_k preserves brine trim state and emits no writes
+    tel_no_off = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 22.5, "office": 22.5, "pola": 22.5},
+        zone_humidities={},
+        valve_open={"living": True, "office": False, "pola": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=9000.0,
+        flow_in_temp=29.0,
+        flow_out_temp=25.0,
+        outdoor_temp=2.0,
+        luxtronik_offset_k=None,
+        hp_target_temp=27.0,
+    )
+    off, active, trim_off = opt._compute_luxtronik_nudge(
+        cfg,
+        tel_no_off,
+        peaks,
+        now_ts,
+        [],
+        required_return_temp_c=24.5,
+        open_w=8.0,
+        brine_trim_active=True,
+        brine_trim_offset_k=-2.0,
+    )
+    assert off is None
+    assert active is True
+    assert trim_off == -2.0
+
+    # 2) Unavailable configured hp_target_temp must NOT fall back to legacy surplus/deficit writes
+    tel_no_target = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 22.8, "office": 22.8, "pola": 22.8},
+        zone_humidities={},
+        valve_open={"living": True, "office": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=2.0,
+        luxtronik_offset_k=0.0,
+        hp_target_temp=None,
+        hp_target_temp_unavailable=True,
+    )
+    off2, active2, trim_off2 = opt._compute_luxtronik_nudge(
+        cfg,
+        tel_no_target,
+        peaks,
+        now_ts,
+        [],
+        required_return_temp_c=24.5,
+        open_w=8.0,
+    )
+    assert off2 is None
+    assert active2 is False
+    assert trim_off2 is None
+
+
 
 
 

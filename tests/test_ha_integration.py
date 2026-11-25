@@ -1166,3 +1166,113 @@ def test_decision_reason_sensor_and_attributes():
     asyncio.run(_run())
 
 
+def test_unavailable_entities_preserve_dwell_timers_brine_trim_and_luxtronik():
+    states_map = {
+        "binary_sensor.comp": ("on", {}),
+        "sensor.hp_status": ("heating", {}),
+        "sensor.t_out": ("-2.5", {}),
+        "sensor.t_liv": ("21.4", {}),
+        "switch.liv_1": ("on", {}),
+        "sensor.brine_in": ("8.0", {}),
+        "sensor.hp_target_temp": ("28.0", {}),
+        "number.lux_corr": ("0.0", {}),
+    }
+
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        hass = HomeAssistant(states_map)
+        entry = ConfigEntry(
+            "entry_unavail_test",
+            {
+                "hub_name": "Hydronic Coupled MPC",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "outdoor_temp_entity": "sensor.t_out",
+                "luxtronik_correction_entity": "number.lux_corr",
+                "brine_in_entity": "sensor.brine_in",
+                "hp_target_temp_entity": "sensor.hp_target_temp",
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.t_liv",
+                        "valve_entities": ["switch.liv_1"],
+                        "normally_closed": True,
+                        "hydraulic_weight": 9.0,
+                        "target_heat_c": 22.0,
+                    }
+                ],
+                "tuning": {
+                    "brine_cycle_trim_enabled": True,
+                    "brine_trim_min_minutes": 75,
+                    "brine_trim_drop_k": 2.2,
+                    "brine_trim_max_offset_k": -2.0,
+                    "brine_trim_hold_minutes": 60,
+                },
+            },
+        )
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        coord.shadow_mode = False
+        coord.luxtronik_nudge_enabled = True
+
+        # 1. Establish valid live heating + brine trim + outdoor temp
+        d0 = await coord._async_update_data()
+        assert d0.telemetry.outdoor_temp == -2.5
+        coord._comp_started_ts -= 5000.0
+        coord._heating_started_ts -= 5000.0
+        coord._brine_baseline_c = 8.0
+        coord._brine_trim_active = True
+        coord._brine_trim_offset_k = -2.0
+        coord.last_valve_change_ts["living"] = 1000.0
+        saved_comp_ts = coord._comp_started_ts
+        saved_heat_ts = coord._heating_started_ts
+        num_before = len([c for c in hass.services.calls if c[0] == "number"])
+        sw_before = len([c for c in hass.services.calls if c[0] == "switch"])
+
+        # 2. Switch valve, compressor, hp_status, lux_corr, hp_target_temp, t_out to unavailable
+        states_map["switch.liv_1"] = ("unavailable", {})
+        states_map["binary_sensor.comp"] = ("unavailable", {})
+        states_map["sensor.hp_status"] = ("unknown", {})
+        states_map["number.lux_corr"] = ("unavailable", {})
+        states_map["sensor.hp_target_temp"] = ("unavailable", {})
+        states_map["sensor.t_out"] = ("unavailable", {})
+
+        # Listener ignores transitions to unavailable
+        fake_evt = type(
+            "Evt",
+            (),
+            {"data": {"new_state": type("St", (), {"state": "unavailable"})()}},
+        )()
+        coord._handle_important_state_change(fake_evt)
+        assert coord._debounce_handle is None
+
+        d1 = await coord._async_update_data()
+        # Outdoor temp & valve state retained; zero switch/number calls; timers & brine trim preserved!
+        assert d1.telemetry.outdoor_temp == -2.5
+        assert d1.telemetry.valve_open["living"] is True
+        assert coord.last_valve_change_ts["living"] == 1000.0
+        assert coord._comp_started_ts == saved_comp_ts
+        assert coord._heating_started_ts == saved_heat_ts
+        assert coord._comp_stopped_ts is None
+        assert coord._dhw_ended_ts is None
+        assert coord._brine_baseline_c == 8.0
+        assert coord._brine_trim_active is True
+        assert coord._brine_trim_offset_k == -2.0
+        assert len([c for c in hass.services.calls if c[0] == "switch"]) == sw_before
+        assert len([c for c in hass.services.calls if c[0] == "number"]) == num_before
+
+        # 3. During DHW: transient unavailable status must not falsely mark DHW as ended
+        states_map["binary_sensor.comp"] = ("on", {})
+        states_map["sensor.hp_status"] = ("hot_water", {})
+        await coord._async_update_data()
+        assert coord._was_dhw_active is True
+        states_map["binary_sensor.comp"] = ("unavailable", {})
+        states_map["sensor.hp_status"] = ("unknown", {})
+        await coord._async_update_data()
+        assert coord._was_dhw_active is True
+        assert coord._dhw_ended_ts is None
+
+    asyncio.run(_run())
+
+
