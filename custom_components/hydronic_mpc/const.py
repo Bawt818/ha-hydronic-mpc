@@ -60,6 +60,12 @@ FLOOR_G_SA_PER_M2: dict[str, float] = {
     "hardwood": 8.0,
     "carpet": 5.5,
 }
+FLOOR_BASE_OPERATIVE_ALPHA: dict[str, float] = {
+    "tile": 0.70,
+    "mixed": 0.72,
+    "hardwood": 0.74,
+    "carpet": 0.80,
+}
 LEGACY_PRESET_AREA_M2: dict[str, float] = {
     "small": 14.0,
     "medium": 25.0,
@@ -78,11 +84,14 @@ def compute_zone_thermal_params(
     cov = max(0.0, min(90.0, float(covered_floor_pct)))
     env = max(0.5, min(2.5, float(envelope_loss_factor)))
     g_per_m2 = FLOOR_G_SA_PER_M2.get(floor_type, FLOOR_G_SA_PER_M2["hardwood"])
+    base_alpha = FLOOR_BASE_OPERATIVE_ALPHA.get(floor_type, DEFAULT_OPERATIVE_ALPHA)
+    op_alpha = round(min(0.85, max(0.65, base_alpha + 0.08 * (cov / 100.0))), 2)
     return {
         "c_slab_mj_k": round(max(2.0, area * 0.42), 2),
         "c_air_mj_k": round(max(1.0, area * 0.14), 2),
         "g_sa_wk": round(max(30.0, area * g_per_m2 * (1.0 - 0.5 * cov / 100.0)), 1),
         "u_out_wk": round(max(4.0, (4.0 + 0.32 * area) * env), 1),
+        "operative_alpha": op_alpha,
     }
 
 

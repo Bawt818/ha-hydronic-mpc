@@ -174,6 +174,7 @@ def _zone_payload_from_input(zone_id: str, user_input: dict[str, Any], existing:
             "c_air_mj_k": thermal["c_air_mj_k"],
             "g_sa_wk": thermal["g_sa_wk"],
             "u_out_wk": thermal["u_out_wk"],
+            "operative_alpha": thermal["operative_alpha"],
             "target_heat_c": float(user_input["target_heat_c"]),
             "target_cool_c": float(user_input["target_cool_c"]),
             "cooling_priority_offset_c": float(user_input.get("cooling_priority_offset_c", 0.0)),

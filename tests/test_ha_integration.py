@@ -713,6 +713,37 @@ def test_brine_baseline_stagnant_guard_shadow_safety_and_new_sensors():
         )
         assert p2["envelope_loss_factor"] == 1.6
         assert p2["u_out_wk"] == round(p1["u_out_wk"] * 1.6, 1)
+        assert p1["operative_alpha"] == 0.70
+        p_hw_rug = cf_mod._zone_payload_from_input(
+            "z_hw",
+            {
+                "name": "Office",
+                "temp_entity": "sensor.t3",
+                "valve_entities": ["switch.v3"],
+                "hydraulic_weight": 1.0,
+                "floor_area_m2": 15.0,
+                "floor_type": "hardwood",
+                "covered_floor_pct": 50.0,
+                "target_heat_c": 22.0,
+                "target_cool_c": 24.0,
+            },
+        )
+        p_carpet = cf_mod._zone_payload_from_input(
+            "z_cp",
+            {
+                "name": "Carpet",
+                "temp_entity": "sensor.t4",
+                "valve_entities": ["switch.v4"],
+                "hydraulic_weight": 1.0,
+                "floor_area_m2": 15.0,
+                "floor_type": "carpet",
+                "covered_floor_pct": 0.0,
+                "target_heat_c": 22.0,
+                "target_cool_c": 24.0,
+            },
+        )
+        assert p_hw_rug["operative_alpha"] == 0.78
+        assert p_carpet["operative_alpha"] == 0.80
 
         hass = HomeAssistant(states_map)
         entry = ConfigEntry(
