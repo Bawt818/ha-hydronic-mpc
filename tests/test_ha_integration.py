@@ -1092,3 +1092,77 @@ def test_luxtronik_write_persisted_immediately_to_storage():
     asyncio.run(_run())
 
 
+def test_decision_reason_sensor_and_attributes():
+    states_map = {
+        "binary_sensor.comp": ("off", {}),
+        "sensor.hp_status": ("no_request", {}),
+        "sensor.t_out": ("14.0", {}),
+        "sensor.t_liv": ("22.50", {}),
+        "switch.liv_1": ("off", {}),
+        "sensor.t_off": ("21.25", {}),
+        "switch.off_1": ("off", {}),
+    }
+
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        sensor_mod = importlib.import_module("custom_components.hydronic_mpc.sensor")
+        hass = HomeAssistant(states_map)
+        entry = ConfigEntry(
+            "entry_reason_sensor",
+            {
+                "hub_name": "Hydronic Coupled MPC",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "outdoor_temp_entity": "sensor.t_out",
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.t_liv",
+                        "valve_entities": ["switch.liv_1"],
+                        "normally_closed": True,
+                        "hydraulic_weight": 8.0,
+                        "c_slab_mj_k": 20.0,
+                        "c_air_mj_k": 3.0,
+                        "g_sa_wk": 500.0,
+                        "u_out_wk": 28.0,
+                        "target_heat_c": 22.0,
+                    },
+                    {
+                        "id": "office",
+                        "name": "Office",
+                        "temp_entity": "sensor.t_off",
+                        "valve_entities": ["switch.off_1"],
+                        "normally_closed": True,
+                        "hydraulic_weight": 1.0,
+                        "c_slab_mj_k": 14.0,
+                        "u_out_wk": 8.0,
+                        "target_heat_c": 21.5,
+                    },
+                ],
+                "tuning": {"min_active_flow_weight": 4.5},
+            },
+        )
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        data = await coord._async_update_data()
+        coord.data = data
+        z_liv = coord.system_config.zones[0]
+        z_off = coord.system_config.zones[1]
+        s_liv = sensor_mod.ZoneDiagnosticSensor(coord, entry, z_liv, "decision_reason")
+        s_off = sensor_mod.ZoneDiagnosticSensor(coord, entry, z_off, "decision_reason")
+        assert s_liv.native_value == "overheat_guard"
+        assert s_off.native_value == data.decision.zone_reasons["office"]
+        assert s_off.native_value == "min_flow_blocked"
+        assert s_off._attr_state_class is None
+        assert s_off._attr_entity_category == "diagnostic"
+        attrs = s_off.extra_state_attributes
+        assert attrs["recommended_valve"] is False
+        assert attrs["effective_lower_c"] == 21.35
+        assert attrs["effective_upper_c"] == 21.65
+        assert isinstance(attrs["coast_6h_peak_c"], float)
+        assert attrs["schedule_phase"] == "off"
+
+    asyncio.run(_run())
+
+

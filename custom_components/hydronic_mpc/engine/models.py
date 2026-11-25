@@ -361,3 +361,5 @@ class ControlDecision:
     brine_trim_active: bool = False
     brine_trim_offset_k: float | None = None
     post_dhw_bonus_active: bool = False
+    coast_6h_peak_c: dict[str, float] = field(default_factory=dict)
+    zone_reasons: dict[str, str] = field(default_factory=dict)

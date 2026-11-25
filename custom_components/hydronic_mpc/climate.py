@@ -116,6 +116,10 @@ class HydronicZoneClimate(CoordinatorEntity[HydronicMPCCoordinator], ClimateEnti
             "predicted_6h_peak_c": round(
                 data.decision.predicted_6h_peak_c.get(self._zone_id, est.t_air), 2
             ),
+            "coast_6h_peak_c": round(
+                data.decision.coast_6h_peak_c.get(self._zone_id, est.t_operative), 2
+            ),
+            "decision_reason": data.decision.zone_reasons.get(self._zone_id),
             "recommended_valve": data.decision.recommended_valves.get(self._zone_id, False),
             "shadow_mode": self.coordinator.shadow_mode,
             "dew_point_c": round(est.dew_point_c, 2) if est.dew_point_c is not None else None,

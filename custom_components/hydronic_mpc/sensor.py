@@ -35,7 +35,7 @@ async def async_setup_entry(
                 ZoneDiagnosticSensor(coordinator, entry, z, "ufh_power_w"),
                 ZoneDiagnosticSensor(coordinator, entry, z, "internal_gain_w"),
                 ZoneDiagnosticSensor(coordinator, entry, z, "disturbance_bias_w"),
-                ZoneDiagnosticSensor(coordinator, entry, z, "predicted_6h_peak"),
+                ZoneDiagnosticSensor(coordinator, entry, z, "decision_reason"),
             ]
         )
     entities.extend(
@@ -81,11 +81,14 @@ class ZoneDiagnosticSensor(CoordinatorEntity[HydronicMPCCoordinator], SensorEnti
             "ufh_power_w": "UFH Power",
             "internal_gain_w": "Internal Gain",
             "disturbance_bias_w": "Disturbance Bias",
-            "predicted_6h_peak": "6h Predicted Peak",
+            "decision_reason": "Decision Reason",
         }
         self._attr_name = labels[metric]
 
-        if metric in ("solar_gain_w", "ufh_power_w", "internal_gain_w", "disturbance_bias_w"):
+        if metric == "decision_reason":
+            self._attr_state_class = None
+            self._attr_entity_category = EntityCategory.DIAGNOSTIC
+        elif metric in ("solar_gain_w", "ufh_power_w", "internal_gain_w", "disturbance_bias_w"):
             self._attr_device_class = SensorDeviceClass.POWER
             self._attr_native_unit_of_measurement = UnitOfPower.WATT
         else:
@@ -93,10 +96,12 @@ class ZoneDiagnosticSensor(CoordinatorEntity[HydronicMPCCoordinator], SensorEnti
             self._attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
 
     @property
-    def native_value(self) -> float | None:
+    def native_value(self) -> float | str | None:
         data = self.coordinator.data
         if not data:
             return None
+        if self._metric == "decision_reason":
+            return data.decision.zone_reasons.get(self._zone_id, "unknown")
         est = data.estimates.get(self._zone_id)
         if not est:
             return None
@@ -112,9 +117,24 @@ class ZoneDiagnosticSensor(CoordinatorEntity[HydronicMPCCoordinator], SensorEnti
             return round(est.internal_gain_w, 1)
         if self._metric == "disturbance_bias_w":
             return round(est.d_bias_w, 1)
-        if self._metric == "predicted_6h_peak":
-            return round(data.decision.predicted_6h_peak_c.get(self._zone_id, est.t_air), 2)
         return None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        data = self.coordinator.data
+        if not data or self._metric != "decision_reason":
+            return {}
+        est = data.estimates.get(self._zone_id)
+        coast_peak = data.decision.coast_6h_peak_c.get(
+            self._zone_id, est.t_operative if est else None
+        )
+        return {
+            "recommended_valve": data.decision.recommended_valves.get(self._zone_id, False),
+            "effective_lower_c": data.decision.effective_lower_target_c.get(self._zone_id),
+            "effective_upper_c": data.decision.effective_upper_target_c.get(self._zone_id),
+            "coast_6h_peak_c": round(coast_peak, 2) if coast_peak is not None else None,
+            "schedule_phase": data.decision.schedule_phase,
+        }
 
 
 class HubDiagnosticSensor(CoordinatorEntity[HydronicMPCCoordinator], SensorEntity):

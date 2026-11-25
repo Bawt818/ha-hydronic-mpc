@@ -279,6 +279,11 @@ class HydronicMPCOptimizer:
                 active_flow_fraction=0.0,
                 reason="season_off",
                 solve_time_ms=(time.perf_counter() - t_start) * 1000.0,
+                coast_6h_peak_c={z.id: observer.t_air[i] for i, z in enumerate(config.zones)},
+                zone_reasons={
+                    z.id: ("hvac_off" if z.hvac_mode != "heat" else "season_off")
+                    for z in config.zones
+                },
             )
 
         t_out_h, q_sol_h, q_int_h, mean_ghi, step_local_hours, pv_surplus_h = (
@@ -385,6 +390,16 @@ class HydronicMPCOptimizer:
 
         open_w = sum(z.hydraulic_weight for z in config.zones if rec.get(z.id, False))
         total_w = tuning.always_on_weight + sum(z.hydraulic_weight for z in config.zones)
+        cool_reasons: dict[str, str] = {}
+        for z in config.zones:
+            if z.hvac_mode != "cool":
+                cool_reasons[z.id] = "hvac_off"
+            elif dp_locked.get(z.id, False):
+                cool_reasons[z.id] = "dew_point_locked"
+            elif rec.get(z.id, False):
+                cool_reasons[z.id] = "cooling_demand"
+            else:
+                cool_reasons[z.id] = "at_target"
         return ControlDecision(
             season_mode="cooling",
             recommended_valves=rec,
@@ -393,6 +408,8 @@ class HydronicMPCOptimizer:
             active_flow_fraction=(tuning.always_on_weight + open_w) / max(0.1, total_w),
             reason="passive_cooling",
             solve_time_ms=(time.perf_counter() - t_start) * 1000.0,
+            coast_6h_peak_c=peak_6h,
+            zone_reasons=cool_reasons,
         )
 
     def _decide_heating(
@@ -590,6 +607,7 @@ class HydronicMPCOptimizer:
         best_vec = [v and e for v, e in zip(cur_vec, eligible)]
         best_peaks = [observer.t_air[i] for i in range(n)]
         best_end_op = [observer.t_air[i] for i in range(n)]
+        coast_peaks: list[float] | None = None
 
         is_dhw_now = telemetry.compressor_on and telemetry.hp_status.lower() in _DHW_STATUSES
         post_dhw_frac = 0.0
@@ -956,6 +974,8 @@ class HydronicMPCOptimizer:
                         ):
                             cost += tuning.mid_cycle_open_penalty
 
+            if not any_open:
+                coast_peaks = peaks[:]
             if cost < best_cost:
                 best_cost = cost
                 best_vec = cand
@@ -974,6 +994,108 @@ class HydronicMPCOptimizer:
                     final_valves[z.id] = cur_vec[i]
             else:
                 final_valves[z.id] = best_vec[i]
+
+        coast_map = {
+            z.id: (coast_peaks if coast_peaks is not None else best_peaks)[i]
+            for i, z in enumerate(config.zones)
+        }
+        in_ramp_window = schedule_enabled and phase_h[0] == "day" and hrs_to_ev_h[0] <= sync_ramp_h
+        in_ev_co = (
+            schedule_enabled
+            and phase_h[0] == "evening"
+            and hrs_to_night_h[0] > 1.0
+            and not (is_heating_now and mid_cycle_mature)
+        )
+        open_heat_w = sum(
+            z.hydraulic_weight for z in config.zones if z.hvac_mode == "heat" and final_valves[z.id]
+        )
+        zone_reasons: dict[str, str] = {}
+        for i, z in enumerate(config.zones):
+            is_open = final_valves[z.id]
+            coast_peak_i = coast_map[z.id]
+            if not eligible[i]:
+                if z.hvac_mode != "heat":
+                    zone_reasons[z.id] = "hvac_off"
+                elif observer.t_air[i] > z.target_heat_c + tuning.hard_overheat_c:
+                    zone_reasons[z.id] = "sensor_unhealthy_overheat"
+                else:
+                    zone_reasons[z.id] = "sensor_unhealthy_hold"
+                continue
+            held_by_dwell = (
+                is_open == cur_vec[i]
+                and (now_ts - last_change_ts.get(z.id, 0.0)) < dwell_s
+            )
+            if is_open:
+                if held_by_dwell and cur_ops[i] >= low_h[0][i] and (
+                    not schedule_enabled or cur_ops[i] >= z.target_heat_c - tuning.deadband_c
+                ):
+                    zone_reasons[z.id] = "dwell_hold"
+                elif is_heating_now and cur_vec[i] and cur_ops[i] >= low_h[0][i] and (
+                    not in_ramp_window or cur_ops[i] >= z.target_heat_c - tuning.deadband_c
+                ):
+                    zone_reasons[z.id] = "mid_cycle_hold"
+                elif (
+                    schedule_enabled
+                    and phase_h[0] == "day"
+                    and pv_cov_h[0] > 0.25
+                    and z.pv_precharge_max_c > 0.0
+                    and cur_ops[i] >= low_h[0][i]
+                ):
+                    zone_reasons[z.id] = "pv_precharge"
+                elif (
+                    in_ramp_window
+                    and z.night_setback_c > 0.0
+                    and cur_ops[i] >= low_h[0][i]
+                    and cur_ops[i] < z.target_heat_c
+                ):
+                    zone_reasons[z.id] = "ramp_co_open"
+                elif cur_ops[i] < low_h[0][i] or (
+                    in_ev_co
+                    and cur_ops[i] < z.target_heat_c
+                    and open_heat_w >= tuning.min_active_flow_weight
+                ):
+                    zone_reasons[z.id] = "heating_demand"
+                elif post_dhw_frac > 0.0 and not is_heating_now and not is_dhw_now:
+                    zone_reasons[z.id] = "post_dhw_align"
+                elif is_cold_cloudy:
+                    zone_reasons[z.id] = "cold_keep_open"
+                else:
+                    zone_reasons[z.id] = "flow_buddy"
+            else:
+                if held_by_dwell and cur_ops[i] < low_h[0][i]:
+                    zone_reasons[z.id] = "dwell_hold"
+                elif (
+                    is_heating_now
+                    and mid_cycle_mature
+                    and cur_open_w >= tuning.min_active_flow_weight
+                    and cur_ops[i] < z.target_heat_c
+                ):
+                    zone_reasons[z.id] = "mid_cycle_open_blocked"
+                elif (
+                    cur_ops[i] < low_h[0][i]
+                    and z.hydraulic_weight < tuning.min_active_flow_weight
+                    and open_heat_w < tuning.min_active_flow_weight
+                ):
+                    zone_reasons[z.id] = "min_flow_blocked"
+                elif max(cur_ops[i], coast_peak_i) > high_h[0][i]:
+                    zone_reasons[z.id] = "overheat_guard"
+                elif (
+                    schedule_enabled
+                    and phase_h[0] == "night"
+                    and z.night_setback_c > 0.0
+                    and cur_ops[i] > low_h[0][i]
+                ):
+                    zone_reasons[z.id] = "night_coast_down"
+                elif (
+                    schedule_enabled
+                    and phase_h[0] == "day"
+                    and hrs_to_ev_h[0] > sync_ramp_h
+                    and pv_cov_h[0] <= 0.25
+                    and cur_ops[i] < z.target_heat_c - tuning.deadband_c
+                ):
+                    zone_reasons[z.id] = "day_deferral"
+                else:
+                    zone_reasons[z.id] = "at_target"
 
         open_w = sum(z.hydraulic_weight for z in config.zones if final_valves[z.id])
         total_w = tuning.always_on_weight + sum(z.hydraulic_weight for z in config.zones)
@@ -1052,6 +1174,8 @@ class HydronicMPCOptimizer:
             brine_trim_active=next_trim_active,
             brine_trim_offset_k=next_trim_offset,
             post_dhw_bonus_active=(post_dhw_frac > 0.0),
+            coast_6h_peak_c=coast_map,
+            zone_reasons=zone_reasons,
         )
 
     def _compute_required_return_temp(
