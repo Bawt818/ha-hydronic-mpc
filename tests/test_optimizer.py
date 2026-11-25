@@ -2814,6 +2814,154 @@ def test_luxtronik_no_suppress_when_all_closed_and_step_hysteresis():
     assert off_wobble_hold is None
 
 
+def test_night_predictive_shutoff_and_daytime_deferral_upper_cap():
+    cfg = _build_schedule_cfg()
+    opt = HydronicMPCOptimizer()
+
+    # 1) Night heating: Pola has night_target = 21.8 - 0.8 = 21.0 C (deadband 0.15 -> upper 21.15 C).
+    #    At cur_op ~ 21.08 C (within 0.10 C of night_upper), allow_night_close lets Pola close
+    #    instead of charging further and coasting +0.3 C above night target.
+    t_night = datetime(2026, 11, 25, 5, 0, tzinfo=timezone.utc)  # 06:00 CET (night)
+    obs = CoupledThermalObserver(cfg, {"living": 21.2, "bedroom": 19.6, "pola": 21.06})
+    obs.t_slab = [21.3, 19.65, 21.12]
+    fc_night = [ForecastStep(t_night + timedelta(hours=h), 2.0, 95.0, "cloudy") for h in range(1, 9)]
+    tel_night = TelemetrySnapshot(
+        timestamp_utc=t_night,
+        zone_temps={"living": 21.2, "bedroom": 19.6, "pola": 21.06},
+        zone_humidities={},
+        valve_open={"living": False, "bedroom": True, "pola": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=9000.0,
+        flow_in_temp=29.0,
+        flow_out_temp=25.0,
+        outdoor_temp=2.0,
+        cloud_coverage_pct=95.0,
+        weather_condition="cloudy",
+        heating_cycle_age_s=600.0,
+    )
+    dec_night = opt.decide(
+        cfg,
+        obs,
+        tel_night,
+        fc_night,
+        {"living": False, "bedroom": True, "pola": True},
+        {"living": 0.0, "bedroom": 0.0, "pola": 0.0},
+        t_night.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+    )
+    assert dec_night.recommended_valves["pola"] is False
+
+    # 2) Cloudy daytime deferral (09:30 CET, hrs_to_ev=8.0 > sync_ramp_h):
+    #    effective_upper_target_c stays capped at night_target + deadband (21.15 C), not 21.95 C.
+    t_day = datetime(2026, 11, 25, 8, 30, tzinfo=timezone.utc)  # 09:30 CET
+    cfg.tuning.pv_installed_kwp = 0.0
+    fc_day = [ForecastStep(t_day + timedelta(hours=h), 2.0, 95.0, "cloudy") for h in range(1, 9)]
+    tel_day = TelemetrySnapshot(
+        timestamp_utc=t_day,
+        zone_temps={"living": 22.0, "bedroom": 19.9, "pola": 21.06},
+        zone_humidities={},
+        valve_open={"living": False, "bedroom": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=23.0,
+        flow_out_temp=23.0,
+        outdoor_temp=2.0,
+        cloud_coverage_pct=95.0,
+        weather_condition="cloudy",
+    )
+    dec_day = opt.decide(
+        cfg,
+        obs,
+        tel_day,
+        fc_day,
+        {"living": False, "bedroom": False, "pola": False},
+        {},
+        t_day.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+    )
+    assert dec_day.effective_upper_target_c["pola"] <= 21.20
+
+
+def test_synchronized_ramp_co_opens_cold_zones_and_allows_mid_cycle_join():
+    cfg = _build_schedule_cfg()
+    cfg.tuning.evening_start_hour = 16.5
+    cfg.tuning.pv_installed_kwp = 0.0
+    opt = HydronicMPCOptimizer()
+
+    # 10:30 CET (6.0h before 16:30): Living is cold enough to trigger 6.0h sync_ramp_h.
+    # Pola is at 21.25 C (above night_floor 21.0, but well below day target 21.8).
+    # Both should open TOGETHER on tick 0 instead of Pola waiting 15+ min behind Living.
+    t_ramp = datetime(2026, 11, 25, 9, 30, tzinfo=timezone.utc)  # 10:30 CET
+    obs = CoupledThermalObserver(cfg, {"living": 21.1, "bedroom": 19.9, "pola": 21.25})
+    obs.t_slab = [21.15, 20.0, 21.30]
+    fc = [ForecastStep(t_ramp + timedelta(hours=h), -3.0, 95.0, "cloudy") for h in range(1, 9)]
+    tel_idle = TelemetrySnapshot(
+        timestamp_utc=t_ramp,
+        zone_temps={"living": 21.1, "bedroom": 19.9, "pola": 21.25},
+        zone_humidities={},
+        valve_open={"living": False, "bedroom": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=-3.0,
+        cloud_coverage_pct=95.0,
+        weather_condition="cloudy",
+    )
+    dec_sync = opt.decide(
+        cfg,
+        obs,
+        tel_idle,
+        fc,
+        {"living": False, "bedroom": False, "pola": False},
+        {},
+        t_ramp.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+    )
+    assert dec_sync.recommended_valves["living"] is True
+    assert dec_sync.recommended_valves["pola"] is True
+
+    # Even if Living already started heating (is_heating_now=True, age >= 180s),
+    # Pola below target_heat_c - deadband is NOT blocked by mid_cycle_open_penalty.
+    tel_mid = TelemetrySnapshot(
+        timestamp_utc=t_ramp,
+        zone_temps={"living": 21.1, "bedroom": 19.9, "pola": 21.25},
+        zone_humidities={},
+        valve_open={"living": True, "bedroom": False, "pola": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=9500.0,
+        flow_in_temp=29.0,
+        flow_out_temp=25.0,
+        outdoor_temp=-3.0,
+        cloud_coverage_pct=95.0,
+        weather_condition="cloudy",
+        heating_cycle_age_s=300.0,
+    )
+    dec_mid = opt.decide(
+        cfg,
+        obs,
+        tel_mid,
+        fc,
+        {"living": True, "bedroom": False, "pola": False},
+        {"living": t_ramp.timestamp() - 300.0},
+        t_ramp.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+    )
+    assert dec_mid.recommended_valves["pola"] is True
+
+
 
 
 

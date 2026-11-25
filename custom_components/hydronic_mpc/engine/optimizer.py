@@ -571,6 +571,8 @@ class HydronicMPCOptimizer:
                             high_val = z.target_heat_c + max(
                                 tuning.deadband_c, z.pv_precharge_max_c * pv_cov_h[k]
                             )
+                        elif hrs_to_ev_h[k] > sync_ramp_h and pv_cov_h[0] <= 0.25:
+                            high_val = night_target + tuning.deadband_c
                         else:
                             high_val = z.target_heat_c + tuning.deadband_c
 
@@ -838,6 +840,24 @@ class HydronicMPCOptimizer:
                     post_dhw_open_w += z.hydraulic_weight
                 cost -= tuning.post_dhw_bonus * post_dhw_frac * (post_dhw_open_w / max_ctrl_w)
 
+            # Synchronized afternoon ramp co-opening bonus: bring ready setback zones in together
+            if (
+                schedule_enabled
+                and phase_h[0] == "day"
+                and hrs_to_ev_h[0] <= sync_ramp_h
+                and pv_cov_h[0] <= 0.25
+            ):
+                ramp_open_w = sum(
+                    z.hydraulic_weight
+                    for i, (z, u) in enumerate(zip(config.zones, cand))
+                    if u
+                    and z.hvac_mode == "heat"
+                    and z.night_setback_c > 0.0
+                    and cur_ops[i] < z.target_heat_c - tuning.deadband_c
+                    and max(cur_ops[i], peaks[i]) <= high_h[0][i]
+                )
+                cost -= 0.12 * (ramp_open_w / max_ctrl_w)
+
             # Night coast-down: proactively close setback zones comfortably above night floor
             if schedule_enabled and phase_h[0] == "night":
                 coast_close_cost = max(0.035, tuning.switch_penalty + 0.015)
@@ -845,7 +865,7 @@ class HydronicMPCOptimizer:
                     if (
                         cand[i]
                         and z.night_setback_c > 0.0
-                        and cur_ops[i] > low_h[0][i] + 0.15
+                        and max(cur_ops[i], peaks[i]) > low_h[0][i] + 0.15
                     ):
                         cost += coast_close_cost
 
@@ -881,15 +901,30 @@ class HydronicMPCOptimizer:
                             )
                         )
                         night_upper = z.target_heat_c - eff_setback_h[0][i] + tuning.deadband_c
-                        allow_night_close = in_setback_hold and (cur_ops[i] >= night_upper)
+                        allow_night_close = in_setback_hold and (
+                            cur_ops[i] >= night_upper - 0.10 or peaks[i] >= night_upper
+                        )
                         if (
                             not allow_night_close
                             and max(cur_ops[i], peaks[i]) < z.target_heat_c + tuning.hard_overheat_c
                         ):
                             cost += tuning.mid_cycle_close_penalty
                     if is_heating_now and mid_cycle_mature and (not cur_vec[i]) and cand[i]:
+                        open_thresh = (
+                            z.target_heat_c - tuning.deadband_c
+                            if (
+                                schedule_enabled
+                                and phase_h[0] == "day"
+                                and hrs_to_ev_h[0] <= sync_ramp_h
+                            )
+                            else (
+                                low_h[0][i] + 0.05
+                                if schedule_enabled
+                                else z.target_heat_c - 0.50
+                            )
+                        )
                         if (
-                            cur_ops[i] > z.target_heat_c - 0.50
+                            cur_ops[i] > open_thresh
                             and cur_open_w >= tuning.min_active_flow_weight
                         ):
                             cost += tuning.mid_cycle_open_penalty
