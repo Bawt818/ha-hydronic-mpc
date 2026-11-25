@@ -572,6 +572,7 @@ class HydronicMPCOptimizer:
                                 tuning.deadband_c, z.pv_precharge_max_c * pv_cov_h[k]
                             )
                         elif hrs_to_ev_h[k] > sync_ramp_h and pv_cov_h[0] <= 0.25:
+                            # Use pv_cov_h[0] so active PV pre-charging is not penalized by cloudy future steps
                             high_val = night_target + tuning.deadband_c
                         else:
                             high_val = z.target_heat_c + tuning.deadband_c
