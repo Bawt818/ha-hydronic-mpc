@@ -1074,7 +1074,7 @@ class HydronicMPCOptimizer:
                 elif (
                     cur_ops[i] < low_h[0][i]
                     and z.hydraulic_weight < tuning.min_active_flow_weight
-                    and open_heat_w < tuning.min_active_flow_weight
+                    and open_heat_w == 0.0
                 ):
                     zone_reasons[z.id] = "min_flow_blocked"
                 elif max(cur_ops[i], coast_peak_i) > high_h[0][i]:
@@ -1083,7 +1083,10 @@ class HydronicMPCOptimizer:
                     schedule_enabled
                     and phase_h[0] == "night"
                     and z.night_setback_c > 0.0
-                    and cur_ops[i] > low_h[0][i]
+                    and (
+                        cur_ops[i] > low_h[0][i]
+                        or coast_peak_i > low_h[0][i] + 0.15
+                    )
                 ):
                     zone_reasons[z.id] = "night_coast_down"
                 elif (

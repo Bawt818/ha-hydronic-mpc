@@ -356,3 +356,192 @@ def test_open_loop_multi_horizon_mae_and_roundtrip():
     assert restored.horizon_mae_c == obs.horizon_mae_c
     assert restored.zone_horizon_mae_c == obs.zone_horizon_mae_c
 
+
+def test_solar_mult_adapts_from_dbias_and_ignores_appliance_bursts():
+    cfg = _two_zone_cfg()
+    true_cfg = _two_zone_cfg()
+
+    ta_true = [22.0, 21.0]
+    ts_true = [22.0, 21.0]
+    db_true = [0.0, 0.0]
+    obs = CoupledThermalObserver(cfg, {"living": 22.0, "bedroom": 21.0})
+    obs.t_slab = [22.0, 21.0]
+    t0 = datetime(2026, 11, 26, 9, 0, tzinfo=timezone.utc)
+    q_int_zero = {"living": 0.0, "bedroom": 0.0}
+
+    # Modeled solar (800 W raw) overestimates true solar (520 W); solar_mult adapts downward
+    for k in range(60):
+        ta_true, ts_true, db_true = step_thermal_model(
+            true_cfg,
+            ta_true,
+            ts_true,
+            db_true,
+            300.0,
+            [0.0, 0.0],
+            [520.0, 0.0],
+            [0.0, 0.0],
+            16.0,
+        )
+        tel = TelemetrySnapshot(
+            timestamp_utc=t0 + timedelta(minutes=5 * k),
+            zone_temps={"living": ta_true[0], "bedroom": ta_true[1]},
+            zone_humidities={},
+            valve_open={"living": False, "bedroom": False},
+            compressor_on=False,
+            hp_status="no_request",
+            hp_heat_output_w=0.0,
+            flow_in_temp=22.0,
+            flow_out_temp=22.0,
+            outdoor_temp=16.0,
+        )
+        obs.predict_and_update(
+            300.0,
+            tel,
+            {"living": 800.0 * obs.solar_mult["living"], "bedroom": 0.0},
+            q_int_zero,
+        )
+
+    assert obs.solar_mult["living"] < 0.98
+    assert obs.solar_mult["bedroom"] == 1.0
+
+    # 1) Compressor active freezes solar_mult
+    frozen_s = obs.solar_mult["living"]
+    obs._last_comp_on = True
+    t_next = t0 + timedelta(minutes=5 * 60)
+    tel_comp = TelemetrySnapshot(
+        timestamp_utc=t_next,
+        zone_temps={"living": ta_true[0], "bedroom": ta_true[1]},
+        zone_humidities={},
+        valve_open={"living": True, "bedroom": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=6000.0,
+        flow_in_temp=31.0,
+        flow_out_temp=27.0,
+        outdoor_temp=16.0,
+    )
+    obs.predict_and_update(
+        300.0,
+        tel_comp,
+        {"living": 800.0 * obs.solar_mult["living"], "bedroom": 0.0},
+        q_int_zero,
+    )
+    assert obs.solar_mult["living"] == frozen_s
+
+    # 2) Appliance burst (>100 W step / >25% of q_sol) and 45-min cooldown freeze solar_mult
+    obs._last_comp_on = False
+    for m_step, qi_val in ((1, 600.0), (2, 600.0), (3, 0.0), (6, 0.0), (9, 0.0)):
+        tel_q = TelemetrySnapshot(
+            timestamp_utc=t_next + timedelta(minutes=5 * m_step),
+            zone_temps={"living": ta_true[0], "bedroom": ta_true[1]},
+            zone_humidities={},
+            valve_open={"living": False, "bedroom": False},
+            compressor_on=False,
+            hp_status="no_request",
+            hp_heat_output_w=0.0,
+            flow_in_temp=22.0,
+            flow_out_temp=22.0,
+            outdoor_temp=16.0,
+        )
+        obs.predict_and_update(
+            300.0,
+            tel_q,
+            {"living": 800.0 * obs.solar_mult["living"], "bedroom": 0.0},
+            {"living": qi_val, "bedroom": 0.0},
+        )
+        assert obs.solar_mult["living"] == frozen_s
+
+    # 3) After >= 2700 s quiet, solar_mult resumes adapting downward
+    for m_step in range(11, 16):
+        ta_true, ts_true, db_true = step_thermal_model(
+            true_cfg,
+            ta_true,
+            ts_true,
+            db_true,
+            300.0,
+            [0.0, 0.0],
+            [520.0, 0.0],
+            [0.0, 0.0],
+            16.0,
+        )
+        tel_ok = TelemetrySnapshot(
+            timestamp_utc=t_next + timedelta(minutes=5 * m_step),
+            zone_temps={"living": ta_true[0], "bedroom": ta_true[1]},
+            zone_humidities={},
+            valve_open={"living": False, "bedroom": False},
+            compressor_on=False,
+            hp_status="no_request",
+            hp_heat_output_w=0.0,
+            flow_in_temp=22.0,
+            flow_out_temp=22.0,
+            outdoor_temp=16.0,
+        )
+        obs.predict_and_update(
+            300.0,
+            tel_ok,
+            {"living": 800.0 * obs.solar_mult["living"], "bedroom": 0.0},
+            q_int_zero,
+        )
+    assert obs.solar_mult["living"] < frozen_s
+
+
+def test_u_out_scale_learns_faster_at_night_and_pauses_on_q_int_burst():
+    cfg = _two_zone_cfg()
+    true_cfg = _two_zone_cfg()
+    true_cfg.zones[0].u_out_wk = 35.0
+    q_int = {"living": 665.0, "bedroom": 216.0}
+    t0 = datetime(2026, 11, 26, 0, 0, tzinfo=timezone.utc)
+
+    def _run_u_scale(q_sol_living: float) -> tuple[CoupledThermalObserver, list[float], list[float], list[float]]:
+        ta = [21.0, 20.0]
+        ts = [21.0, 20.0]
+        db = [0.0, 0.0]
+        ob = CoupledThermalObserver(cfg, {"living": 21.0, "bedroom": 20.0})
+        ob.t_slab = [21.0, 20.0]
+        for k in range(120):
+            ta, ts, db = step_thermal_model(
+                true_cfg, ta, ts, db, 300.0, [0.0, 0.0], [q_sol_living, 0.0], [665.0, 216.0], 2.0
+            )
+            tel = TelemetrySnapshot(
+                timestamp_utc=t0 + timedelta(minutes=5 * k),
+                zone_temps={"living": ta[0], "bedroom": ta[1]},
+                zone_humidities={},
+                valve_open={"living": False, "bedroom": False},
+                compressor_on=False,
+                hp_status="no_request",
+                hp_heat_output_w=0.0,
+                flow_in_temp=22.0,
+                flow_out_temp=22.0,
+                outdoor_temp=2.0,
+            )
+            ob.predict_and_update(300.0, tel, {"living": q_sol_living, "bedroom": 0.0}, q_int)
+        return ob, ta, ts, db
+
+    obs_night, ta_n, _, _ = _run_u_scale(0.0)
+    obs_day, _, _, _ = _run_u_scale(20.0)
+
+    delta_night = obs_night.u_out_scale["living"] - 1.0
+    delta_day = obs_day.u_out_scale["living"] - 1.0
+    assert delta_day > 0.0
+    assert delta_night > 1.5 * delta_day
+
+    # A sudden >100 W internal-gain jump pauses u_out_scale adaptation during the 45-min cooldown
+    before_burst = obs_night.u_out_scale["living"]
+    tel_burst = TelemetrySnapshot(
+        timestamp_utc=t0 + timedelta(minutes=5 * 120),
+        zone_temps={"living": ta_n[0], "bedroom": ta_n[1]},
+        zone_humidities={},
+        valve_open={"living": False, "bedroom": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=22.0,
+        flow_out_temp=22.0,
+        outdoor_temp=2.0,
+    )
+    obs_night.predict_and_update(
+        300.0, tel_burst, {"living": 0.0, "bedroom": 0.0}, {"living": 1165.0, "bedroom": 216.0}
+    )
+    assert obs_night.u_out_scale["living"] == before_burst
+
+

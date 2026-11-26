@@ -3376,6 +3376,102 @@ def test_luxtronik_nudge_ignores_unavailable_offset_and_target_temp():
     assert trim_off2 is None
 
 
+def test_min_flow_blocked_not_reported_when_another_zone_open():
+    zones = [
+        ZoneConfig(
+            id="living",
+            name="Living",
+            temp_entity="sensor.t_liv",
+            valve_entities=["switch.v_liv"],
+            hydraulic_weight=9.1,
+            c_slab_mj_k=35.0,
+            c_air_mj_k=11.5,
+            g_sa_wk=750.0,
+            u_out_wk=31.0,
+            target_heat_c=22.6,
+            night_setback_c=0.3,
+        ),
+        ZoneConfig(
+            id="pola",
+            name="Pola",
+            temp_entity="sensor.t_pola",
+            valve_entities=["switch.v_pola"],
+            hydraulic_weight=2.4,
+            c_slab_mj_k=15.5,
+            c_air_mj_k=5.2,
+            g_sa_wk=287.0,
+            u_out_wk=19.8,
+            target_heat_c=21.8,
+            night_setback_c=0.4,
+        ),
+        ZoneConfig(
+            id="office",
+            name="Office",
+            temp_entity="sensor.t_off",
+            valve_entities=["switch.v_off"],
+            hydraulic_weight=1.0,
+            c_slab_mj_k=5.0,
+            c_air_mj_k=1.7,
+            g_sa_wk=84.0,
+            u_out_wk=7.8,
+            target_heat_c=22.5,
+            night_setback_c=0.4,
+        ),
+    ]
+    cfg = SystemConfig(
+        latitude=52.23,
+        longitude=21.01,
+        zones=zones,
+        tuning=TuningConfig(
+            min_active_flow_weight=4.5,
+            min_flow_penalty=0.20,
+            switch_penalty=0.02,
+            deadband_c=0.20,
+            solar_morning_forgiveness_c=0.0,
+        ),
+    )
+    opt = HydronicMPCOptimizer()
+    # 08:08 Europe/Warsaw -> night phase (morning_end_hour=9.0)
+    t_night = datetime(2026, 11, 26, 7, 8, tzinfo=timezone.utc)
+    fc = [ForecastStep(t_night + timedelta(hours=h), 2.0, 95.0, "cloudy") for h in range(1, 9)]
+
+    # Pola (weight 2.4 < 4.5) is already open; Office is slightly below low_h (~22.10)
+    # while its warm slab pushes coast_6h_peak_c > low_h + 0.15 (<= high_h 22.30), keeping Office closed.
+    obs = CoupledThermalObserver(cfg, {"living": 22.8, "pola": 21.15, "office": 21.30})
+    obs.t_slab = [23.0, 21.20, 24.05]
+    tel = TelemetrySnapshot(
+        timestamp_utc=t_night,
+        zone_temps={"living": 22.8, "pola": 21.15, "office": 21.30},
+        zone_humidities={},
+        valve_open={"living": False, "pola": True, "office": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.0,
+        outdoor_temp=2.0,
+        cloud_coverage_pct=95.0,
+        weather_condition="cloudy",
+    )
+    dec = opt.decide(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {"living": False, "pola": True, "office": False},
+        {"living": t_night.timestamp() - 3600, "pola": t_night.timestamp() - 600, "office": t_night.timestamp() - 3600},
+        t_night.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+    )
+    assert dec.recommended_valves["pola"] is True
+    assert dec.recommended_valves["office"] is False
+    assert dec.zone_reasons["office"] != "min_flow_blocked"
+    assert dec.zone_reasons["office"] == "night_coast_down"
+
+
+
 
 
 

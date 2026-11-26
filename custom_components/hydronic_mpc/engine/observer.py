@@ -53,6 +53,8 @@ class CoupledThermalObserver:
         self._ol_history: deque[dict[str, Any]] = deque(maxlen=1000)
         self._last_comp_on: bool = False
         self._last_seen_temp_ts: dict[str, float] = {}
+        self._last_q_int: dict[str, float] = {}
+        self._last_q_int_burst_ts: dict[str, float] = {}
         self._initialized_from_sensors: bool = bool(initial_temps)
 
     def _initial_cov(self) -> list[list[float]]:
@@ -285,6 +287,12 @@ class CoupledThermalObserver:
             ]
 
         # 4. Slow bounded parameter adaptation (only when steady & sensor valid)
+        for i, z in enumerate(self.config.zones):
+            prev_qi = self._last_q_int.get(z.id)
+            if prev_qi is not None and abs(q_int_list[i] - prev_qi) > 100.0:
+                self._last_q_int_burst_ts[z.id] = now_ts
+            self._last_q_int[z.id] = q_int_list[i]
+
         comp_stable = telemetry.compressor_on == self._last_comp_on
         self._last_comp_on = telemetry.compressor_on
         if comp_stable and m > 0 and dt_s >= 60.0:
@@ -295,14 +303,21 @@ class CoupledThermalObserver:
                 err = innov_map[i]
                 if abs(err) > 1.0:
                     continue
+                q_int_quiet = (now_ts - self._last_q_int_burst_ts.get(z.id, -1e9)) >= 2700.0
                 delta_t = self.t_air[i] - telemetry.outdoor_temp
-                if delta_t > 6.0 and q_sol_list[i] < 40.0 and not telemetry.compressor_on:
+                if (
+                    delta_t > 6.0
+                    and q_sol_list[i] < 40.0
+                    and not telemetry.compressor_on
+                    and q_int_quiet
+                ):
                     # d_bias absorbs steady envelope errors; slowly shift them into u_out_scale
-                    # (tau ~ 5 days of quiet hours) while preserving net heat balance.
+                    # (faster at night, half rate on cloudy days) while preserving net heat balance.
                     cur = self.u_out_scale.get(z.id, 1.0)
                     u_eff = max(1.0, z.u_out_wk)
                     scale_err = -self.d_bias[i] / (u_eff * delta_t)
-                    step_frac = min(dt_s, 900.0) / 432000.0
+                    tau_u = 360000.0 if q_sol_list[i] < 1.0 else 720000.0
+                    step_frac = min(dt_s, 900.0) / tau_u
                     new_scale = max(0.55, min(1.75, cur + step_frac * scale_err))
                     delta_scale = new_scale - cur
                     if delta_scale != 0.0:
@@ -311,9 +326,24 @@ class CoupledThermalObserver:
                             -1500.0,
                             min(1500.0, self.d_bias[i] + delta_scale * u_eff * delta_t),
                         )
-                if q_sol_list[i] > 120.0:
-                    cur_s = self.solar_mult.get(z.id, 1.0)
-                    self.solar_mult[z.id] = max(0.50, min(1.60, cur_s + 0.004 * err))
+                if (
+                    q_sol_list[i] >= 150.0
+                    and not telemetry.compressor_on
+                    and q_int_quiet
+                    and q_int_list[i] <= 0.25 * q_sol_list[i]
+                ):
+                    cur_s = max(0.45, self.solar_mult.get(z.id, 1.0))
+                    q_sol_raw = q_sol_list[i] / cur_s
+                    scale_err_s = self.d_bias[i] / q_sol_raw
+                    step_frac_s = min(dt_s, 900.0) / 72000.0
+                    new_s = max(0.45, min(1.60, cur_s + step_frac_s * scale_err_s))
+                    delta_s = new_s - cur_s
+                    if delta_s != 0.0:
+                        self.solar_mult[z.id] = new_s
+                        self.d_bias[i] = max(
+                            -1500.0,
+                            min(1500.0, self.d_bias[i] - delta_s * q_sol_raw),
+                        )
 
         # 4b. Open-loop multi-horizon prediction validation (30m, 1h, 2h, 4h)
         self._update_open_loop_metrics(
@@ -498,7 +528,7 @@ class CoupledThermalObserver:
         for zid, val in data.get("u_out_scale", {}).items():
             obs.u_out_scale[str(zid)] = max(0.55, min(1.75, float(val)))
         for zid, val in data.get("solar_mult", {}).items():
-            obs.solar_mult[str(zid)] = max(0.50, min(1.60, float(val)))
+            obs.solar_mult[str(zid)] = max(0.45, min(1.60, float(val)))
         obs.rolling_mae_c = float(data.get("rolling_mae_c", 0.0))
         saved_hmae = data.get("horizon_mae_c", {})
         if isinstance(saved_hmae, dict):
