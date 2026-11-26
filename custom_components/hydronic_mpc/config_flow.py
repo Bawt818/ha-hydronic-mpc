@@ -867,7 +867,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                     NumberSelectorConfig(min=0.0, max=20.0, step=0.5, mode=NumberSelectorMode.BOX)
                 ),
                 vol.Required("min_flow_penalty", default=t["min_flow_penalty"]): NumberSelector(
-                    NumberSelectorConfig(min=0.0, max=2.0, step=0.05, mode=NumberSelectorMode.BOX)
+                    NumberSelectorConfig(min=0.0, max=2.0, step=0.01, mode=NumberSelectorMode.BOX)
                 ),
                 vol.Required("min_dwell_minutes", default=t["min_dwell_minutes"]): NumberSelector(
                     NumberSelectorConfig(min=5, max=120, step=5, mode=NumberSelectorMode.BOX)
