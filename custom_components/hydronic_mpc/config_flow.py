@@ -22,7 +22,6 @@ from homeassistant.helpers.selector import (
     SelectSelectorConfig,
     SelectSelectorMode,
     TextSelector,
-    TimeSelector,
 )
 
 from .const import (
@@ -44,6 +43,7 @@ from .const import (
     CONF_OUTDOOR_TEMP_ENTITY,
     CONF_PV_FORECAST_ENTITIES,
     CONF_PV_POWER_ENTITY,
+    CONF_SCHEDULE_ENTITY,
     CONF_SOLAR_IRRADIANCE_ENTITY,
     CONF_TUNING,
     CONF_WEATHER_ENTITY,
@@ -104,29 +104,6 @@ def _flatten_sections(data: dict[str, Any], section_keys: tuple[str, ...]) -> di
     return flat
 
 
-def _hours_to_time_str(hours: float) -> str:
-    """Convert decimal hour [0..24] to HH:MM:SS string for TimeSelector."""
-    h_mod = float(hours) % 24.0
-    total_mins = int(round(h_mod * 60.0)) % (24 * 60)
-    hh, mm = divmod(total_mins, 60)
-    return f"{hh:02d}:{mm:02d}:00"
-
-
-def _time_str_to_hours(val: str | float | int, *, midnight_is_24: bool = False) -> float:
-    """Convert TimeSelector string (HH:MM or HH:MM:SS) or numeric hour to decimal hours."""
-    if isinstance(val, (int, float)):
-        h = float(val)
-        return 24.0 if (midnight_is_24 and h == 0.0) else h
-    parts = str(val).strip().split(":")
-    hh = int(parts[0])
-    mm = int(parts[1]) if len(parts) > 1 else 0
-    ss = int(parts[2]) if len(parts) > 2 else 0
-    hours = round(hh + mm / 60.0 + ss / 3600.0, 4)
-    if midnight_is_24 and hours == 0.0:
-        return 24.0
-    return hours
-
-
 def _glazing_preset_from_shgc(shgc: float) -> str:
     for preset, val in GLAZING_PRESETS.items():
         if abs(float(shgc) - val) < 1e-3:
@@ -151,7 +128,9 @@ def _hub_entity_sections(cur: dict[str, Any]) -> dict[Any, Any]:
                     ): EntitySelector(EntitySelectorConfig(domain="sensor")),
                     _opt_entity_key(
                         CONF_COOLING_ACTIVE_ENTITY, cur.get(CONF_COOLING_ACTIVE_ENTITY)
-                    ): EntitySelector(EntitySelectorConfig(domain=["binary_sensor", "sensor"])),
+                    ): EntitySelector(
+                        EntitySelectorConfig(domain=["binary_sensor", "sensor", "switch", "climate"])
+                    ),
                 }
             ),
             {"collapsed": True},
@@ -237,12 +216,12 @@ def _zone_form_schema(
                     _opt_entity_key("humidity_entity", d.get("humidity_entity")): EntitySelector(
                         EntitySelectorConfig(domain="sensor")
                     ),
+                    _opt_entity_key(
+                        CONF_SCHEDULE_ENTITY, d.get(CONF_SCHEDULE_ENTITY)
+                    ): EntitySelector(EntitySelectorConfig(domain="schedule")),
                     vol.Required(
                         "cooling_priority_offset_c", default=float(d.get("cooling_priority_offset_c", 0.0))
                     ): NumberSelector(NumberSelectorConfig(min=-2.0, max=2.0, step=0.1, mode=NumberSelectorMode.BOX)),
-                    vol.Required(
-                        "night_setback_c", default=float(d.get("night_setback_c", 0.0))
-                    ): NumberSelector(NumberSelectorConfig(min=0.0, max=3.0, step=0.1, mode=NumberSelectorMode.BOX)),
                     vol.Required(
                         "pv_precharge_max_c", default=float(d.get("pv_precharge_max_c", 0.35))
                     ): NumberSelector(NumberSelectorConfig(min=0.0, max=1.5, step=0.05, mode=NumberSelectorMode.BOX)),
@@ -292,7 +271,8 @@ def _zone_payload_from_input(
             "target_heat_c": float(flat.get("target_heat_c", base.get("target_heat_c", 21.5))),
             "target_cool_c": float(flat.get("target_cool_c", base.get("target_cool_c", 23.5))),
             "cooling_priority_offset_c": float(flat.get("cooling_priority_offset_c", 0.0)),
-            "night_setback_c": float(flat.get("night_setback_c", 0.0)),
+            "night_setback_c": float(flat.get("night_setback_c", base.get("night_setback_c", 0.0))),
+            "schedule_entity": flat.get(CONF_SCHEDULE_ENTITY) or None,
             "pv_precharge_max_c": float(flat.get("pv_precharge_max_c", 0.35)),
         }
     )
@@ -461,10 +441,11 @@ class HydronicMPCOptionsFlow(OptionsFlow):
             for k in optional_entity_keys:
                 if not cleaned.get(k):
                     cleaned[k] = None
-            # Preserve PV entities configured in schedule_pv
+            # Preserve PV & schedule entities configured in schedule_pv
             cleaned[CONF_PV_POWER_ENTITY] = cur.get(CONF_PV_POWER_ENTITY) or None
             cleaned[CONF_GRID_EXPORT_ENTITY] = cur.get(CONF_GRID_EXPORT_ENTITY) or None
             cleaned[CONF_PV_FORECAST_ENTITIES] = list(cur.get(CONF_PV_FORECAST_ENTITIES) or [])
+            cleaned[CONF_SCHEDULE_ENTITY] = cur.get(CONF_SCHEDULE_ENTITY) or None
             draft[CONF_HUB] = cleaned
 
             new_title = cleaned.get(CONF_HUB_NAME)
@@ -1089,18 +1070,9 @@ class HydronicMPCOptionsFlow(OptionsFlow):
     ) -> vol.Schema:
         return vol.Schema(
             {
-                vol.Required(
-                    "evening_start_hour",
-                    default=_hours_to_time_str(t["evening_start_hour"]),
-                ): TimeSelector(),
-                vol.Required(
-                    "night_start_hour",
-                    default=_hours_to_time_str(t["night_start_hour"]),
-                ): TimeSelector(),
-                vol.Required(
-                    "morning_end_hour",
-                    default=_hours_to_time_str(t["morning_end_hour"]),
-                ): TimeSelector(),
+                _opt_entity_key(
+                    CONF_SCHEDULE_ENTITY, cur_hub.get(CONF_SCHEDULE_ENTITY)
+                ): EntitySelector(EntitySelectorConfig(domain="schedule")),
                 vol.Required(
                     "solar_morning_forgiveness_c", default=t["solar_morning_forgiveness_c"]
                 ): NumberSelector(
@@ -1147,19 +1119,12 @@ class HydronicMPCOptionsFlow(OptionsFlow):
 
         if user_input is not None:
             flat = _flatten_sections(user_input, ("pv_settings",))
-            morning_h = _time_str_to_hours(flat["morning_end_hour"])
-            evening_h = _time_str_to_hours(flat["evening_start_hour"])
-            night_h = _time_str_to_hours(flat["night_start_hour"], midnight_is_24=True)
+            cur_hub_next = dict(cur_hub)
+            cur_hub_next[CONF_SCHEDULE_ENTITY] = flat.get(CONF_SCHEDULE_ENTITY) or None
+            cur_hub_next[CONF_PV_POWER_ENTITY] = flat.get(CONF_PV_POWER_ENTITY) or None
+            cur_hub_next[CONF_GRID_EXPORT_ENTITY] = flat.get(CONF_GRID_EXPORT_ENTITY) or None
+            cur_hub_next[CONF_PV_FORECAST_ENTITIES] = list(flat.get(CONF_PV_FORECAST_ENTITIES) or [])
 
-            cur_hub_preview = dict(cur_hub)
-            cur_hub_preview[CONF_PV_POWER_ENTITY] = flat.get(CONF_PV_POWER_ENTITY) or None
-            cur_hub_preview[CONF_GRID_EXPORT_ENTITY] = flat.get(CONF_GRID_EXPORT_ENTITY) or None
-            cur_hub_preview[CONF_PV_FORECAST_ENTITIES] = list(flat.get(CONF_PV_FORECAST_ENTITIES) or [])
-
-            t_preview = dict(t)
-            t_preview["morning_end_hour"] = morning_h
-            t_preview["evening_start_hour"] = evening_h
-            t_preview["night_start_hour"] = night_h
             for k in (
                 "solar_morning_forgiveness_c",
                 "pv_installed_kwp",
@@ -1168,17 +1133,10 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                 "pv_self_consumption_bonus",
             ):
                 if k in flat:
-                    t_preview[k] = flat[k]
+                    t[k] = flat[k]
 
-            if not (morning_h < evening_h < night_h):
-                return self.async_show_form(
-                    step_id="schedule_pv",
-                    data_schema=self._schedule_pv_schema(t_preview, cur_hub_preview),
-                    errors={"base": "invalid_schedule_order"},
-                )
-
-            draft[CONF_HUB] = cur_hub_preview
-            draft[CONF_TUNING] = t_preview
+            draft[CONF_HUB] = cur_hub_next
+            draft[CONF_TUNING] = t
             return self.async_create_entry(title="", data=draft)
 
         return self.async_show_form(

@@ -1,0 +1,225 @@
+"""Tests for unified schedule evaluation, lookahead, and MPC optimizer integration."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import sys
+from zoneinfo import ZoneInfo
+
+ENGINE_PARENT = Path(__file__).resolve().parents[1] / "custom_components" / "hydronic_mpc"
+if str(ENGINE_PARENT) not in sys.path:
+    sys.path.insert(0, str(ENGINE_PARENT))
+
+from engine.models import (  # noqa: E402
+    ForecastStep,
+    SystemConfig,
+    TelemetrySnapshot,
+    TuningConfig,
+    ZoneConfig,
+)
+from engine.observer import CoupledThermalObserver  # noqa: E402
+from engine.optimizer import HydronicMPCOptimizer  # noqa: E402
+from engine.schedule import (  # noqa: E402
+    build_zone_schedule_horizon,
+    evaluate_ha_schedule_at,
+    evaluate_scheduler_card_at,
+    make_scheduler_card_evaluator,
+)
+
+
+def test_scheduler_card_and_ha_schedule_evaluation():
+    # Workday scheduler card with preset + set_temperature actions
+    attrs = {
+        "weekdays": ["workday"],
+        "timeslots": ["00:00:00 - 07:00:00", "07:00:00 - 16:00:00", "16:00:00 - 00:00:00"],
+        "actions": [
+            {"service": "climate.set_preset_mode", "data": {"preset_mode": "eco"}},
+            {"service": "climate.set_temperature", "data": {"temperature": 22.4}},
+            {"service": "climate.set_preset_mode", "data": {"preset_mode": "eco"}},
+        ],
+    }
+    tz = ZoneInfo("Europe/Warsaw")
+    # 2026-11-27 is Friday (workday)
+    assert evaluate_scheduler_card_at(attrs, datetime(2026, 11, 27, 6, 30, tzinfo=tz), 22.5, 21.2) == (21.2, "eco")
+    assert evaluate_scheduler_card_at(attrs, datetime(2026, 11, 27, 10, 0, tzinfo=tz), 22.5, 21.2) == (22.4, "comfort")
+    # Weekend returns None directly, and make_scheduler_card_evaluator falls back to eco
+    assert evaluate_scheduler_card_at(attrs, datetime(2026, 11, 28, 10, 0, tzinfo=tz), 22.5, 21.2) is None
+    ev = make_scheduler_card_evaluator([attrs], 22.5, 21.2)
+    assert ev(datetime(2026, 11, 28, 10, 0, tzinfo=tz)) == (21.2, "eco")
+
+    # Native HA schedule.get_schedule weekly blocks
+    week_blocks = {
+        "friday": [
+            {"from": "16:00:00", "to": "22:30:00"},
+        ],
+        "saturday": [
+            {"from": "09:00:00", "to": "22:00:00", "data": {"temperature": 23.0}},
+        ],
+    }
+    assert evaluate_ha_schedule_at(week_blocks, datetime(2026, 11, 27, 14, 0, tzinfo=tz), 22.0, 21.0) == (21.0, "eco")
+    assert evaluate_ha_schedule_at(week_blocks, datetime(2026, 11, 27, 18, 0, tzinfo=tz), 22.0, 21.0) == (22.0, "comfort")
+    assert evaluate_ha_schedule_at(week_blocks, datetime(2026, 11, 28, 12, 0, tzinfo=tz), 22.0, 21.0) == (23.0, "comfort")
+
+
+def test_build_zone_schedule_horizon_lead_times_and_override():
+    tz = ZoneInfo("Europe/Warsaw")
+    attrs = {
+        "weekdays": ["daily"],
+        "timeslots": ["00:00:00 - 16:00:00", "16:00:00 - 22:00:00", "22:00:00 - 00:00:00"],
+        "actions": [
+            {"service": "climate.set_preset_mode", "data": {"preset_mode": "eco"}},
+            {"service": "climate.set_preset_mode", "data": {"preset_mode": "comfort"}},
+            {"service": "climate.set_preset_mode", "data": {"preset_mode": "eco"}},
+        ],
+    }
+    ev = make_scheduler_card_evaluator([attrs], 22.5, 21.0)
+    t0 = datetime(2026, 11, 27, 13, 0, tzinfo=tz)
+    dts = [t0 + timedelta(minutes=30 * k) for k in range(16)]
+
+    # 1) Normal eco at 13:00 -> sees step-up at 16:00 (3.0 h ahead)
+    h_eco = build_zone_schedule_horizon(dts, ev, 22.5, 21.0, "eco")
+    assert h_eco[0].mode == "eco"
+    assert h_eco[0].target_c == 21.0
+    assert h_eco[0].hrs_to_step_up == 3.0
+    assert h_eco[0].next_up_target_c == 22.5
+    # At step k=10 (18:00, inside Comfort) -> sees step-down at 22:00 (4.0 h ahead)
+    assert h_eco[10].mode == "comfort"
+    assert h_eco[10].hrs_to_step_down == 4.0
+
+    # 2) Manual Comfort override at 13:00 holds Comfort until next transition (16:00)
+    h_ov = build_zone_schedule_horizon(dts, ev, 22.5, 21.0, "comfort")
+    assert h_ov[0].mode == "comfort"
+    assert h_ov[0].target_c == 22.5
+    assert h_ov[6].mode == "comfort"  # 16:00Comfort block continues cleanly
+
+    # 3) No external schedule -> constant Comfort 24/7 by default
+    h_const = build_zone_schedule_horizon(dts, None, 22.5, 21.0, "comfort")
+    assert all(s.mode == "comfort" and s.target_c == 22.5 and s.hrs_to_step_up is None for s in h_const)
+
+
+def test_optimizer_unified_schedule_ramp_anti_overheat_and_adaptive_cold():
+    zones = [
+        ZoneConfig(
+            id="living",
+            name="Living",
+            temp_entity="sensor.t_liv",
+            valve_entities=["switch.v_liv"],
+            hydraulic_weight=6.0,
+            c_slab_mj_k=24.0,
+            c_air_mj_k=8.0,
+            g_sa_wk=520.0,
+            u_out_wk=24.0,
+            target_heat_c=22.5,
+            eco_heat_c=21.2,
+            night_setback_c=0.0,
+        )
+    ]
+    cfg = SystemConfig(
+        latitude=52.23,
+        longitude=21.01,
+        zones=zones,
+        tuning=TuningConfig(
+            min_active_flow_weight=4.5,
+            deadband_c=0.15,
+            solar_morning_forgiveness_c=0.0,
+        ),
+    )
+    opt = HydronicMPCOptimizer()
+    tz = ZoneInfo("Europe/Warsaw")
+
+    # A) 13:00 local with step-up to 22.5 at 15:00 (2.0h <= sync_ramp_h) -> pre-heat ramp opens valve!
+    t_ramp = datetime(2026, 11, 27, 13, 0, tzinfo=tz)
+    dts_ramp = [t_ramp if k == 0 else t_ramp + timedelta(minutes=int((k + 0.5) * 30)) for k in range(16)]
+    attrs_ramp = {
+        "weekdays": ["daily"],
+        "timeslots": ["00:00:00 - 15:00:00", "15:00:00 - 22:00:00", "22:00:00 - 00:00:00"],
+        "actions": [
+            {"service": "climate.set_preset_mode", "data": {"preset_mode": "eco"}},
+            {"service": "climate.set_preset_mode", "data": {"preset_mode": "comfort"}},
+            {"service": "climate.set_preset_mode", "data": {"preset_mode": "eco"}},
+        ],
+    }
+    ev_ramp = make_scheduler_card_evaluator([attrs_ramp], 22.5, 21.2)
+    sched_ramp = [[s] for s in build_zone_schedule_horizon(dts_ramp, ev_ramp, 22.5, 21.2, "eco")]
+
+    obs = CoupledThermalObserver(cfg, {"living": 21.4})
+    obs.t_slab = [21.4]
+    tel = TelemetrySnapshot(
+        timestamp_utc=t_ramp.astimezone(timezone.utc),
+        zone_temps={"living": 21.4},
+        zone_humidities={},
+        valve_open={"living": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=2.0,
+        cloud_coverage_pct=100.0,
+        weather_condition="cloudy",
+    )
+    fc = [ForecastStep(tel.timestamp_utc + timedelta(hours=h), 2.0, 100.0, "cloudy") for h in range(1, 9)]
+    dec_ramp = opt.decide(
+        cfg, obs, tel, fc, {"living": False}, {}, tel.timestamp_utc.timestamp(),
+        season_mode="heating", schedule_enabled=True, local_tz_name="Europe/Warsaw",
+        zone_schedule_h=sched_ramp, adaptive_cold_setback=False,
+    )
+    assert dec_ramp.recommended_valves["living"] is True
+    assert dec_ramp.zone_reasons["living"] in ("ramp_co_open", "heating_demand")
+
+    # B) Late Comfort 0.5h before Eco step-down -> upper bound tightens to target + 0.08
+    t_late = datetime(2026, 11, 27, 21, 30, tzinfo=tz)
+    dts_late = [t_late if k == 0 else t_late + timedelta(minutes=int((k + 0.5) * 30)) for k in range(16)]
+    sched_late = [[s] for s in build_zone_schedule_horizon(dts_late, ev_ramp, 22.5, 21.2, "comfort")]
+    tel_late = TelemetrySnapshot(
+        timestamp_utc=t_late.astimezone(timezone.utc),
+        zone_temps={"living": 22.45},
+        zone_humidities={},
+        valve_open={"living": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=8000.0,
+        flow_in_temp=31.0,
+        flow_out_temp=27.0,
+        outdoor_temp=2.0,
+        cloud_coverage_pct=100.0,
+        weather_condition="cloudy",
+    )
+    dec_late = opt.decide(
+        cfg, obs, tel_late, fc, {"living": True}, {}, tel_late.timestamp_utc.timestamp(),
+        season_mode="heating", schedule_enabled=True, local_tz_name="Europe/Warsaw",
+        zone_schedule_h=sched_late, adaptive_cold_setback=False,
+    )
+    assert dec_late.effective_upper_target_c["living"] == 22.58
+
+    # C) adaptive_cold_setback toggle at -10 °C: False keeps full 21.2, True shrinks setback
+    t_night = datetime(2026, 11, 27, 23, 0, tzinfo=tz)
+    dts_night = [t_night if k == 0 else t_night + timedelta(minutes=int((k + 0.5) * 30)) for k in range(16)]
+    sched_night = [[s] for s in build_zone_schedule_horizon(dts_night, ev_ramp, 22.5, 21.2, "eco")]
+    fc_cold = [ForecastStep(t_night.astimezone(timezone.utc) + timedelta(hours=h), -10.0, 100.0, "cloudy") for h in range(1, 9)]
+    tel_cold = TelemetrySnapshot(
+        timestamp_utc=t_night.astimezone(timezone.utc),
+        zone_temps={"living": 21.8},
+        zone_humidities={},
+        valve_open={"living": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=-10.0,
+        cloud_coverage_pct=100.0,
+        weather_condition="cloudy",
+    )
+    dec_strict = opt.decide(
+        cfg, obs, tel_cold, fc_cold, {"living": False}, {}, tel_cold.timestamp_utc.timestamp(),
+        season_mode="heating", schedule_enabled=True, local_tz_name="Europe/Warsaw",
+        zone_schedule_h=sched_night, adaptive_cold_setback=False,
+    )
+    dec_adapt = opt.decide(
+        cfg, obs, tel_cold, fc_cold, {"living": False}, {}, tel_cold.timestamp_utc.timestamp(),
+        season_mode="heating", schedule_enabled=True, local_tz_name="Europe/Warsaw",
+        zone_schedule_h=sched_night, adaptive_cold_setback=True,
+    )
+    assert dec_strict.effective_lower_target_c["living"] == 21.2
+    assert dec_adapt.effective_lower_target_c["living"] > 21.8

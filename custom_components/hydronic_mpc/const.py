@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 DOMAIN = "hydronic_mpc"
-PLATFORMS = ["climate", "sensor", "binary_sensor", "switch", "select"]
+PLATFORMS = ["climate", "number", "sensor", "binary_sensor", "switch", "select"]
 STORAGE_VERSION = 1
 STORAGE_KEY_PREFIX = f"{DOMAIN}_state"
 UPDATE_INTERVAL_MINUTES = 5
@@ -25,7 +25,12 @@ CONF_GRID_EXPORT_ENTITY = "grid_export_entity"
 CONF_PV_FORECAST_ENTITIES = "pv_forecast_entities"
 CONF_BRINE_IN_ENTITY = "brine_in_entity"
 CONF_HP_TARGET_TEMP_ENTITY = "hp_target_temp_entity"
+CONF_SCHEDULE_ENTITY = "schedule_entity"
 CONF_HUB = "hub"
+
+PRESET_COMFORT = "comfort"
+PRESET_ECO = "eco"
+PRESET_MODES = [PRESET_COMFORT, PRESET_ECO]
 
 # Topology collections stored in entry.data / entry.options
 CONF_ZONES = "zones"

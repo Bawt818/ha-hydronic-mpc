@@ -60,7 +60,7 @@
               "hp_heat_output_entity": "Live thermal power output sensor (W or kW).",
               "brine_in_entity": "Ground-source brine input sensor used to detect long-cycle brine temperature drops.",
               "hp_target_temp_entity": "Readback of the heat pump controller's target return temperature.",
-              "cooling_active_entity": "Binary sensor or mode sensor indicating active passive cooling."
+              "cooling_active_entity": "Binary sensor, switch, sensor, or climate entity indicating active cooling."
             }
           },
           "weather_overrides": {
@@ -122,17 +122,17 @@
           },
           "schedule_cooling_pv": {
             "name": "Schedule, Cooling & PV",
-            "description": "Per-zone humidity sensor, night setback depth, cooling priority, and PV pre-charge headroom.",
+            "description": "Optional per-zone schedule helper, humidity sensor, cooling priority, and PV pre-charge headroom.",
             "data": {
               "humidity_entity": "Room Humidity Sensor",
+              "schedule_entity": "Zone Schedule Override (Optional)",
               "cooling_priority_offset_c": "Cooling Priority Offset",
-              "night_setback_c": "Night / Off-Schedule Setback",
               "pv_precharge_max_c": "Max PV Pre-Charge Overheat"
             },
             "data_description": {
               "humidity_entity": "Used for thermal comfort weighting and passive cooling dew-point protection.",
+              "schedule_entity": "Native HA Schedule helper for this room (Scheduler Card schedules targeting this zone are discovered automatically; empty = hub default or Comfort 24/7).",
               "cooling_priority_offset_c": "Bias cooling flow toward (+) or away from (-) this room.",
-              "night_setback_c": "Allowed temperature drop during off-schedule / night hours (0 = hold constant target).",
               "pv_precharge_max_c": "Maximum extra degrees above target allowed when storing surplus PV solar electricity."
             }
           }
@@ -144,7 +144,6 @@
     "error": {
       "invalid_dhw_window": "Post-DHW start delay must be strictly less than window end time.",
       "invalid_azimuth_range": "Unobstructed azimuth min must be strictly less than azimuth max.",
-      "invalid_schedule_order": "Times must follow Morning < Evening < Night (00:00 counts as end of day).",
       "same_coupling_zones": "Zone A and Zone B must be different rooms."
     },
     "step": {
@@ -190,7 +189,7 @@
               "hp_heat_output_entity": "Live thermal power output sensor (W or kW).",
               "brine_in_entity": "Ground-source brine input sensor used to detect long-cycle brine drops.",
               "hp_target_temp_entity": "Readback of the heat pump controller's target return temperature.",
-              "cooling_active_entity": "Binary sensor or mode sensor indicating active passive cooling."
+              "cooling_active_entity": "Binary sensor, switch, sensor, or climate entity indicating active cooling."
             }
           },
           "weather_overrides": {
@@ -261,17 +260,17 @@
           },
           "schedule_cooling_pv": {
             "name": "Schedule, Cooling & PV",
-            "description": "Per-zone humidity sensor, night setback depth, cooling priority, and PV pre-charge headroom.",
+            "description": "Optional per-zone schedule helper, humidity sensor, cooling priority, and PV pre-charge headroom.",
             "data": {
               "humidity_entity": "Room Humidity Sensor",
+              "schedule_entity": "Zone Schedule Override (Optional)",
               "cooling_priority_offset_c": "Cooling Priority Offset",
-              "night_setback_c": "Night / Off-Schedule Setback",
               "pv_precharge_max_c": "Max PV Pre-Charge Overheat"
             },
             "data_description": {
               "humidity_entity": "Used for thermal comfort weighting and passive cooling dew-point protection.",
+              "schedule_entity": "Native HA Schedule helper for this room (Scheduler Card schedules targeting this zone are discovered automatically; empty = hub default or Comfort 24/7).",
               "cooling_priority_offset_c": "Bias cooling flow toward (+) or away from (-) this room.",
-              "night_setback_c": "Allowed temperature drop during off-schedule / night hours (0 = hold constant target).",
               "pv_precharge_max_c": "Maximum extra degrees above target allowed when storing surplus PV solar electricity."
             }
           }
@@ -316,17 +315,17 @@
           },
           "schedule_cooling_pv": {
             "name": "Schedule, Cooling & PV",
-            "description": "Per-zone humidity sensor, night setback depth, cooling priority, and PV pre-charge headroom.",
+            "description": "Optional per-zone schedule helper, humidity sensor, cooling priority, and PV pre-charge headroom.",
             "data": {
               "humidity_entity": "Room Humidity Sensor",
+              "schedule_entity": "Zone Schedule Override (Optional)",
               "cooling_priority_offset_c": "Cooling Priority Offset",
-              "night_setback_c": "Night / Off-Schedule Setback",
               "pv_precharge_max_c": "Max PV Pre-Charge Overheat"
             },
             "data_description": {
               "humidity_entity": "Used for thermal comfort weighting and passive cooling dew-point protection.",
+              "schedule_entity": "Native HA Schedule helper for this room (Scheduler Card schedules targeting this zone are discovered automatically; empty = hub default or Comfort 24/7).",
               "cooling_priority_offset_c": "Bias cooling flow toward (+) or away from (-) this room.",
-              "night_setback_c": "Allowed temperature drop during off-schedule / night hours (0 = hold constant target).",
               "pv_precharge_max_c": "Maximum extra degrees above target allowed when storing surplus PV solar electricity."
             }
           }
@@ -593,16 +592,14 @@
       },
       "schedule_pv": {
         "title": "Schedule & PV Self-Consumption",
-        "description": "Configure daily comfort hours, morning solar tolerance, and PV telemetry/pre-charging.",
+        "description": "Enabled HACS Scheduler Card schedules targeting zone thermostats are discovered automatically. Optionally pick a default HA Schedule helper here (unscheduled zones hold Comfort 24/7).",
         "data": {
-          "evening_start_hour": "Evening Comfort Start",
-          "night_start_hour": "Night Setback Start",
-          "morning_end_hour": "Morning / Day Transition",
-          "solar_morning_forgiveness_c": "Morning Solar Night-Floor Forgiveness"
+          "schedule_entity": "Default House Schedule Helper (Optional)",
+          "solar_morning_forgiveness_c": "Morning Solar Eco-Floor Forgiveness"
         },
         "data_description": {
-          "night_start_hour": "00:00 is treated as end of day (24:00).",
-          "solar_morning_forgiveness_c": "Extra cooling tolerance (°C) below night floor before a sunny morning."
+          "schedule_entity": "Native HA schedule.* helper used for zones without their own override or Scheduler Card schedule.",
+          "solar_morning_forgiveness_c": "Extra cooling tolerance (°C) below Eco floor before a sunny morning."
         },
         "sections": {
           "pv_settings": {

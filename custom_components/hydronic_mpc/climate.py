@@ -15,6 +15,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .const import PRESET_COMFORT, PRESET_ECO, PRESET_MODES
 from .coordinator import HydronicMPCCoordinator
 from .engine.models import ZoneConfig
 
@@ -40,8 +41,10 @@ class HydronicZoneClimate(CoordinatorEntity[HydronicMPCCoordinator], ClimateEnti
     _attr_min_temp = 15.0
     _attr_max_temp = 28.0
     _attr_hvac_modes = [HVACMode.HEAT, HVACMode.COOL, HVACMode.OFF]
+    _attr_preset_modes = PRESET_MODES
     _attr_supported_features = (
         ClimateEntityFeature.TARGET_TEMPERATURE
+        | ClimateEntityFeature.PRESET_MODE
         | ClimateEntityFeature.TURN_ON
         | ClimateEntityFeature.TURN_OFF
     )
@@ -77,10 +80,13 @@ class HydronicZoneClimate(CoordinatorEntity[HydronicMPCCoordinator], ClimateEnti
         return round(est.t_air, 2) if est else None
 
     @property
+    def preset_mode(self) -> str:
+        return self.coordinator.zone_preset_modes.get(self._zone_id, PRESET_COMFORT)
+
+    @property
     def native_target_temperature(self) -> float | None:
-        if self.hvac_mode == HVACMode.COOL:
-            return self.coordinator.zone_targets_cool.get(self._zone_id)
-        return self.coordinator.zone_targets_heat.get(self._zone_id)
+        mode = "cool" if self.hvac_mode == HVACMode.COOL else "heat"
+        return self.coordinator.get_zone_preset_temp(self._zone_id, mode, self.preset_mode)
 
     @property
     def hvac_action(self) -> HVACAction:
@@ -126,6 +132,12 @@ class HydronicZoneClimate(CoordinatorEntity[HydronicMPCCoordinator], ClimateEnti
             "dew_point_guard_active": data.decision.dew_point_locked.get(self._zone_id, False),
             "sensor_healthy": est.sensor_healthy,
             "schedule_phase": data.decision.schedule_phase,
+            "preset_mode": self.preset_mode,
+            "eco_temperature_c": self.coordinator.get_zone_preset_temp(
+                self._zone_id,
+                "cool" if self.hvac_mode == HVACMode.COOL else "heat",
+                PRESET_ECO,
+            ),
             "effective_lower_target_c": data.decision.effective_lower_target_c.get(self._zone_id),
             "effective_upper_target_c": data.decision.effective_upper_target_c.get(self._zone_id),
         }
@@ -135,6 +147,9 @@ class HydronicZoneClimate(CoordinatorEntity[HydronicMPCCoordinator], ClimateEnti
         if temp is not None:
             mode = "cool" if self.hvac_mode == HVACMode.COOL else "heat"
             await self.coordinator.async_set_zone_target(self._zone_id, float(temp), mode=mode)
+
+    async def async_set_preset_mode(self, preset_mode: str) -> None:
+        await self.coordinator.async_set_zone_preset(self._zone_id, preset_mode)
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         await self.coordinator.async_set_zone_hvac_mode(self._zone_id, hvac_mode.value)

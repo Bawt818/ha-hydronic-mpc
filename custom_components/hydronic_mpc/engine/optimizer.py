@@ -15,6 +15,7 @@ from .models import (
     TuningConfig,
 )
 from .observer import CoupledThermalObserver
+from .schedule import ZoneScheduleStep
 from .solar import compute_zone_solar_watts, estimate_pv_watts, solar_position
 from .thermal import compute_ufh_power_w, step_thermal_model
 
@@ -264,6 +265,10 @@ class HydronicMPCOptimizer:
         brine_trim_offset_k: float | None = None,
         brine_trim_open_w: float | None = None,
         comp_stopped_ts: float | None = None,
+        zone_schedule_h: list[list[ZoneScheduleStep]] | None = None,
+        adaptive_cold_setback: bool = True,
+        zone_eco_cool: dict[str, float] | None = None,
+        zone_presets: dict[str, str] | None = None,
     ) -> ControlDecision:
         t_start = time.perf_counter()
         n = len(config.zones)
@@ -308,6 +313,8 @@ class HydronicMPCOptimizer:
                 last_change_ts,
                 now_ts,
                 t_start,
+                zone_eco_cool=zone_eco_cool,
+                zone_presets=zone_presets,
             )
 
         return self._decide_heating(
@@ -330,6 +337,8 @@ class HydronicMPCOptimizer:
             brine_trim_offset_k=brine_trim_offset_k,
             brine_trim_open_w=brine_trim_open_w,
             comp_stopped_ts=comp_stopped_ts,
+            zone_schedule_h=zone_schedule_h,
+            adaptive_cold_setback=adaptive_cold_setback,
         )
 
     def _decide_cooling(
@@ -342,6 +351,8 @@ class HydronicMPCOptimizer:
         last_change_ts: dict[str, float],
         now_ts: float,
         t_start: float,
+        zone_eco_cool: dict[str, float] | None = None,
+        zone_presets: dict[str, str] | None = None,
     ) -> ControlDecision:
         tuning = config.tuning
         dwell_s = tuning.min_dwell_minutes * 60.0
@@ -377,10 +388,16 @@ class HydronicMPCOptimizer:
                 + z.cooling_priority_offset_c
             )
 
+            is_eco_cool = (zone_presets or {}).get(z.id) == "eco"
+            cool_target = (
+                (zone_eco_cool or {}).get(z.id, z.target_cool_c)
+                if is_eco_cool
+                else z.target_cool_c
+            )
             desired = cur
-            if t_eff >= z.target_cool_c:
+            if t_eff >= cool_target:
                 desired = True
-            elif t_eff <= z.target_cool_c - 0.30:
+            elif t_eff <= cool_target - 0.30:
                 desired = False
 
             last_ts = last_change_ts.get(z.id, 0.0)
@@ -433,6 +450,10 @@ class HydronicMPCOptimizer:
         brine_trim_offset_k: float | None = None,
         brine_trim_open_w: float | None = None,
         comp_stopped_ts: float | None = None,
+        zone_schedule_h: list[list[ZoneScheduleStep]] | None = None,
+        adaptive_cold_setback: bool = True,
+        zone_eco_cool: dict[str, float] | None = None,
+        zone_presets: dict[str, str] | None = None,
     ) -> ControlDecision:
         n = len(config.zones)
         tuning = config.tuning
@@ -488,11 +509,14 @@ class HydronicMPCOptimizer:
         )
 
         # Precompute time-of-day comfort bounds & PV coverage per step
+        use_zone_sched = zone_schedule_h is not None and len(zone_schedule_h) == n_steps
         pv_cov_h = [
             clamp(pv_surplus_h[k] / max(200.0, tuning.pv_hp_elec_power_w), 0.0, 1.0)
             for k in range(n_steps)
         ]
-        if schedule_enabled:
+        if use_zone_sched:
+            phase_h = ["schedule"] * n_steps
+        elif schedule_enabled:
             phase_h = [
                 _schedule_phase(
                     step_local_hours[k],
@@ -506,15 +530,28 @@ class HydronicMPCOptimizer:
             phase_h = ["off"] * n_steps
 
         t_out_mean = sum(t_out_h) / max(1, len(t_out_h))
-        cold_setback_scale = clamp(0.30 + 0.70 * ((t_out_mean + 8.0) / 10.0), 0.30, 1.0)
+        cold_setback_scale = (
+            clamp(0.30 + 0.70 * ((t_out_mean + 8.0) / 10.0), 0.30, 1.0)
+            if adaptive_cold_setback
+            else 1.0
+        )
         duty = 0.45 if tuning.brine_cycle_trim_enabled else 0.55
         setback_ramps: list[tuple[float, float]] = []
         for i, z in enumerate(config.zones):
-            if z.hvac_mode != "heat" or z.night_setback_c <= 0.0:
+            if z.hvac_mode != "heat":
                 continue
-            e_need_j = (z.c_slab_mj_k + z.c_air_mj_k) * 1e6 * max(0.0, z.target_heat_c - cur_ops[i])
+            if use_zone_sched:
+                s0 = zone_schedule_h[0][i]
+                if s0.hrs_to_step_up is None:
+                    continue
+                ramp_target = s0.next_up_target_c if s0.next_up_target_c is not None else z.target_heat_c
+            else:
+                if z.night_setback_c <= 0.0:
+                    continue
+                ramp_target = z.target_heat_c
+            e_need_j = (z.c_slab_mj_k + z.c_air_mj_k) * 1e6 * max(0.0, ramp_target - cur_ops[i])
             q_gross_i = tuning.nominal_hp_power_w * (z.hydraulic_weight / max(1.0, total_house_w))
-            q_loss_i = u_ctrl_eff[i] * max(0.0, z.target_heat_c - t_out_mean)
+            q_loss_i = u_ctrl_eff[i] * max(0.0, ramp_target - t_out_mean)
             q_net_i = max(200.0, duty * q_gross_i - q_loss_i)
             r_h = clamp(e_need_j / (q_net_i * 3600.0) + 1.0, 3.5, 6.0)
             setback_ramps.append((z.hydraulic_weight, r_h))
@@ -527,6 +564,21 @@ class HydronicMPCOptimizer:
         low_h: list[list[float]] = []
         high_h: list[list[float]] = []
         eff_setback_h: list[list[float]] = []
+        comfort_h: list[list[float]] = []
+        is_eco_hold_h: list[list[bool]] = []
+        is_ramp_h: list[list[bool]] = []
+        is_down_1h_h: list[list[bool]] = []
+        is_mode_eco_h: list[list[bool]] = []
+        has_setback_i: list[bool] = [
+            any(
+                zone_schedule_h[k][i].mode == "eco"
+                and zone_schedule_h[k][i].target_c < max(z.target_heat_c, zone_schedule_h[k][i].next_up_target_c or z.target_heat_c) - 0.01
+                for k in range(n_steps)
+            )
+            if use_zone_sched
+            else (z.night_setback_c > 0.0)
+            for i, z in enumerate(config.zones)
+        ]
         hrs_to_ev_h = [
             (tuning.evening_start_hour % 24.0 - step_local_hours[k]) % 24.0
             for k in range(n_steps)
@@ -540,13 +592,34 @@ class HydronicMPCOptimizer:
             row_low: list[float] = []
             row_high: list[float] = []
             row_sb: list[float] = []
+            row_comfort: list[float] = []
+            row_eco_hold: list[bool] = []
+            row_ramp: list[bool] = []
+            row_down_1h: list[bool] = []
+            row_mode_eco: list[bool] = []
             look_end = min(n_steps, k + 1 + steps_6h)
             max_pv_cov_ahead = max((pv_cov_h[m] for m in range(k + 1, look_end)), default=0.0)
             for i, z in enumerate(config.zones):
+                if use_zone_sched:
+                    sk = zone_schedule_h[k][i]
+                    comfort_ref = (
+                        sk.target_c
+                        if sk.mode == "comfort"
+                        else max(z.target_heat_c, sk.next_up_target_c or sk.target_c)
+                    )
+                    row_comfort.append(comfort_ref)
+                else:
+                    row_comfort.append(z.target_heat_c)
+
                 if not schedule_enabled:
-                    row_low.append(z.target_heat_c - tuning.deadband_c)
-                    row_high.append(z.target_heat_c + tuning.deadband_c)
+                    base_t = row_comfort[-1] if not use_zone_sched else zone_schedule_h[0][i].target_c
+                    row_low.append(base_t - tuning.deadband_c)
+                    row_high.append(base_t + tuning.deadband_c)
                     row_sb.append(0.0)
+                    row_eco_hold.append(False)
+                    row_ramp.append(False)
+                    row_down_1h.append(False)
+                    row_mode_eco.append(False)
                     continue
 
                 max_sol_ahead = max(
@@ -559,7 +632,57 @@ class HydronicMPCOptimizer:
                 forgive_frac = clamp(max(sol_forgive, pv_forgive), 0.0, 1.0)
                 forgive = tuning.solar_morning_forgiveness_c * forgive_frac
 
-                if z.night_setback_c <= 0.0:
+                if use_zone_sched:
+                    sk = zone_schedule_h[k][i]
+                    comfort_ref = row_comfort[-1]
+                    up_ahead_k = (
+                        sk.mode == "eco"
+                        and sk.hrs_to_step_up is not None
+                        and sk.hrs_to_step_up <= sync_ramp_h
+                    )
+                    down_1h_k = (
+                        sk.mode == "comfort"
+                        and sk.hrs_to_step_down is not None
+                        and sk.hrs_to_step_down <= 1.0
+                    )
+                    if sk.mode == "comfort":
+                        eff_sb = 0.0
+                        low_val = sk.target_c - tuning.deadband_c
+                        if down_1h_k:
+                            high_val = sk.target_c + min(tuning.deadband_c, 0.08)
+                        elif pv_cov_h[k] > 0.25 and z.pv_precharge_max_c > 0.0:
+                            high_val = sk.target_c + max(
+                                tuning.deadband_c, z.pv_precharge_max_c * pv_cov_h[k]
+                            )
+                        else:
+                            high_val = sk.target_c + tuning.deadband_c
+                        row_eco_hold.append(False)
+                        row_ramp.append(False)
+                        row_down_1h.append(down_1h_k)
+                        row_mode_eco.append(False)
+                    else:
+                        raw_sb = max(0.0, comfort_ref - sk.target_c)
+                        setback_scale = (
+                            cold_setback_scale + (1.0 - cold_setback_scale) * forgive_frac
+                            if adaptive_cold_setback
+                            else 1.0
+                        )
+                        eff_sb = raw_sb * setback_scale
+                        eco_target = comfort_ref - eff_sb
+                        low_val = eco_target - forgive
+                        if pv_cov_h[k] > 0.25 and z.pv_precharge_max_c > 0.0:
+                            high_val = comfort_ref + max(
+                                tuning.deadband_c, z.pv_precharge_max_c * pv_cov_h[k]
+                            )
+                        elif up_ahead_k and pv_cov_h[0] <= 0.25:
+                            high_val = comfort_ref + tuning.deadband_c
+                        else:
+                            high_val = eco_target + tuning.deadband_c
+                        row_eco_hold.append((not up_ahead_k) and pv_cov_h[k] <= 0.25)
+                        row_ramp.append(up_ahead_k and pv_cov_h[0] <= 0.25)
+                        row_down_1h.append(False)
+                        row_mode_eco.append(True)
+                elif z.night_setback_c <= 0.0:
                     eff_sb = 0.0
                     low_val = z.target_heat_c - tuning.deadband_c
                     if phase_h[k] == "day" and pv_cov_h[k] > 0.25 and z.pv_precharge_max_c > 0.0:
@@ -568,6 +691,10 @@ class HydronicMPCOptimizer:
                         )
                     else:
                         high_val = z.target_heat_c + tuning.deadband_c
+                    row_eco_hold.append(False)
+                    row_ramp.append(False)
+                    row_down_1h.append(False)
+                    row_mode_eco.append(False)
                 else:
                     setback_scale = cold_setback_scale + (1.0 - cold_setback_scale) * forgive_frac
                     eff_sb = z.night_setback_c * setback_scale
@@ -579,9 +706,17 @@ class HydronicMPCOptimizer:
                             if hrs_to_night_h[k] <= 1.0
                             else tuning.deadband_c
                         )
+                        row_eco_hold.append(False)
+                        row_ramp.append(False)
+                        row_down_1h.append(hrs_to_night_h[k] <= 1.0)
+                        row_mode_eco.append(False)
                     elif phase_h[k] == "night":
                         low_val = night_target - forgive
                         high_val = night_target + tuning.deadband_c
+                        row_eco_hold.append(True)
+                        row_ramp.append(False)
+                        row_down_1h.append(False)
+                        row_mode_eco.append(True)
                     else:  # "day"
                         low_val = night_target - 0.5 * forgive
                         if pv_cov_h[k] > 0.25 and z.pv_precharge_max_c > 0.0:
@@ -589,10 +724,14 @@ class HydronicMPCOptimizer:
                                 tuning.deadband_c, z.pv_precharge_max_c * pv_cov_h[k]
                             )
                         elif hrs_to_ev_h[k] > sync_ramp_h and pv_cov_h[0] <= 0.25:
-                            # Use pv_cov_h[0] so active PV pre-charging is not penalized by cloudy future steps
                             high_val = night_target + tuning.deadband_c
                         else:
                             high_val = z.target_heat_c + tuning.deadband_c
+                        up_day = hrs_to_ev_h[k] <= sync_ramp_h
+                        row_eco_hold.append((not up_day) and pv_cov_h[k] <= 0.25)
+                        row_ramp.append(up_day and pv_cov_h[0] <= 0.25)
+                        row_down_1h.append(False)
+                        row_mode_eco.append(not up_day)
 
                 row_low.append(low_val)
                 row_high.append(high_val)
@@ -600,6 +739,11 @@ class HydronicMPCOptimizer:
             low_h.append(row_low)
             high_h.append(row_high)
             eff_setback_h.append(row_sb)
+            comfort_h.append(row_comfort)
+            is_eco_hold_h.append(row_eco_hold)
+            is_ramp_h.append(row_ramp)
+            is_down_1h_h.append(row_down_1h)
+            is_mode_eco_h.append(row_mode_eco)
 
         cands = self._candidate_vectors(n, eligible, cur_vec)
 
@@ -669,7 +813,26 @@ class HydronicMPCOptimizer:
                         t_op_cur = operative_temperature(
                             ta[i], ts[i], z.operative_alpha, rhs[i], tuning.rh_comfort_coeff
                         )
-                        if phase_k == "night":
+                        if use_zone_sched:
+                            sk = zone_schedule_h[k][i]
+                            if sk.mode == "eco" and not is_ramp_h[k][i] and pv_cov_h[k] <= 0.25:
+                                u_k.append(t_op_cur < low_h[k][i] + 0.08)
+                            elif sk.mode == "eco" and is_ramp_h[k][i]:
+                                u_k.append(
+                                    (t_op_cur < low_h[k][i])
+                                    or (t_op_cur < comfort_h[k][i])
+                                )
+                            elif pv_cov_h[k] > 0.25 and z.pv_precharge_max_c > 0.0:
+                                u_k.append(
+                                    (t_op_cur < low_h[k][i])
+                                    or (cand[i] and t_op_cur < high_h[k][i])
+                                )
+                            else:
+                                u_k.append(
+                                    (t_op_cur < low_h[k][i])
+                                    or (cand[i] and t_op_cur < high_h[k][i])
+                                )
+                        elif phase_k == "night":
                             u_k.append(t_op_cur < low_h[k][i] + 0.08)
                         elif phase_k == "day":
                             u_k.append(
@@ -762,14 +925,13 @@ class HydronicMPCOptimizer:
                             * ((t_op - high_h[k][i]) ** 2)
                         )
                     elif t_op < low_h[k][i]:
+                        if use_zone_sched:
+                            floor_guard = is_eco_hold_h[k][i] and has_setback_i[i]
+                        else:
+                            floor_guard = phase_h[k] == "night" and z.night_setback_c > 0.0
                         under_w = (
                             tuning.underheat_weight * 2.5
-                            if (
-                                schedule_enabled
-                                and phase_h[k] == "night"
-                                and z.night_setback_c > 0.0
-                                and k < commit_steps + 2
-                            )
+                            if (schedule_enabled and floor_guard and k < commit_steps + 2)
                             else tuning.underheat_weight
                         )
                         cost += (
@@ -788,7 +950,15 @@ class HydronicMPCOptimizer:
                     p_frac_k = q_ctrl_k / max(1000.0, tuning.nominal_hp_power_w)
                     elec_price_k = 1.0 - 0.20 * pv_cov_h[k]
                     cost += 0.04 * elec_price_k * p_frac_k
-                    if phase_h[k] == "day" and pv_cov_h[k] < 0.25 and hrs_to_ev_h[k] > sync_ramp_h:
+                    if use_zone_sched:
+                        open_setback_w_k = sum(
+                            z.hydraulic_weight
+                            for i, (z, u) in enumerate(zip(config.zones, u_k))
+                            if u and is_eco_hold_h[k][i] and has_setback_i[i]
+                        )
+                        if open_setback_w_k > 0.0:
+                            cost += 0.012 * (open_setback_w_k / max_ctrl_w)
+                    elif phase_h[k] == "day" and pv_cov_h[k] < 0.25 and hrs_to_ev_h[k] > sync_ramp_h:
                         open_setback_w_k = sum(
                             z.hydraulic_weight
                             for i, (z, u) in enumerate(zip(config.zones, u_k))
@@ -802,27 +972,34 @@ class HydronicMPCOptimizer:
                     z.hydraulic_weight
                     for i, (z, u) in enumerate(zip(config.zones, cand))
                     if u
-                    and max(cur_ops[i], peaks[i]) <= z.target_heat_c + 0.20
-                    and (cur_vec[i] or cur_ops[i] < z.target_heat_c)
+                    and max(cur_ops[i], peaks[i]) <= comfort_h[0][i] + 0.20
+                    and (cur_vec[i] or cur_ops[i] < comfort_h[0][i])
                     and (
                         not schedule_enabled
                         or (
-                            phase_h[0] == "evening"
-                            and (z.night_setback_c <= 0.0 or hrs_to_night_h[0] > 1.5)
+                            (not is_mode_eco_h[0][i])
+                            and (
+                                not has_setback_i[i]
+                                or (
+                                    (zone_schedule_h[0][i].hrs_to_step_down is None or zone_schedule_h[0][i].hrs_to_step_down > 1.5)
+                                    if use_zone_sched
+                                    else hrs_to_night_h[0] > 1.5
+                                )
+                            )
                         )
-                        or (is_heating_now and z.night_setback_c <= 0.0)
+                        or (is_heating_now and not has_setback_i[i])
                     )
                 )
                 cost -= tuning.cold_keep_open_bonus * (non_overheat_open_w / max_ctrl_w)
 
             # Daytime PV self-consumption pre-charge bonus within pre-charge cap
-            if schedule_enabled and phase_h[0] == "day" and pv_cov_h[0] > 0.25:
+            if schedule_enabled and (use_zone_sched or phase_h[0] == "day") and pv_cov_h[0] > 0.25:
                 pv_eligible_open_w = sum(
                     z.hydraulic_weight
                     for i, (z, u) in enumerate(zip(config.zones, cand))
                     if u
                     and z.pv_precharge_max_c > 0.0
-                    and max(cur_ops[i], peaks[i]) <= z.target_heat_c + z.pv_precharge_max_c
+                    and max(cur_ops[i], peaks[i]) <= comfort_h[0][i] + z.pv_precharge_max_c
                 )
                 cost -= (
                     tuning.pv_self_consumption_bonus
@@ -839,18 +1016,14 @@ class HydronicMPCOptimizer:
                     if max(cur_ops[i], peaks[i]) > high_h[0][i]:
                         continue
                     call_floor_i = (
-                        z.target_heat_c - tuning.deadband_c
-                        if (schedule_enabled and phase_h[0] == "day" and hrs_to_ev_h[0] <= sync_ramp_h)
+                        comfort_h[0][i] - tuning.deadband_c
+                        if (schedule_enabled and is_ramp_h[0][i])
                         else low_h[0][i]
                     )
-                    if schedule_enabled and z.night_setback_c > 0.0:
-                        if phase_h[0] == "evening" and hrs_to_night_h[0] <= 1.0:
+                    if schedule_enabled and has_setback_i[i]:
+                        if is_down_1h_h[0][i]:
                             continue
-                        if phase_h[0] == "night" or (
-                            phase_h[0] == "day"
-                            and hrs_to_ev_h[0] > sync_ramp_h
-                            and pv_cov_h[0] <= 0.25
-                        ):
+                        if is_eco_hold_h[0][i]:
                             if cur_ops[i] > low_h[0][i] + 0.10:
                                 continue
                         elif cur_ops[i] > call_floor_i + 0.15:
@@ -860,12 +1033,11 @@ class HydronicMPCOptimizer:
                     post_dhw_open_w += z.hydraulic_weight
                 cost -= tuning.post_dhw_bonus * post_dhw_frac * (post_dhw_open_w / max_ctrl_w)
 
-            # Synchronized afternoon ramp co-opening bonus: bring ready setback zones in at cycle start
+            # Synchronized pre-heat ramp co-opening bonus: bring ready setback zones in at cycle start
             if (
                 schedule_enabled
-                and phase_h[0] == "day"
-                and hrs_to_ev_h[0] <= sync_ramp_h
                 and pv_cov_h[0] <= 0.25
+                and any(is_ramp_h[0])
                 and not (is_heating_now and mid_cycle_mature)
             ):
                 ramp_ready_count = sum(
@@ -873,17 +1045,15 @@ class HydronicMPCOptimizer:
                     for i, (z, u) in enumerate(zip(config.zones, cand))
                     if u
                     and z.hvac_mode == "heat"
-                    and z.night_setback_c > 0.0
-                    and cur_ops[i] < z.target_heat_c
+                    and is_ramp_h[0][i]
+                    and cur_ops[i] < comfort_h[0][i]
                     and max(cur_ops[i], peaks[i]) <= high_h[0][i]
                 )
                 cost -= (tuning.switch_penalty + 0.025) * ramp_ready_count
 
-            # Evening cycle-start co-opening: small/ready zones join an active/calling evening cycle
+            # Comfort cycle-start co-opening: small/ready comfort zones join an active/calling cycle
             if (
                 schedule_enabled
-                and phase_h[0] == "evening"
-                and hrs_to_night_h[0] > 1.0
                 and not (is_heating_now and mid_cycle_mature)
             ):
                 cand_open_w = sum(
@@ -898,18 +1068,25 @@ class HydronicMPCOptimizer:
                         for i, (z, u) in enumerate(zip(config.zones, cand))
                         if u
                         and z.hvac_mode == "heat"
-                        and cur_ops[i] < z.target_heat_c
+                        and (not is_mode_eco_h[0][i])
+                        and (not is_down_1h_h[0][i])
+                        and cur_ops[i] < comfort_h[0][i]
                         and max(cur_ops[i], peaks[i]) <= high_h[0][i]
                     )
                     cost -= (tuning.switch_penalty + 0.025) * ev_ready_count
 
-            # Night coast-down: proactively close setback zones comfortably above night floor
-            if schedule_enabled and phase_h[0] == "night":
+            # Night / Eco coast-down: proactively close setback zones comfortably above floor
+            if schedule_enabled:
                 coast_close_cost = max(0.035, tuning.switch_penalty + 0.015)
                 for i, z in enumerate(config.zones):
+                    eco_coast_eligible = (
+                        (is_eco_hold_h[0][i] and has_setback_i[i])
+                        if use_zone_sched
+                        else (phase_h[0] == "night" and z.night_setback_c > 0.0)
+                    )
                     if (
                         cand[i]
-                        and z.night_setback_c > 0.0
+                        and eco_coast_eligible
                         and max(cur_ops[i], peaks[i]) > low_h[0][i] + 0.15
                     ):
                         cost += coast_close_cost
@@ -933,35 +1110,20 @@ class HydronicMPCOptimizer:
                     if (now_ts - last_change_ts.get(z.id, 0.0)) < dwell_s:
                         cost += 0.35
                     if is_heating_now and cur_vec[i] and not cand[i]:
-                        in_setback_hold = (
-                            schedule_enabled
-                            and z.night_setback_c > 0.0
-                            and (
-                                phase_h[0] == "night"
-                                or (
-                                    phase_h[0] == "day"
-                                    and hrs_to_ev_h[0] > sync_ramp_h
-                                    and pv_cov_h[0] <= 0.25
-                                )
-                            )
-                        )
-                        night_upper = z.target_heat_c - eff_setback_h[0][i] + tuning.deadband_c
+                        in_setback_hold = schedule_enabled and has_setback_i[i] and is_eco_hold_h[0][i]
+                        night_upper = comfort_h[0][i] - eff_setback_h[0][i] + tuning.deadband_c
                         allow_night_close = in_setback_hold and (
                             cur_ops[i] >= night_upper - 0.10 or peaks[i] >= night_upper
                         )
                         if (
                             not allow_night_close
-                            and max(cur_ops[i], peaks[i]) < z.target_heat_c + tuning.hard_overheat_c
+                            and max(cur_ops[i], peaks[i]) < comfort_h[0][i] + tuning.hard_overheat_c
                         ):
                             cost += tuning.mid_cycle_close_penalty
                     if is_heating_now and mid_cycle_mature and (not cur_vec[i]) and cand[i]:
                         open_thresh = (
-                            z.target_heat_c - tuning.deadband_c - 0.25
-                            if (
-                                schedule_enabled
-                                and phase_h[0] == "day"
-                                and hrs_to_ev_h[0] <= sync_ramp_h
-                            )
+                            comfort_h[0][i] - tuning.deadband_c - 0.25
+                            if (schedule_enabled and is_ramp_h[0][i])
                             else (
                                 low_h[0][i] - 0.20
                                 if schedule_enabled
@@ -999,13 +1161,6 @@ class HydronicMPCOptimizer:
             z.id: (coast_peaks if coast_peaks is not None else best_peaks)[i]
             for i, z in enumerate(config.zones)
         }
-        in_ramp_window = schedule_enabled and phase_h[0] == "day" and hrs_to_ev_h[0] <= sync_ramp_h
-        in_ev_co = (
-            schedule_enabled
-            and phase_h[0] == "evening"
-            and hrs_to_night_h[0] > 1.0
-            and not (is_heating_now and mid_cycle_mature)
-        )
         open_heat_w = sum(
             z.hydraulic_weight for z in config.zones if z.hvac_mode == "heat" and final_valves[z.id]
         )
@@ -1013,6 +1168,13 @@ class HydronicMPCOptimizer:
         for i, z in enumerate(config.zones):
             is_open = final_valves[z.id]
             coast_peak_i = coast_map[z.id]
+            in_ramp_i = schedule_enabled and is_ramp_h[0][i]
+            in_ev_co_i = (
+                schedule_enabled
+                and (not is_mode_eco_h[0][i])
+                and (not is_down_1h_h[0][i])
+                and not (is_heating_now and mid_cycle_mature)
+            )
             if not eligible[i]:
                 if z.hvac_mode != "heat":
                     zone_reasons[z.id] = "hvac_off"
@@ -1027,31 +1189,31 @@ class HydronicMPCOptimizer:
             )
             if is_open:
                 if held_by_dwell and cur_ops[i] >= low_h[0][i] and (
-                    not schedule_enabled or cur_ops[i] >= z.target_heat_c - tuning.deadband_c
+                    not schedule_enabled or cur_ops[i] >= comfort_h[0][i] - tuning.deadband_c
                 ):
                     zone_reasons[z.id] = "dwell_hold_open"
                 elif is_heating_now and cur_vec[i] and cur_ops[i] >= low_h[0][i] and (
-                    not in_ramp_window or cur_ops[i] >= z.target_heat_c - tuning.deadband_c
+                    not in_ramp_i or cur_ops[i] >= comfort_h[0][i] - tuning.deadband_c
                 ):
                     zone_reasons[z.id] = "mid_cycle_hold"
                 elif (
                     schedule_enabled
-                    and phase_h[0] == "day"
+                    and (use_zone_sched or phase_h[0] == "day")
                     and pv_cov_h[0] > 0.25
                     and z.pv_precharge_max_c > 0.0
                     and cur_ops[i] >= low_h[0][i]
                 ):
                     zone_reasons[z.id] = "pv_precharge"
                 elif (
-                    in_ramp_window
-                    and z.night_setback_c > 0.0
+                    in_ramp_i
+                    and has_setback_i[i]
                     and cur_ops[i] >= low_h[0][i]
-                    and cur_ops[i] < z.target_heat_c
+                    and cur_ops[i] < comfort_h[0][i]
                 ):
                     zone_reasons[z.id] = "ramp_co_open"
                 elif cur_ops[i] < low_h[0][i] or (
-                    in_ev_co
-                    and cur_ops[i] < z.target_heat_c
+                    in_ev_co_i
+                    and cur_ops[i] < comfort_h[0][i]
                     and open_heat_w >= tuning.min_active_flow_weight
                 ):
                     zone_reasons[z.id] = "heating_demand"
@@ -1068,7 +1230,7 @@ class HydronicMPCOptimizer:
                     is_heating_now
                     and mid_cycle_mature
                     and cur_open_w >= tuning.min_active_flow_weight
-                    and cur_ops[i] < z.target_heat_c
+                    and cur_ops[i] < comfort_h[0][i]
                 ):
                     zone_reasons[z.id] = "mid_cycle_open_blocked"
                 elif (
@@ -1081,8 +1243,11 @@ class HydronicMPCOptimizer:
                     zone_reasons[z.id] = "overheat_guard"
                 elif (
                     schedule_enabled
-                    and phase_h[0] == "night"
-                    and z.night_setback_c > 0.0
+                    and (
+                        (is_eco_hold_h[0][i] and has_setback_i[i])
+                        if use_zone_sched
+                        else (phase_h[0] == "night" and z.night_setback_c > 0.0)
+                    )
                     and (
                         cur_ops[i] > low_h[0][i]
                         or coast_peak_i > low_h[0][i] + 0.15
@@ -1091,10 +1256,12 @@ class HydronicMPCOptimizer:
                     zone_reasons[z.id] = "night_coast_down"
                 elif (
                     schedule_enabled
-                    and phase_h[0] == "day"
-                    and hrs_to_ev_h[0] > sync_ramp_h
-                    and pv_cov_h[0] <= 0.25
-                    and cur_ops[i] < z.target_heat_c - tuning.deadband_c
+                    and (
+                        (is_eco_hold_h[0][i] and has_setback_i[i])
+                        if use_zone_sched
+                        else (phase_h[0] == "day" and hrs_to_ev_h[0] > sync_ramp_h and pv_cov_h[0] <= 0.25)
+                    )
+                    and cur_ops[i] < comfort_h[0][i] - tuning.deadband_c
                 ):
                     zone_reasons[z.id] = "day_deferral"
                 else:
@@ -1119,9 +1286,12 @@ class HydronicMPCOptimizer:
             pv_cov_h=pv_cov_h,
             sync_ramp_h=sync_ramp_h,
             eff_setback_h=eff_setback_h,
+            is_eco_hold_h=is_eco_hold_h,
+            comfort_h=comfort_h,
+            use_zone_sched=use_zone_sched,
         )
 
-        # Optional bounded Luxtronik heating-curve nudge + brine-drop long-cycle trim
+        # Optional bounded Heat Pump Curve nudge + brine-drop long-cycle trim
         rec_offset, next_trim_active, next_trim_offset = self._compute_luxtronik_nudge(
             config,
             telemetry,
@@ -1129,7 +1299,7 @@ class HydronicMPCOptimizer:
             now_ts,
             luxtronik_write_history,
             schedule_enabled=schedule_enabled,
-            phase_0=phase_h[0],
+            phase_0=("day" if (use_zone_sched or phase_h[0] == "day") else phase_h[0]),
             pv_cov_0=pv_cov_h[0],
             final_valves=final_valves,
             cur_ops=cur_ops,
@@ -1144,6 +1314,22 @@ class HydronicMPCOptimizer:
 
         if not schedule_enabled:
             schedule_phase = "off"
+        elif use_zone_sched:
+            if pv_cov_h[0] > 0.25 and any(
+                final_valves.get(z.id, False) and z.pv_precharge_max_c > 0.0
+                for z in config.zones
+            ):
+                schedule_phase = "pv_precharge"
+            else:
+                heat_idx = [i for i, z in enumerate(config.zones) if z.hvac_mode == "heat"]
+                if heat_idx and any(is_ramp_h[0][i] for i in heat_idx):
+                    schedule_phase = "ramp"
+                elif heat_idx and all(zone_schedule_h[0][i].mode == "comfort" for i in heat_idx):
+                    schedule_phase = "comfort"
+                elif heat_idx and all(zone_schedule_h[0][i].mode == "eco" for i in heat_idx):
+                    schedule_phase = "eco"
+                else:
+                    schedule_phase = "mixed"
         elif (
             phase_h[0] == "day"
             and pv_cov_h[0] > 0.25
@@ -1198,6 +1384,9 @@ class HydronicMPCOptimizer:
         pv_cov_h: list[float] | None = None,
         sync_ramp_h: float = 3.5,
         eff_setback_h: list[list[float]] | None = None,
+        is_eco_hold_h: list[list[bool]] | None = None,
+        comfort_h: list[list[float]] | None = None,
+        use_zone_sched: bool = False,
     ) -> float | None:
         """Estimate required hydronic return temperature (°C) over the next 4h.
 
@@ -1237,7 +1426,13 @@ class HydronicMPCOptimizer:
             if use_open_only:
                 step_targets: list[float] = []
                 for k in range(steps_4h):
-                    if (
+                    if use_zone_sched and is_eco_hold_h is not None and comfort_h is not None:
+                        if schedule_enabled and is_eco_hold_h[k][i]:
+                            sb_val = eff_setback_h[k][i] if eff_setback_h is not None else 0.0
+                            step_targets.append(comfort_h[k][i] - sb_val)
+                        else:
+                            step_targets.append(0.5 * (low_h[k][i] + high_h[k][i]))
+                    elif (
                         schedule_enabled
                         and z.night_setback_c > 0.0
                         and phase_h is not None

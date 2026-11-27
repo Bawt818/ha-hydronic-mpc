@@ -6,9 +6,11 @@ from datetime import datetime, timedelta, timezone
 import logging
 import math
 from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.storage import Store
@@ -33,6 +35,7 @@ from .const import (
     CONF_OUTDOOR_TEMP_ENTITY,
     CONF_PV_FORECAST_ENTITIES,
     CONF_PV_POWER_ENTITY,
+    CONF_SCHEDULE_ENTITY,
     CONF_SOLAR_IRRADIANCE_ENTITY,
     CONF_TUNING,
     CONF_WEATHER_ENTITY,
@@ -42,6 +45,9 @@ from .const import (
     DEFAULT_HUB_NAME,
     DEFAULT_NOMINAL_HP_POWER_W,
     DOMAIN,
+    PRESET_COMFORT,
+    PRESET_ECO,
+    PRESET_MODES,
     SEASON_AUTO,
     STORAGE_KEY_PREFIX,
     STORAGE_VERSION,
@@ -57,6 +63,12 @@ from .engine.models import (
 )
 from .engine.observer import CoupledThermalObserver
 from .engine.optimizer import HydronicMPCOptimizer
+from .engine.schedule import (
+    ZoneScheduleStep,
+    build_zone_schedule_horizon,
+    evaluate_ha_schedule_at,
+    make_scheduler_card_evaluator,
+)
 from .engine.solar import compute_zone_solar_watts, solar_position
 
 _LOGGER = logging.getLogger(__name__)
@@ -116,13 +128,32 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self.shadow_mode: bool = True
         self.luxtronik_nudge_enabled: bool = False
         self.night_setback_enabled: bool = False
+        self.adaptive_cold_setback_enabled: bool = True
         self.season_mode: str = SEASON_AUTO
         self.zone_targets_heat: dict[str, float] = {
             z.id: z.target_heat_c for z in self.system_config.zones
         }
+        self.zone_eco_targets_heat: dict[str, float] = {
+            z.id: round(
+                z.eco_heat_c if z.eco_heat_c is not None else max(15.0, z.target_heat_c - z.night_setback_c),
+                1,
+            )
+            for z in self.system_config.zones
+        }
         self.zone_targets_cool: dict[str, float] = {
             z.id: z.target_cool_c for z in self.system_config.zones
         }
+        self.zone_eco_targets_cool: dict[str, float] = {
+            z.id: round(
+                z.eco_cool_c if z.eco_cool_c is not None else min(28.0, z.target_cool_c + 1.0),
+                1,
+            )
+            for z in self.system_config.zones
+        }
+        self.zone_preset_modes: dict[str, str] = {
+            z.id: PRESET_COMFORT for z in self.system_config.zones
+        }
+        self._last_sched_mode: dict[str, str] = {}
         self.zone_hvac_modes: dict[str, str] = {
             z.id: z.hvac_mode for z in self.system_config.zones
         }
@@ -222,13 +253,26 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self.shadow_mode = bool(stored.get("shadow_mode", True))
         self.luxtronik_nudge_enabled = bool(stored.get("luxtronik_nudge_enabled", False))
         self.night_setback_enabled = bool(stored.get("night_setback_enabled", False))
+        self.adaptive_cold_setback_enabled = bool(stored.get("adaptive_cold_setback_enabled", True))
         self.season_mode = str(stored.get("season_mode", SEASON_AUTO))
         for zid, val in stored.get("zone_targets_heat", {}).items():
             if zid in self.zone_targets_heat:
                 self.zone_targets_heat[zid] = float(val)
+        for zid, val in stored.get("zone_eco_targets_heat", {}).items():
+            if zid in self.zone_eco_targets_heat:
+                self.zone_eco_targets_heat[zid] = float(val)
         for zid, val in stored.get("zone_targets_cool", {}).items():
             if zid in self.zone_targets_cool:
                 self.zone_targets_cool[zid] = float(val)
+        for zid, val in stored.get("zone_eco_targets_cool", {}).items():
+            if zid in self.zone_eco_targets_cool:
+                self.zone_eco_targets_cool[zid] = float(val)
+        for zid, val in stored.get("zone_preset_modes", {}).items():
+            if zid in self.zone_preset_modes and str(val) in PRESET_MODES:
+                self.zone_preset_modes[zid] = str(val)
+        for zid, val in stored.get("last_sched_mode", {}).items():
+            if zid in self.zone_targets_heat and str(val) in PRESET_MODES:
+                self._last_sched_mode[zid] = str(val)
         for zid, val in stored.get("zone_hvac_modes", {}).items():
             if zid in self.zone_hvac_modes:
                 self.zone_hvac_modes[zid] = str(val)
@@ -266,9 +310,14 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 "shadow_mode": self.shadow_mode,
                 "luxtronik_nudge_enabled": self.luxtronik_nudge_enabled,
                 "night_setback_enabled": self.night_setback_enabled,
+                "adaptive_cold_setback_enabled": self.adaptive_cold_setback_enabled,
                 "season_mode": self.season_mode,
                 "zone_targets_heat": self.zone_targets_heat,
+                "zone_eco_targets_heat": self.zone_eco_targets_heat,
                 "zone_targets_cool": self.zone_targets_cool,
+                "zone_eco_targets_cool": self.zone_eco_targets_cool,
+                "zone_preset_modes": self.zone_preset_modes,
+                "last_sched_mode": self._last_sched_mode,
                 "zone_hvac_modes": self.zone_hvac_modes,
                 "last_valve_change_ts": self.last_valve_change_ts,
                 "luxtronik_write_history": self.luxtronik_write_history,
@@ -281,18 +330,37 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             }
         )
 
+    @property
+    def cooling_configured(self) -> bool:
+        """Return True when a cooling active/mode entity is configured on the hub."""
+        return bool(self._hub_val(CONF_COOLING_ACTIVE_ENTITY))
+
+    def get_zone_preset_temp(self, zone_id: str, mode: str, preset: str) -> float:
+        """Return Comfort or Eco setpoint (°C) for heating or cooling."""
+        is_eco = str(preset).lower() == PRESET_ECO
+        if str(mode).lower() == "cool":
+            if is_eco:
+                return self.zone_eco_targets_cool.get(zone_id, 24.5)
+            return self.zone_targets_cool.get(zone_id, 23.5)
+        if is_eco:
+            return self.zone_eco_targets_heat.get(zone_id, 21.0)
+        return self.zone_targets_heat.get(zone_id, 21.5)
+
     def _apply_runtime_zone_overrides(self) -> None:
         for z in self.system_config.zones:
             z.target_heat_c = self.zone_targets_heat.get(z.id, z.target_heat_c)
             z.target_cool_c = self.zone_targets_cool.get(z.id, z.target_cool_c)
+            z.eco_heat_c = self.zone_eco_targets_heat.get(z.id, z.eco_heat_c)
+            z.eco_cool_c = self.zone_eco_targets_cool.get(z.id, z.eco_cool_c)
             z.hvac_mode = self.zone_hvac_modes.get(z.id, z.hvac_mode)
 
     @callback
     def async_setup_listeners(self) -> None:
-        """Subscribe to compressor & Luxtronik mode changes for snappy updates."""
+        """Subscribe to compressor & Heat Pump mode changes for snappy updates."""
         watch = [
             self._hub_val(CONF_COMPRESSOR_ENTITY),
             self._hub_val(CONF_HP_STATUS_ENTITY),
+            self._hub_val(CONF_COOLING_ACTIVE_ENTITY),
         ]
         entities = [e for e in watch if e]
         if entities:
@@ -370,6 +438,156 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         if state is None or str(state.state).lower() in _UNAVAILABLE:
             return None
         return str(state.state).lower() == "on"
+
+    def _read_cooling_active_opt(self, entity_id: str | None) -> bool | None:
+        if not entity_id:
+            return None
+        state = self.hass.states.get(entity_id)
+        if state is None or str(state.state).lower() in _UNAVAILABLE:
+            return None
+        attrs = getattr(state, "attributes", None) or {}
+        if str(attrs.get("hvac_action", "")).lower() == "cooling":
+            return True
+        val = str(state.state).strip().lower()
+        return val in {"on", "true", "cool", "cooling", "active"}
+
+    def _resolve_zone_climate_entity_ids(self) -> dict[str, str]:
+        """Map each zone id to its HA climate entity_id for Scheduler Card auto-discovery."""
+        resolved: dict[str, str] = {}
+        try:
+            ent_reg = er.async_get(self.hass)
+        except Exception:
+            ent_reg = None
+        for z in self.system_config.zones:
+            eid = None
+            if ent_reg is not None and hasattr(ent_reg, "async_get_entity_id"):
+                eid = ent_reg.async_get_entity_id(
+                    "climate", DOMAIN, f"{self.entry.entry_id}_{z.id}_climate"
+                )
+            resolved[z.id] = eid or f"climate.hydronic_coupled_mpc_{z.id}"
+        return resolved
+
+    async def _build_zone_schedule_horizon(
+        self, now_utc: datetime
+    ) -> list[list[ZoneScheduleStep]] | None:
+        """Build per-(step, zone) schedule lookahead from Scheduler Card & HA schedules."""
+        zones = self.system_config.zones
+        if not zones:
+            return None
+
+        tuning = self.system_config.tuning
+        step_min = max(10, tuning.step_minutes)
+        n_steps = max(2, int((tuning.horizon_hours * 60) // step_min))
+        dt_s = step_min * 60.0
+
+        tz_name = getattr(self.hass.config, "time_zone", None)
+        try:
+            local_tz: Any = ZoneInfo(tz_name) if tz_name else timezone.utc
+        except Exception:
+            local_tz = timezone.utc
+
+        base_tz = now_utc.tzinfo or timezone.utc
+        step_dts_local = [
+            (
+                now_utc
+                if k == 0
+                else datetime.fromtimestamp(now_utc.timestamp() + (k + 0.5) * dt_s, tz=base_tz)
+            ).astimezone(local_tz)
+            for k in range(n_steps)
+        ]
+
+        # 1. Discover enabled Scheduler Card switches targeting our zone climate entities
+        climate_ids = self._resolve_zone_climate_entity_ids()
+        scheduler_cards_by_zone: dict[str, list[dict[str, Any]]] = {z.id: [] for z in zones}
+        states_obj = getattr(self.hass, "states", None)
+        all_switches = states_obj.async_all("switch") if states_obj is not None and hasattr(states_obj, "async_all") else []
+        for st in all_switches:
+            eid = getattr(st, "entity_id", "")
+            if not eid.startswith("switch.schedule_") or str(getattr(st, "state", "")).lower() != "on":
+                continue
+            attrs = getattr(st, "attributes", None) or {}
+            targets = attrs.get("entities") or []
+            if isinstance(targets, str):
+                targets = [targets]
+            target_set = {str(t) for t in targets}
+            for z in zones:
+                if climate_ids[z.id] in target_set:
+                    scheduler_cards_by_zone[z.id].append(attrs)
+
+        # 2. Fetch any linked native HA schedule.* blocks once per tick
+        hub_sched_ent = self._hub_val(CONF_SCHEDULE_ENTITY) or None
+        ha_sched_entities: list[str] = []
+        for z in zones:
+            if scheduler_cards_by_zone[z.id]:
+                continue
+            sched_ent = z.schedule_entity or hub_sched_ent
+            if sched_ent and sched_ent not in ha_sched_entities:
+                ha_sched_entities.append(sched_ent)
+
+        ha_schedules: dict[str, dict[str, Any]] = {}
+        if ha_sched_entities and hasattr(self.hass, "services") and hasattr(self.hass.services, "async_call"):
+            try:
+                resp = await self.hass.services.async_call(
+                    "schedule",
+                    "get_schedule",
+                    {"entity_id": ha_sched_entities},
+                    blocking=True,
+                    return_response=True,
+                )
+                if isinstance(resp, dict):
+                    ha_schedules = resp
+            except Exception as err:
+                _LOGGER.debug("Failed reading HA schedule helpers (%s): %s", ha_sched_entities, err)
+
+        # If no Scheduler Card AND no HA schedule entity exists anywhere, preserve legacy 3-phase fallback when night_setback_c > 0
+        any_external = any(scheduler_cards_by_zone.values()) or bool(ha_sched_entities)
+        any_legacy_sb = any(z.night_setback_c > 0.0 for z in zones)
+        if (
+            not any_external
+            and any_legacy_sb
+            and all(self.zone_preset_modes.get(z.id, PRESET_COMFORT) == PRESET_COMFORT for z in zones)
+        ):
+            return None
+
+        # 3. Build per-zone horizon column, then transpose to [step][zone]
+        per_zone_steps: list[list[ZoneScheduleStep]] = []
+        for z in zones:
+            comfort_c = self.zone_targets_heat.get(z.id, z.target_heat_c)
+            eco_c = self.zone_eco_targets_heat.get(z.id, round(max(15.0, comfort_c - z.night_setback_c), 1))
+
+            eval_fn = None
+            sc_list = scheduler_cards_by_zone.get(z.id) or []
+            if sc_list:
+                eval_fn = make_scheduler_card_evaluator(sc_list, comfort_c, eco_c)
+                if self.night_setback_enabled:
+                    _, sched_mode0 = eval_fn(step_dts_local[0])
+                    if self._last_sched_mode.get(z.id) != sched_mode0:
+                        self._last_sched_mode[z.id] = sched_mode0
+                        self.zone_preset_modes[z.id] = sched_mode0
+            else:
+                sched_ent = z.schedule_entity or hub_sched_ent
+                week_blocks = ha_schedules.get(sched_ent) if sched_ent else None
+                if isinstance(week_blocks, dict):
+                    eval_fn = lambda dt_l, wb=week_blocks, cc=comfort_c, ec=eco_c: evaluate_ha_schedule_at(wb, dt_l, cc, ec)
+                    if self.night_setback_enabled:
+                        _, sched_mode0 = eval_fn(step_dts_local[0])
+                        if self._last_sched_mode.get(z.id) != sched_mode0:
+                            self._last_sched_mode[z.id] = sched_mode0
+                            self.zone_preset_modes[z.id] = sched_mode0
+
+            cur_preset = self.zone_preset_modes.get(z.id, PRESET_COMFORT)
+            per_zone_steps.append(
+                build_zone_schedule_horizon(
+                    step_dts_local,
+                    eval_fn,
+                    comfort_c,
+                    eco_c,
+                    cur_preset,
+                    step_minutes=step_min,
+                )
+            )
+
+        return [[per_zone_steps[i][k] for i in range(len(zones))] for k in range(n_steps)]
 
     def _read_str_opt(self, entity_id: str | None) -> str | None:
         if not entity_id:
@@ -689,7 +907,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         pv_forecast_next_hour_w = sum(pv_fc_vals) if pv_fc_vals else None
 
         cool_ent = self._hub_val(CONF_COOLING_ACTIVE_ENTITY)
-        cool_raw = self._read_bool_opt(cool_ent)
+        cool_raw = self._read_cooling_active_opt(cool_ent)
         if cool_raw is not None:
             self._last_cooling_active = cool_raw
             cooling_active = cool_raw
@@ -770,6 +988,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             opt_valves = valve_open
             opt_last_change = self.last_valve_change_ts
 
+        zone_schedule_h = await self._build_zone_schedule_horizon(now_utc)
         decision = self.optimizer.decide(
             self.system_config,
             self.observer,
@@ -788,6 +1007,10 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             brine_trim_offset_k=self._brine_trim_offset_k,
             brine_trim_open_w=self._brine_trim_open_w,
             comp_stopped_ts=self._comp_stopped_ts,
+            zone_schedule_h=zone_schedule_h,
+            adaptive_cold_setback=self.adaptive_cold_setback_enabled,
+            zone_eco_cool=self.zone_eco_targets_cool,
+            zone_presets=self.zone_preset_modes,
         )
 
         if self.shadow_mode:
@@ -912,17 +1135,40 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             self._brine_trim_offset_k = None
             self._brine_trim_open_w = None
 
+    async def async_set_zone_preset_temp(
+        self, zone_id: str, mode: str, preset: str, temp_c: float
+    ) -> None:
+        """Update the Comfort or Eco temperature for heating or cooling."""
+        is_eco = str(preset).lower() == PRESET_ECO
+        if str(mode).lower() == "cool":
+            if is_eco:
+                self.zone_eco_targets_cool[zone_id] = float(temp_c)
+            else:
+                self.zone_targets_cool[zone_id] = float(temp_c)
+        else:
+            if is_eco:
+                self.zone_eco_targets_heat[zone_id] = float(temp_c)
+            else:
+                self.zone_targets_heat[zone_id] = float(temp_c)
+        self._apply_runtime_zone_overrides()
+        await self.async_save_storage()
+        await self.async_request_refresh()
+
+    async def async_set_zone_preset(self, zone_id: str, preset_mode: str) -> None:
+        """Switch a zone's active preset between comfort and eco."""
+        norm = str(preset_mode).lower()
+        if norm not in PRESET_MODES:
+            return
+        self.zone_preset_modes[zone_id] = norm
+        await self.async_save_storage()
+        await self.async_request_refresh()
+
     async def async_set_zone_target(
         self, zone_id: str, temp_c: float, mode: str | None = None
     ) -> None:
         active_mode = mode or self.zone_hvac_modes.get(zone_id, "heat")
-        if active_mode == "cool":
-            self.zone_targets_cool[zone_id] = float(temp_c)
-        else:
-            self.zone_targets_heat[zone_id] = float(temp_c)
-        self._apply_runtime_zone_overrides()
-        await self.async_save_storage()
-        await self.async_request_refresh()
+        active_preset = self.zone_preset_modes.get(zone_id, PRESET_COMFORT)
+        await self.async_set_zone_preset_temp(zone_id, active_mode, active_preset, temp_c)
 
     async def async_set_zone_hvac_mode(self, zone_id: str, hvac_mode: str) -> None:
         self.zone_hvac_modes[zone_id] = str(hvac_mode)

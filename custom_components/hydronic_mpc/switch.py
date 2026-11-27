@@ -32,7 +32,13 @@ async def async_setup_entry(
                 coordinator,
                 entry,
                 "night_setback_enabled",
-                "Night Setback & PV Schedule",
+                "Schedule & PV Optimization",
+            ),
+            HubControlSwitch(
+                coordinator,
+                entry,
+                "adaptive_cold_setback_enabled",
+                "Adaptive Cold-Weather Setback",
             ),
         ]
     )

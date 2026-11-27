@@ -142,6 +142,9 @@ class ZoneConfig:
     pv_precharge_max_c: float = 0.35
     envelope_loss_factor: float = 1.0
     hvac_mode: str = "heat"  # "heat" | "cool" | "off"
+    schedule_entity: str | None = None
+    eco_heat_c: float | None = None
+    eco_cool_c: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -173,6 +176,9 @@ class ZoneConfig:
             pv_precharge_max_c=min(2.0, max(0.0, float(data.get("pv_precharge_max_c", 0.35)))),
             envelope_loss_factor=min(2.5, max(0.5, float(data.get("envelope_loss_factor", 1.0)))),
             hvac_mode=str(data.get("hvac_mode", "heat")),
+            schedule_entity=data.get("schedule_entity") or None,
+            eco_heat_c=float(data["eco_heat_c"]) if data.get("eco_heat_c") is not None else None,
+            eco_cool_c=float(data["eco_cool_c"]) if data.get("eco_cool_c") is not None else None,
         )
 
 

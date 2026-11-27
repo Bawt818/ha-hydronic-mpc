@@ -61,13 +61,13 @@ def test_json_manifests_and_syntax():
     hub_secs = strings["options"]["step"]["hub_settings"]["sections"]
     assert "brine_in_entity" in hub_secs["optional_hp_sensors"]["data"]
     assert "hp_target_temp_entity" in hub_secs["optional_hp_sensors"]["data"]
-    assert "envelope_loss_factor" in strings["options"]["step"]["zone_edit_form"]["sections"]["thermal_hydraulic"]["data"]
-    assert "evening_start_hour" in strings["options"]["step"]["schedule_pv"]["data"]
+    assert "schedule_entity" in strings["options"]["step"]["zone_edit_form"]["sections"]["schedule_cooling_pv"]["data"]
+    assert "schedule_entity" in strings["options"]["step"]["schedule_pv"]["data"]
     assert "pv_power_entity" in strings["options"]["step"]["schedule_pv"]["sections"]["pv_settings"]["data"]
     assert "floor_type" in strings["selector"]
     assert "gain_type" in strings["selector"]
     assert "glazing_preset" in strings["selector"]
-    for err_key in ("invalid_dhw_window", "invalid_azimuth_range", "invalid_schedule_order", "same_coupling_zones"):
+    for err_key in ("invalid_dhw_window", "invalid_azimuth_range", "same_coupling_zones"):
         assert err_key in strings["options"]["error"]
     assert "data_description" in strings["config"]["step"]["user"]
     assert "luxtronik" not in (COMP_DIR / "strings.json").read_text().lower().replace("luxtronik_", "")
@@ -109,6 +109,7 @@ def _install_ha_mocks(monkeypatch_states: dict[str, tuple[str, dict]]):
     ha_ce = types.ModuleType("homeassistant.config_entries")
     ha_comp = types.ModuleType("homeassistant.components")
     ha_comp_climate = types.ModuleType("homeassistant.components.climate")
+    ha_comp_number = types.ModuleType("homeassistant.components.number")
     ha_comp_sensor = types.ModuleType("homeassistant.components.sensor")
     ha_comp_binary = types.ModuleType("homeassistant.components.binary_sensor")
     ha_comp_switch = types.ModuleType("homeassistant.components.switch")
@@ -118,6 +119,7 @@ def _install_ha_mocks(monkeypatch_states: dict[str, tuple[str, dict]]):
     ha_def = types.ModuleType("homeassistant.data_entry_flow")
     ha_helpers = types.ModuleType("homeassistant.helpers")
     ha_dr = types.ModuleType("homeassistant.helpers.device_registry")
+    ha_er = types.ModuleType("homeassistant.helpers.entity_registry")
     ha_ep = types.ModuleType("homeassistant.helpers.entity_platform")
     ha_event = types.ModuleType("homeassistant.helpers.event")
     ha_sel = types.ModuleType("homeassistant.helpers.selector")
@@ -148,7 +150,8 @@ def _install_ha_mocks(monkeypatch_states: dict[str, tuple[str, dict]]):
             self.value = val
 
     class StateObj:
-        def __init__(self, state, attributes=None):
+        def __init__(self, state, attributes=None, entity_id=None):
+            self.entity_id = entity_id or ""
             self.state = state
             self.attributes = attributes or {}
 
@@ -160,7 +163,14 @@ def _install_ha_mocks(monkeypatch_states: dict[str, tuple[str, dict]]):
             if eid not in self._m:
                 return None
             st, attrs = self._m[eid]
-            return StateObj(st, attrs)
+            return StateObj(st, attrs, entity_id=eid)
+
+        def async_all(self, domain=None):
+            out = []
+            for eid, (st, attrs) in self._m.items():
+                if domain is None or eid.startswith(f"{domain}."):
+                    out.append(StateObj(st, attrs, entity_id=eid))
+            return out
 
     class ServicesRegistry:
         def __init__(self):
@@ -261,14 +271,22 @@ def _install_ha_mocks(monkeypatch_states: dict[str, tuple[str, dict]]):
     ha_dr.DeviceInfo = DeviceInfo
     ha_dr.async_get = _dr_async_get
 
+    ha_er.async_get = lambda hass: types.SimpleNamespace(
+        async_get_entity_id=lambda domain, platform, unique_id: None
+    )
+
     ha_comp_climate.ClimateEntity = type("ClimateEntity", (), {})
     ha_comp_climate.ClimateEntityFeature = types.SimpleNamespace(
-        TARGET_TEMPERATURE=1, TURN_ON=2, TURN_OFF=4
+        TARGET_TEMPERATURE=1, PRESET_MODE=16, TURN_ON=2, TURN_OFF=4
     )
     ha_comp_climate.HVACAction = types.SimpleNamespace(
         OFF="off", IDLE="idle", HEATING="heating", COOLING="cooling"
     )
     ha_comp_climate.HVACMode = types.SimpleNamespace(HEAT="heat", COOL="cool", OFF="off")
+
+    ha_comp_number.NumberDeviceClass = types.SimpleNamespace(TEMPERATURE="temperature")
+    ha_comp_number.NumberEntity = type("NumberEntity", (), {})
+    ha_comp_number.NumberMode = types.SimpleNamespace(BOX="box")
 
     ha_comp_sensor.SensorDeviceClass = types.SimpleNamespace(POWER="power", TEMPERATURE="temperature")
     ha_comp_sensor.SensorEntity = type("SensorEntity", (), {})
@@ -307,6 +325,7 @@ def _install_ha_mocks(monkeypatch_states: dict[str, tuple[str, dict]]):
     ha_core.HomeAssistant = HomeAssistant
     ha_core.callback = lambda fn: fn
     ha_helpers.device_registry = ha_dr
+    ha_helpers.entity_registry = ha_er
     ha_event.async_track_state_change_event = lambda hass, ents, cb: (lambda: None)
     ha_storage.Store = Store
     ha_uc.CoordinatorEntity = CoordinatorEntity
@@ -317,6 +336,7 @@ def _install_ha_mocks(monkeypatch_states: dict[str, tuple[str, dict]]):
         ("homeassistant", ha),
         ("homeassistant.components", ha_comp),
         ("homeassistant.components.climate", ha_comp_climate),
+        ("homeassistant.components.number", ha_comp_number),
         ("homeassistant.components.sensor", ha_comp_sensor),
         ("homeassistant.components.binary_sensor", ha_comp_binary),
         ("homeassistant.components.switch", ha_comp_switch),
@@ -327,6 +347,7 @@ def _install_ha_mocks(monkeypatch_states: dict[str, tuple[str, dict]]):
         ("homeassistant.data_entry_flow", ha_def),
         ("homeassistant.helpers", ha_helpers),
         ("homeassistant.helpers.device_registry", ha_dr),
+        ("homeassistant.helpers.entity_registry", ha_er),
         ("homeassistant.helpers.entity_platform", ha_ep),
         ("homeassistant.helpers.event", ha_event),
         ("homeassistant.helpers.selector", ha_sel),
@@ -1486,24 +1507,11 @@ def test_refactored_config_and_options_flow():
         assert c_edited["data"]["couplings"][0]["conductance_wk"] == 25.0
         entry.options = c_edited["data"]
 
-        # 6. Schedule & PV: TimeSelector conversion, co-located PV entities, order validation
+        # 6. Schedule & PV: optional HA schedule entity + co-located PV settings
         opt_spv = _make_opt_flow()
-        spv_err = await opt_spv.async_step_schedule_pv(
-            {
-                "morning_end_hour": "18:00:00",
-                "evening_start_hour": "17:30:00",
-                "night_start_hour": "00:00:00",
-                "solar_morning_forgiveness_c": 0.25,
-                "pv_settings": {},
-            }
-        )
-        assert spv_err["errors"] == {"base": "invalid_schedule_order"}
-
         spv_ok = await opt_spv.async_step_schedule_pv(
             {
-                "morning_end_hour": "09:00:00",
-                "evening_start_hour": "17:30:00",
-                "night_start_hour": "00:00:00",
+                "schedule_entity": "schedule.house_heating",
                 "solar_morning_forgiveness_c": 0.20,
                 "pv_settings": {
                     "pv_power_entity": "sensor.pv_now",
@@ -1513,8 +1521,7 @@ def test_refactored_config_and_options_flow():
                 },
             }
         )
-        assert spv_ok["data"]["tuning"]["night_start_hour"] == 24.0
-        assert spv_ok["data"]["tuning"]["evening_start_hour"] == 17.5
+        assert spv_ok["data"]["hub"]["schedule_entity"] == "schedule.house_heating"
         assert spv_ok["data"]["hub"]["pv_power_entity"] == "sensor.pv_now"
         entry.options = spv_ok["data"]
 
@@ -1569,6 +1576,124 @@ def test_refactored_config_and_options_flow():
         assert t_err["errors"] == {"base": "invalid_dhw_window"}
 
     asyncio.run(_run())
+
+
+def test_phase2_presets_numbers_cooling_and_scheduler_card():
+    states_map = {
+        "binary_sensor.comp": ("off", {}),
+        "sensor.hp_status": ("no_request", {}),
+        "sensor.t_out": ("1.0", {}),
+        "sensor.t_liv": ("21.4", {}),
+        "switch.liv_1": ("off", {}),
+        "switch.hp_cooling_mode": ("off", {}),
+        "climate.hp_cooling": ("off", {}),
+        "switch.schedule_living": (
+            "on",
+            {
+                "weekdays": ["daily"],
+                "timeslots": ["00:00:00 - 00:00:00"],
+                "actions": [{"service": "climate.set_preset_mode", "data": {"preset_mode": "eco"}}],
+                "entities": ["climate.hydronic_coupled_mpc_living"],
+            },
+        ),
+    }
+
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        number_mod = importlib.import_module("custom_components.hydronic_mpc.number")
+        climate_mod = importlib.import_module("custom_components.hydronic_mpc.climate")
+        switch_mod = importlib.import_module("custom_components.hydronic_mpc.switch")
+
+        hass = HomeAssistant(states_map)
+        # 1. Without cooling_active_entity -> only heat Comfort & Eco number entities
+        entry_no_cool = ConfigEntry(
+            "entry_p2_heat",
+            {
+                "hub_name": "P2 Hub",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "outdoor_temp_entity": "sensor.t_out",
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.t_liv",
+                        "valve_entities": ["switch.liv_1"],
+                        "hydraulic_weight": 6.0,
+                        "target_heat_c": 22.5,
+                        "eco_heat_c": 21.0,
+                    }
+                ],
+            },
+        )
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry_no_cool)
+        coord.night_setback_enabled = True
+        await coord.async_config_entry_first_refresh()
+        entry_no_cool.runtime_data = coord
+
+        nums_heat_only = []
+        await number_mod.async_setup_entry(hass, entry_no_cool, nums_heat_only.extend)
+        assert [n._attr_name for n in nums_heat_only] == [
+            "Comfort Heating Temperature",
+            "Eco Heating Temperature",
+        ]
+
+        # 2. Switch climate preset to Eco, update slider -> edits Eco number without altering Comfort!
+        clims = []
+        await climate_mod.async_setup_entry(hass, entry_no_cool, clims.extend)
+        clim = clims[0]
+        assert clim.preset_mode == "eco"  # auto-synced from active switch.schedule_living!
+        await clim.async_set_temperature(temperature=20.8)
+        assert coord.zone_eco_targets_heat["living"] == 20.8
+        assert coord.zone_targets_heat["living"] == 22.5
+        assert nums_heat_only[0].native_value == 22.5
+        assert nums_heat_only[1].native_value == 20.8
+
+        # Editing Comfort number while in Eco keeps active target at Eco
+        await nums_heat_only[0].async_set_native_value(23.0)
+        assert coord.zone_targets_heat["living"] == 23.0
+        assert clim.native_target_temperature == 20.8
+
+        # 3. Hub switch exposes Adaptive Cold-Weather Setback
+        switches = []
+        await switch_mod.async_setup_entry(hass, entry_no_cool, switches.extend)
+        sw_names = [s._attr_name for s in switches]
+        assert "Adaptive Cold-Weather Setback" in sw_names
+        assert "Schedule & PV Optimization" in sw_names
+
+        # 4. With switch/climate cooling_active_entity -> creates cooling number entities & detects active state
+        entry_cool = ConfigEntry(
+            "entry_p2_cool",
+            {
+                "hub_name": "P2 Cool Hub",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "outdoor_temp_entity": "sensor.t_out",
+                "cooling_active_entity": "climate.hp_cooling",
+                "zones": entry_no_cool.data["zones"],
+            },
+        )
+        coord_c = coord_mod.HydronicMPCCoordinator(hass, entry_cool)
+        entry_cool.runtime_data = coord_c
+        assert coord_c._read_cooling_active_opt("switch.hp_cooling_mode") is False
+        states_map["switch.hp_cooling_mode"] = ("on", {})
+        assert coord_c._read_cooling_active_opt("switch.hp_cooling_mode") is True
+        states_map["climate.hp_cooling"] = ("cool", {"hvac_action": "cooling"})
+        assert coord_c._read_cooling_active_opt("climate.hp_cooling") is True
+
+        nums_with_cool = []
+        await number_mod.async_setup_entry(hass, entry_cool, nums_with_cool.extend)
+        assert len(nums_with_cool) == 4
+        assert [n._attr_name for n in nums_with_cool] == [
+            "Comfort Heating Temperature",
+            "Eco Heating Temperature",
+            "Comfort Cooling Temperature",
+            "Eco Cooling Temperature",
+        ]
+
+    asyncio.run(_run())
+
 
 
 
