@@ -183,7 +183,7 @@ class HubDiagnosticSensor(CoordinatorEntity[HydronicMPCCoordinator], SensorEntit
             self._attr_state_class = None
             self._attr_entity_category = EntityCategory.DIAGNOSTIC
         else:
-            self._attr_name = "Luxtronik Writes Last 24h"
+            self._attr_name = "Heat Pump Curve Writes Last 24h"
 
     @property
     def native_value(self) -> float | int | str | None:

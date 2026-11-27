@@ -1,54 +1,152 @@
 {
+  "selector": {
+    "floor_type": {
+      "options": {
+        "tile": "Tile / Stone",
+        "mixed": "Mixed (Tile & Wood)",
+        "hardwood": "Hardwood / Laminate",
+        "carpet": "Carpet / Heavy Rugs"
+      }
+    },
+    "gain_type": {
+      "options": {
+        "power_sensor": "Live Power Sensor (W)",
+        "state_step": "Fixed Watts When Active"
+      }
+    },
+    "glazing_preset": {
+      "options": {
+        "double": "Double Glazing (SHGC ~0.60)",
+        "triple": "Triple Glazing (SHGC ~0.50)",
+        "solar_control": "Solar-Control Glazing (SHGC ~0.35)",
+        "custom": "Custom SHGC"
+      }
+    }
+  },
   "config": {
     "step": {
       "user": {
         "title": "Hydronic Coupled MPC Hub",
-        "description": "Configure your heat pump telemetry and weather forecast entity.",
+        "description": "Configure your core heat pump telemetry, outdoor sensor, and hydraulics.",
         "data": {
           "hub_name": "Hub Name",
-          "compressor_entity": "Heat Pump Compressor Binary Sensor",
+          "compressor_entity": "Compressor Binary Sensor",
           "hp_status_entity": "Heat Pump Status Sensor",
-          "hp_heat_output_entity": "Heat Pump Thermal Output Sensor",
-          "flow_in_entity": "Supply (Flow-In) Temperature Sensor",
-          "flow_out_entity": "Return (Flow-Out) Temperature Sensor",
           "outdoor_temp_entity": "Outdoor Temperature Sensor",
-          "luxtronik_correction_entity": "Luxtronik Target Correction Number (Optional)",
-          "brine_in_entity": "Brine Input / Heat Source Temperature Sensor (Optional)",
-          "hp_target_temp_entity": "Heat Pump Target Return Temperature Sensor (Optional)",
-          "cooling_active_entity": "Passive Cooling Active Entity (Optional)",
           "weather_entity": "Weather Forecast Entity",
-          "cloud_coverage_entity": "Cloud Coverage Sensor Override (%, Optional)",
-          "solar_irradiance_entity": "Solar Irradiance / Pyranometer Sensor Override (W/m², Optional)",
+          "flow_in_entity": "Supply Temperature Sensor",
+          "flow_out_entity": "Return Temperature Sensor",
           "always_on_weight": "Always-On Loops Hydraulic Weight",
-          "nominal_hp_power_w": "Nominal Heat Pump Output (W)"
+          "nominal_hp_power_w": "Nominal Heat Pump Output"
+        },
+        "data_description": {
+          "weather_entity": "Used for hourly temperature and cloud forecasts across the MPC horizon.",
+          "flow_in_entity": "Optional supply water temperature sensor.",
+          "flow_out_entity": "Optional return water temperature sensor.",
+          "always_on_weight": "Total hydraulic weight of unvalved loops (bathrooms, hallways, towel warmers).",
+          "nominal_hp_power_w": "Rated thermal heating capacity of your heat pump in Watts."
+        },
+        "sections": {
+          "optional_hp_sensors": {
+            "name": "Optional Heat Pump Sensors",
+            "description": "Additional heat pump telemetry for brine monitoring, DHW alignment, and cooling.",
+            "data": {
+              "hp_heat_output_entity": "Thermal Output Sensor",
+              "brine_in_entity": "Brine / Source Input Temperature",
+              "hp_target_temp_entity": "Heat Pump Target Return Temperature",
+              "cooling_active_entity": "Passive Cooling Active Entity"
+            },
+            "data_description": {
+              "hp_heat_output_entity": "Live thermal power output sensor (W or kW).",
+              "brine_in_entity": "Ground-source brine input sensor used to detect long-cycle brine temperature drops.",
+              "hp_target_temp_entity": "Readback of the heat pump controller's target return temperature.",
+              "cooling_active_entity": "Binary sensor or mode sensor indicating active passive cooling."
+            }
+          },
+          "weather_overrides": {
+            "name": "Weather & Solar Overrides",
+            "description": "Optional local sensors overriding the weather entity's cloud/irradiance estimates.",
+            "data": {
+              "cloud_coverage_entity": "Cloud Coverage Sensor",
+              "solar_irradiance_entity": "Solar Irradiance / Pyranometer Sensor"
+            },
+            "data_description": {
+              "cloud_coverage_entity": "Current cloud cover percentage (0–100%).",
+              "solar_irradiance_entity": "Measured horizontal solar irradiance (W/m²)."
+            }
+          },
+          "hp_curve_control": {
+            "name": "Heat Pump Curve / Target Offset Control",
+            "description": "Optional writable number entity allowing bounded curve nudges.",
+            "data": {
+              "luxtronik_correction_entity": "Heat Pump Curve / Target Offset Entity"
+            },
+            "data_description": {
+              "luxtronik_correction_entity": "Writable number entity (e.g., weather curve parallel shift in K)."
+            }
+          }
         }
       },
       "add_zone": {
         "title": "Add Controlled Zone",
-        "description": "Configure a controlled UFH zone, its sensors, and its actuator relays.",
+        "description": "Configure a controlled UFH zone, its sensors, floor construction, and actuator relays.",
         "data": {
           "name": "Zone Name",
           "temp_entity": "Room Temperature Sensor",
-          "humidity_entity": "Room Humidity Sensor (Optional)",
           "valve_entities": "Actuator Relay Switches",
-          "normally_closed": "Normally Closed (ON = Open)",
+          "floor_area_m2": "Floor Area",
+          "floor_type": "Floor Finish",
           "hydraulic_weight": "Hydraulic Loop Weight",
-          "pass_through_weight": "Pass-Through Pipe Weight (e.g. pipes under floor)",
-          "floor_area_m2": "Floor Area (m²)",
-          "floor_type": "Floor Finish (tile / mixed / hardwood / carpet)",
-          "covered_floor_pct": "Floor Covered by Rugs/Beds (%)",
-          "envelope_loss_factor": "Envelope Heat-Loss Multiplier (1.0 = normal, >1 = high loss / attic)",
-          "target_heat_c": "Default Heating Target (°C)",
-          "target_cool_c": "Default Cooling Target (°C)",
-          "cooling_priority_offset_c": "Cooling Priority Offset (°C)",
-          "night_setback_c": "Allowed Night Setback (°C, 0 = hold 24h)",
-          "pv_precharge_max_c": "Max PV Pre-Charge Overheat Cap (°C, 0 = off)",
           "add_another": "Add another zone after saving"
+        },
+        "data_description": {
+          "hydraulic_weight": "Relative flow weight (typically loop count or total loop length / 100 m).",
+          "floor_type": "Used to estimate slab-to-air heat transfer and operative temperature weighting."
+        },
+        "sections": {
+          "thermal_hydraulic": {
+            "name": "Thermal & Hydraulic Fine-Tuning",
+            "description": "Adjust valve polarity, pass-through pipes, rugs/furniture coverage, and heat loss.",
+            "data": {
+              "normally_closed": "Normally Closed Actuators",
+              "pass_through_weight": "Pass-Through Pipe Weight",
+              "covered_floor_pct": "Floor Covered by Rugs / Furniture",
+              "envelope_loss_factor": "Envelope Heat-Loss Multiplier"
+            },
+            "data_description": {
+              "normally_closed": "Enable if ON means the valve is open (NC thermal actuators).",
+              "pass_through_weight": "Residual heating weight from pipes crossing this zone on their way to other rooms.",
+              "covered_floor_pct": "Percentage of heated floor covered by thick rugs, beds, or low-clearance furniture.",
+              "envelope_loss_factor": "1.0 = typical room; >1.0 for corner/attic/high-glass rooms; <1.0 for sheltered interior rooms."
+            }
+          },
+          "schedule_cooling_pv": {
+            "name": "Schedule, Cooling & PV",
+            "description": "Per-zone humidity sensor, night setback depth, cooling priority, and PV pre-charge headroom.",
+            "data": {
+              "humidity_entity": "Room Humidity Sensor",
+              "cooling_priority_offset_c": "Cooling Priority Offset",
+              "night_setback_c": "Night / Off-Schedule Setback",
+              "pv_precharge_max_c": "Max PV Pre-Charge Overheat"
+            },
+            "data_description": {
+              "humidity_entity": "Used for thermal comfort weighting and passive cooling dew-point protection.",
+              "cooling_priority_offset_c": "Bias cooling flow toward (+) or away from (-) this room.",
+              "night_setback_c": "Allowed temperature drop during off-schedule / night hours (0 = hold constant target).",
+              "pv_precharge_max_c": "Maximum extra degrees above target allowed when storing surplus PV solar electricity."
+            }
+          }
         }
       }
     }
   },
   "options": {
+    "error": {
+      "invalid_dhw_window": "Post-DHW start delay must be strictly less than window end time.",
+      "invalid_azimuth_range": "Unobstructed azimuth min must be strictly less than azimuth max.",
+      "invalid_schedule_order": "Times must follow Morning < Evening < Night (00:00 counts as end of day).",
+      "same_coupling_zones": "Zone A and Zone B must be different rooms."
+    },
     "step": {
       "init": {
         "title": "Hydronic Coupled MPC Options",
@@ -57,32 +155,66 @@
           "manage_windows": "Manage Windows & Shutters",
           "manage_gains": "Manage Internal Heat Gains",
           "manage_couplings": "Manage Inter-Room Couplings",
-          "hub_settings": "Hub & Weather Entities",
-          "schedule_pv": "Night Setback & PV Schedule",
+          "hub_settings": "Hub & Heat Pump Entities",
+          "schedule_pv": "Schedule & PV Self-Consumption",
           "tuning": "Optimizer & Safety Tuning"
         }
       },
       "hub_settings": {
-        "title": "Hub & Weather Entities",
-        "description": "Update heat pump, outdoor, weather, solar/cloud overrides, and PV telemetry.",
+        "title": "Hub & Heat Pump Entities",
+        "description": "Update heat pump sensors, weather source, overrides, and optional curve control.",
         "data": {
           "hub_name": "Hub Name",
-          "compressor_entity": "Heat Pump Compressor Binary Sensor",
+          "compressor_entity": "Compressor Binary Sensor",
           "hp_status_entity": "Heat Pump Status Sensor",
-          "hp_heat_output_entity": "Heat Pump Thermal Output Sensor",
-          "flow_in_entity": "Supply (Flow-In) Temperature Sensor",
-          "flow_out_entity": "Return (Flow-Out) Temperature Sensor",
           "outdoor_temp_entity": "Outdoor Temperature Sensor",
-          "luxtronik_correction_entity": "Luxtronik Target Correction Number (Optional)",
-          "brine_in_entity": "Brine Input / Heat Source Temperature Sensor (Optional)",
-          "hp_target_temp_entity": "Heat Pump Target Return Temperature Sensor (Optional)",
-          "cooling_active_entity": "Passive Cooling Active Entity (Optional)",
           "weather_entity": "Weather Forecast Entity",
-          "cloud_coverage_entity": "Cloud Coverage Sensor Override (%, Optional)",
-          "solar_irradiance_entity": "Solar Irradiance / Pyranometer Sensor Override (W/m², Optional)",
-          "pv_power_entity": "Live Total PV Production Sensor (W/kW, Optional)",
-          "grid_export_entity": "Net Grid Export Power Sensor (W/kW, positive = exporting, Optional)",
-          "pv_forecast_entities": "PV Next-Hour Forecast Sensors (W/kWh, multi-select Optional)"
+          "flow_in_entity": "Supply Temperature Sensor",
+          "flow_out_entity": "Return Temperature Sensor"
+        },
+        "data_description": {
+          "hub_name": "Also updates the integration entry title.",
+          "weather_entity": "Used for hourly temperature and cloud forecasts across the MPC horizon."
+        },
+        "sections": {
+          "optional_hp_sensors": {
+            "name": "Optional Heat Pump Sensors",
+            "description": "Additional heat pump telemetry for brine monitoring, DHW alignment, and cooling.",
+            "data": {
+              "hp_heat_output_entity": "Thermal Output Sensor",
+              "brine_in_entity": "Brine / Source Input Temperature",
+              "hp_target_temp_entity": "Heat Pump Target Return Temperature",
+              "cooling_active_entity": "Passive Cooling Active Entity"
+            },
+            "data_description": {
+              "hp_heat_output_entity": "Live thermal power output sensor (W or kW).",
+              "brine_in_entity": "Ground-source brine input sensor used to detect long-cycle brine drops.",
+              "hp_target_temp_entity": "Readback of the heat pump controller's target return temperature.",
+              "cooling_active_entity": "Binary sensor or mode sensor indicating active passive cooling."
+            }
+          },
+          "weather_overrides": {
+            "name": "Weather & Solar Overrides",
+            "description": "Optional local sensors overriding the weather entity's cloud/irradiance estimates.",
+            "data": {
+              "cloud_coverage_entity": "Cloud Coverage Sensor",
+              "solar_irradiance_entity": "Solar Irradiance / Pyranometer Sensor"
+            },
+            "data_description": {
+              "cloud_coverage_entity": "Current cloud cover percentage (0–100%).",
+              "solar_irradiance_entity": "Measured horizontal solar irradiance (W/m²)."
+            }
+          },
+          "hp_curve_control": {
+            "name": "Heat Pump Curve / Target Offset Control",
+            "description": "Optional writable number entity allowing bounded curve nudges.",
+            "data": {
+              "luxtronik_correction_entity": "Heat Pump Curve / Target Offset Entity"
+            },
+            "data_description": {
+              "luxtronik_correction_entity": "Writable number entity (e.g., weather curve parallel shift in K)."
+            }
+          }
         }
       },
       "manage_zones": {
@@ -96,23 +228,53 @@
       },
       "zone_add": {
         "title": "Add Zone",
+        "description": "Add a controlled UFH zone. Use 'Add another' to batch multiple rooms before reloading.",
         "data": {
           "name": "Zone Name",
           "temp_entity": "Room Temperature Sensor",
-          "humidity_entity": "Room Humidity Sensor (Optional)",
           "valve_entities": "Actuator Relay Switches",
-          "normally_closed": "Normally Closed (ON = Open)",
+          "floor_area_m2": "Floor Area",
+          "floor_type": "Floor Finish",
           "hydraulic_weight": "Hydraulic Loop Weight",
-          "pass_through_weight": "Pass-Through Pipe Weight",
-          "floor_area_m2": "Floor Area (m²)",
-          "floor_type": "Floor Finish (tile / mixed / hardwood / carpet)",
-          "covered_floor_pct": "Floor Covered by Rugs/Beds (%)",
-          "envelope_loss_factor": "Envelope Heat-Loss Multiplier (1.0 = normal, >1 = high loss / attic)",
-          "target_heat_c": "Default Heating Target (°C)",
-          "target_cool_c": "Default Cooling Target (°C)",
-          "cooling_priority_offset_c": "Cooling Priority Offset (°C)",
-          "night_setback_c": "Allowed Night Setback (°C, 0 = hold 24h)",
-          "pv_precharge_max_c": "Max PV Pre-Charge Overheat Cap (°C, 0 = off)"
+          "add_another": "Add another zone after saving"
+        },
+        "data_description": {
+          "hydraulic_weight": "Relative flow weight (typically loop count or total loop length / 100 m).",
+          "floor_type": "Target temperatures can be adjusted after setup using the zone Climate entity."
+        },
+        "sections": {
+          "thermal_hydraulic": {
+            "name": "Thermal & Hydraulic Fine-Tuning",
+            "description": "Adjust valve polarity, pass-through pipes, rugs/furniture coverage, and heat loss.",
+            "data": {
+              "normally_closed": "Normally Closed Actuators",
+              "pass_through_weight": "Pass-Through Pipe Weight",
+              "covered_floor_pct": "Floor Covered by Rugs / Furniture",
+              "envelope_loss_factor": "Envelope Heat-Loss Multiplier"
+            },
+            "data_description": {
+              "normally_closed": "Enable if ON means the valve is open (NC thermal actuators).",
+              "pass_through_weight": "Residual heating weight from pipes crossing this zone on their way to other rooms.",
+              "covered_floor_pct": "Percentage of heated floor covered by thick rugs, beds, or low-clearance furniture.",
+              "envelope_loss_factor": "1.0 = typical room; >1.0 for corner/attic/high-glass rooms; <1.0 for sheltered interior rooms."
+            }
+          },
+          "schedule_cooling_pv": {
+            "name": "Schedule, Cooling & PV",
+            "description": "Per-zone humidity sensor, night setback depth, cooling priority, and PV pre-charge headroom.",
+            "data": {
+              "humidity_entity": "Room Humidity Sensor",
+              "cooling_priority_offset_c": "Cooling Priority Offset",
+              "night_setback_c": "Night / Off-Schedule Setback",
+              "pv_precharge_max_c": "Max PV Pre-Charge Overheat"
+            },
+            "data_description": {
+              "humidity_entity": "Used for thermal comfort weighting and passive cooling dew-point protection.",
+              "cooling_priority_offset_c": "Bias cooling flow toward (+) or away from (-) this room.",
+              "night_setback_c": "Allowed temperature drop during off-schedule / night hours (0 = hold constant target).",
+              "pv_precharge_max_c": "Maximum extra degrees above target allowed when storing surplus PV solar electricity."
+            }
+          }
         }
       },
       "zone_edit": {
@@ -126,20 +288,48 @@
         "data": {
           "name": "Zone Name",
           "temp_entity": "Room Temperature Sensor",
-          "humidity_entity": "Room Humidity Sensor (Optional)",
           "valve_entities": "Actuator Relay Switches",
-          "normally_closed": "Normally Closed (ON = Open)",
-          "hydraulic_weight": "Hydraulic Loop Weight",
-          "pass_through_weight": "Pass-Through Pipe Weight",
-          "floor_area_m2": "Floor Area (m²)",
-          "floor_type": "Floor Finish (tile / mixed / hardwood / carpet)",
-          "covered_floor_pct": "Floor Covered by Rugs/Beds (%)",
-          "envelope_loss_factor": "Envelope Heat-Loss Multiplier (1.0 = normal, >1 = high loss / attic)",
-          "target_heat_c": "Default Heating Target (°C)",
-          "target_cool_c": "Default Cooling Target (°C)",
-          "cooling_priority_offset_c": "Cooling Priority Offset (°C)",
-          "night_setback_c": "Allowed Night Setback (°C, 0 = hold 24h)",
-          "pv_precharge_max_c": "Max PV Pre-Charge Overheat Cap (°C, 0 = off)"
+          "floor_area_m2": "Floor Area",
+          "floor_type": "Floor Finish",
+          "hydraulic_weight": "Hydraulic Loop Weight"
+        },
+        "data_description": {
+          "hydraulic_weight": "Relative flow weight (typically loop count or total loop length / 100 m).",
+          "floor_type": "Target temperatures are controlled via the zone Climate entity and preserved on edit."
+        },
+        "sections": {
+          "thermal_hydraulic": {
+            "name": "Thermal & Hydraulic Fine-Tuning",
+            "description": "Adjust valve polarity, pass-through pipes, rugs/furniture coverage, and heat loss.",
+            "data": {
+              "normally_closed": "Normally Closed Actuators",
+              "pass_through_weight": "Pass-Through Pipe Weight",
+              "covered_floor_pct": "Floor Covered by Rugs / Furniture",
+              "envelope_loss_factor": "Envelope Heat-Loss Multiplier"
+            },
+            "data_description": {
+              "normally_closed": "Enable if ON means the valve is open (NC thermal actuators).",
+              "pass_through_weight": "Residual heating weight from pipes crossing this zone on their way to other rooms.",
+              "covered_floor_pct": "Percentage of heated floor covered by thick rugs, beds, or low-clearance furniture.",
+              "envelope_loss_factor": "1.0 = typical room; >1.0 for corner/attic/high-glass rooms; <1.0 for sheltered interior rooms."
+            }
+          },
+          "schedule_cooling_pv": {
+            "name": "Schedule, Cooling & PV",
+            "description": "Per-zone humidity sensor, night setback depth, cooling priority, and PV pre-charge headroom.",
+            "data": {
+              "humidity_entity": "Room Humidity Sensor",
+              "cooling_priority_offset_c": "Cooling Priority Offset",
+              "night_setback_c": "Night / Off-Schedule Setback",
+              "pv_precharge_max_c": "Max PV Pre-Charge Overheat"
+            },
+            "data_description": {
+              "humidity_entity": "Used for thermal comfort weighting and passive cooling dew-point protection.",
+              "cooling_priority_offset_c": "Bias cooling flow toward (+) or away from (-) this room.",
+              "night_setback_c": "Allowed temperature drop during off-schedule / night hours (0 = hold constant target).",
+              "pv_precharge_max_c": "Maximum extra degrees above target allowed when storing surplus PV solar electricity."
+            }
+          }
         }
       },
       "zone_remove": {
@@ -162,18 +352,50 @@
         "data": {
           "name": "Window Name",
           "zone_id": "Zone",
-          "height_cm": "Height (cm)",
-          "width_cm": "Width (cm)",
-          "azimuth_deg": "Azimuth (°; 0=N, 90=E, 180=S, 270=W)",
-          "tilt_deg": "Tilt (°; 90=Vertical, 35=Roof)",
-          "shgc": "Solar Heat Gain Coefficient (SHGC)",
-          "shading_factor": "Fixed Shading Factor (0-1)",
-          "overhang_cutoff_deg": "Overhang Sun Elevation Cutoff (°, 90 = none)",
-          "azimuth_min_deg": "Unobstructed Sun Azimuth Min (°, 0 = none)",
-          "azimuth_max_deg": "Unobstructed Sun Azimuth Max (°, 360 = none)",
-          "shutter_entity": "Shutter Cover Entity (Optional)",
-          "shutter_attenuation": "Shutter Solar Attenuation (0-1)",
-          "daytime_expected_closure": "Daytime Expected Closure (0-1)"
+          "width_cm": "Width",
+          "height_cm": "Height",
+          "azimuth_deg": "Compass Azimuth",
+          "tilt_deg": "Glass Tilt",
+          "add_another": "Add another window after saving"
+        },
+        "data_description": {
+          "azimuth_deg": "0° = North, 90° = East, 180° = South, 270° = West.",
+          "tilt_deg": "90° = vertical wall window; ~35° = sloped roof/attic window."
+        },
+        "sections": {
+          "glazing_shading": {
+            "name": "Glazing & Shading",
+            "description": "Solar heat gain coefficient, external shading, roof overhangs, and side-wall cutoffs.",
+            "data": {
+              "glazing_preset": "Glazing Preset",
+              "shgc": "Solar Heat Gain Coefficient (SHGC)",
+              "shading_factor": "Fixed Shading Factor",
+              "overhang_cutoff_deg": "Overhang Sun Elevation Cutoff",
+              "azimuth_min_deg": "Unobstructed Sun Azimuth Min",
+              "azimuth_max_deg": "Unobstructed Sun Azimuth Max"
+            },
+            "data_description": {
+              "glazing_preset": "Quick preset applied when SHGC is left at default.",
+              "shgc": "Fraction of incident solar radiation transmitted (0.1–0.9).",
+              "shading_factor": "Permanent shading multiplier (1.0 = unshaded).",
+              "overhang_cutoff_deg": "Sun elevation above which eaves/balcony block direct beam (90° = none).",
+              "azimuth_min_deg": "Clockwise azimuth where neighbor/wall shadow clears (0° = none).",
+              "azimuth_max_deg": "Clockwise azimuth where neighbor/wall shadow begins (360° = none)."
+            }
+          },
+          "shutters": {
+            "name": "Shutters & Blinds",
+            "description": "Optional motorized cover entity and assumed daytime closure.",
+            "data": {
+              "shutter_entity": "Shutter Cover Entity",
+              "shutter_attenuation": "Shutter Solar Attenuation",
+              "daytime_expected_closure": "Expected Daytime Closure"
+            },
+            "data_description": {
+              "shutter_attenuation": "Fraction of solar heat blocked when shutter is closed (0–1).",
+              "daytime_expected_closure": "Assumed closure fraction used overnight when forecasting tomorrow's sun."
+            }
+          }
         }
       },
       "window_edit": {
@@ -187,18 +409,49 @@
         "data": {
           "name": "Window Name",
           "zone_id": "Zone",
-          "height_cm": "Height (cm)",
-          "width_cm": "Width (cm)",
-          "azimuth_deg": "Azimuth (°; 0=N, 90=E, 180=S, 270=W)",
-          "tilt_deg": "Tilt (°; 90=Vertical, 35=Roof)",
-          "shgc": "Solar Heat Gain Coefficient (SHGC)",
-          "shading_factor": "Fixed Shading Factor (0-1)",
-          "overhang_cutoff_deg": "Overhang Sun Elevation Cutoff (°, 90 = none)",
-          "azimuth_min_deg": "Unobstructed Sun Azimuth Min (°, 0 = none)",
-          "azimuth_max_deg": "Unobstructed Sun Azimuth Max (°, 360 = none)",
-          "shutter_entity": "Shutter Cover Entity (Optional)",
-          "shutter_attenuation": "Shutter Solar Attenuation (0-1)",
-          "daytime_expected_closure": "Daytime Expected Closure (0-1)"
+          "width_cm": "Width",
+          "height_cm": "Height",
+          "azimuth_deg": "Compass Azimuth",
+          "tilt_deg": "Glass Tilt"
+        },
+        "data_description": {
+          "azimuth_deg": "0° = North, 90° = East, 180° = South, 270° = West.",
+          "tilt_deg": "90° = vertical wall window; ~35° = sloped roof/attic window."
+        },
+        "sections": {
+          "glazing_shading": {
+            "name": "Glazing & Shading",
+            "description": "Solar heat gain coefficient, external shading, roof overhangs, and side-wall cutoffs.",
+            "data": {
+              "glazing_preset": "Glazing Preset",
+              "shgc": "Solar Heat Gain Coefficient (SHGC)",
+              "shading_factor": "Fixed Shading Factor",
+              "overhang_cutoff_deg": "Overhang Sun Elevation Cutoff",
+              "azimuth_min_deg": "Unobstructed Sun Azimuth Min",
+              "azimuth_max_deg": "Unobstructed Sun Azimuth Max"
+            },
+            "data_description": {
+              "glazing_preset": "Changing preset updates SHGC when SHGC was untouched.",
+              "shgc": "Fraction of incident solar radiation transmitted (0.1–0.9).",
+              "shading_factor": "Permanent shading multiplier (1.0 = unshaded).",
+              "overhang_cutoff_deg": "Sun elevation above which eaves/balcony block direct beam (90° = none).",
+              "azimuth_min_deg": "Clockwise azimuth where neighbor/wall shadow clears (0° = none).",
+              "azimuth_max_deg": "Clockwise azimuth where neighbor/wall shadow begins (360° = none)."
+            }
+          },
+          "shutters": {
+            "name": "Shutters & Blinds",
+            "description": "Optional motorized cover entity and assumed daytime closure.",
+            "data": {
+              "shutter_entity": "Shutter Cover Entity",
+              "shutter_attenuation": "Shutter Solar Attenuation",
+              "daytime_expected_closure": "Expected Daytime Closure"
+            },
+            "data_description": {
+              "shutter_attenuation": "Fraction of solar heat blocked when shutter is closed (0–1).",
+              "daytime_expected_closure": "Assumed closure fraction used overnight when forecasting tomorrow's sun."
+            }
+          }
         }
       },
       "window_remove": {
@@ -217,17 +470,40 @@
         }
       },
       "gain_add": {
-        "title": "Add Heat Gain",
+        "title": "Add Heat Gain — Source Type",
+        "description": "Choose whether this heat source reports live Watts or a binary/state step.",
+        "data": {
+          "gain_type": "Heat Source Type"
+        }
+      },
+      "gain_add_details": {
+        "title": "Add Heat Gain — Details",
         "data": {
           "name": "Gain Name",
           "zone_id": "Primary Zone",
-          "entity_id": "Power or State Entity",
-          "gain_type": "Gain Type",
-          "efficiency": "Thermal Efficiency Factor",
-          "fixed_watts": "Fixed Watts (for state_step)",
-          "active_states": "Active States (comma-separated)",
-          "secondary_zone_id": "Secondary Bleed Zone (Optional)",
-          "secondary_fraction": "Secondary Zone Bleed Fraction (0-1)"
+          "entity_id": "Source Entity",
+          "efficiency": "Room Heat Fraction",
+          "fixed_watts": "Heat Output When Active",
+          "active_states": "Active States",
+          "add_another": "Add another internal gain after saving"
+        },
+        "data_description": {
+          "efficiency": "Fraction of power becoming room heat (e.g., 1.0 for PCs, 0.5 for vented appliances).",
+          "fixed_watts": "Estimated heat gain (W) whenever the entity is in an active state.",
+          "active_states": "Comma-separated entity states considered active (e.g., on, home, heating)."
+        },
+        "sections": {
+          "secondary_bleed": {
+            "name": "Secondary Zone Bleed",
+            "description": "Split a fraction of this heat gain into an adjacent zone.",
+            "data": {
+              "secondary_zone_id": "Secondary Bleed Zone",
+              "secondary_fraction": "Secondary Zone Bleed Fraction"
+            },
+            "data_description": {
+              "secondary_fraction": "Fraction (0–1) routed to the secondary zone."
+            }
+          }
         }
       },
       "gain_edit": {
@@ -241,13 +517,28 @@
         "data": {
           "name": "Gain Name",
           "zone_id": "Primary Zone",
-          "entity_id": "Power or State Entity",
-          "gain_type": "Gain Type",
-          "efficiency": "Thermal Efficiency Factor",
-          "fixed_watts": "Fixed Watts (for state_step)",
-          "active_states": "Active States (comma-separated)",
-          "secondary_zone_id": "Secondary Bleed Zone (Optional)",
-          "secondary_fraction": "Secondary Zone Bleed Fraction (0-1)"
+          "entity_id": "Source Entity",
+          "efficiency": "Room Heat Fraction",
+          "fixed_watts": "Heat Output When Active",
+          "active_states": "Active States"
+        },
+        "data_description": {
+          "efficiency": "Fraction of power becoming room heat (e.g., 1.0 for PCs, 0.5 for vented appliances).",
+          "fixed_watts": "Estimated heat gain (W) whenever the entity is in an active state.",
+          "active_states": "Comma-separated entity states considered active (e.g., on, home, heating)."
+        },
+        "sections": {
+          "secondary_bleed": {
+            "name": "Secondary Zone Bleed",
+            "description": "Split a fraction of this heat gain into an adjacent zone.",
+            "data": {
+              "secondary_zone_id": "Secondary Bleed Zone",
+              "secondary_fraction": "Secondary Zone Bleed Fraction"
+            },
+            "data_description": {
+              "secondary_fraction": "Fraction (0–1) routed to the secondary zone."
+            }
+          }
         }
       },
       "gain_remove": {
@@ -260,6 +551,7 @@
         "title": "Manage Inter-Room Couplings",
         "menu_options": {
           "coupling_add": "Add Coupling",
+          "coupling_edit": "Edit Coupling",
           "coupling_remove": "Remove Coupling",
           "init": "Back"
         }
@@ -269,7 +561,28 @@
         "data": {
           "zone_a": "Zone A",
           "zone_b": "Zone B",
-          "conductance_wk": "Thermal Conductance (W/K)"
+          "conductance_wk": "Thermal Conductance",
+          "add_another": "Add another coupling after saving"
+        },
+        "data_description": {
+          "conductance_wk": "Inter-zone heat transfer in W/K (~5–15 closed wall/door, 25–60 open doorway)."
+        }
+      },
+      "coupling_edit": {
+        "title": "Select Coupling to Edit",
+        "data": {
+          "target_id": "Coupling"
+        }
+      },
+      "coupling_edit_form": {
+        "title": "Edit Inter-Room Coupling",
+        "data": {
+          "zone_a": "Zone A",
+          "zone_b": "Zone B",
+          "conductance_wk": "Thermal Conductance"
+        },
+        "data_description": {
+          "conductance_wk": "Inter-zone heat transfer in W/K (~5–15 closed wall/door, 25–60 open doorway)."
         }
       },
       "coupling_remove": {
@@ -279,46 +592,107 @@
         }
       },
       "schedule_pv": {
-        "title": "Night Setback & PV Schedule",
-        "description": "Configure comfort window hours, morning solar tolerance, and PV self-consumption pre-charging.",
+        "title": "Schedule & PV Self-Consumption",
+        "description": "Configure daily comfort hours, morning solar tolerance, and PV telemetry/pre-charging.",
         "data": {
-          "evening_start_hour": "Evening Comfort Start Hour (local, e.g. 17.5 = 17:30)",
-          "night_start_hour": "Night Coast-Down Start Hour (local, e.g. 23.5 = 23:30)",
-          "morning_end_hour": "Morning Transition Hour (local, e.g. 9.0 = 09:00)",
-          "solar_morning_forgiveness_c": "Morning Solar Night-Floor Forgiveness (°C)",
-          "pv_installed_kwp": "Installed PV Array Size for Clear-Sky Horizon Forecast (kWp, 0 = sensor only)",
-          "pv_hp_elec_power_w": "Heat Pump Nominal Electrical Draw (W)",
-          "pv_baseload_w": "Expected House Baseload subtracted from Total PV (W)",
-          "pv_self_consumption_bonus": "Daytime PV Pre-Charge Bonus Weight"
+          "evening_start_hour": "Evening Comfort Start",
+          "night_start_hour": "Night Setback Start",
+          "morning_end_hour": "Morning / Day Transition",
+          "solar_morning_forgiveness_c": "Morning Solar Night-Floor Forgiveness"
+        },
+        "data_description": {
+          "night_start_hour": "00:00 is treated as end of day (24:00).",
+          "solar_morning_forgiveness_c": "Extra cooling tolerance (°C) below night floor before a sunny morning."
+        },
+        "sections": {
+          "pv_settings": {
+            "name": "PV Telemetry & Pre-Charging",
+            "description": "Configure live PV sensors, forecast entities, and surplus pre-charge behavior.",
+            "data": {
+              "pv_power_entity": "Live PV Production Sensor",
+              "grid_export_entity": "Net Grid Export Power Sensor",
+              "pv_forecast_entities": "PV Next-Hour Forecast Sensors",
+              "pv_installed_kwp": "Installed PV Array Size",
+              "pv_hp_elec_power_w": "Heat Pump Nominal Electrical Draw",
+              "pv_baseload_w": "Expected House Baseload",
+              "pv_self_consumption_bonus": "Daytime PV Pre-Charge Bonus Weight"
+            },
+            "data_description": {
+              "grid_export_entity": "Positive when exporting power to the grid.",
+              "pv_installed_kwp": "Used for clear-sky horizon estimation (kWp; 0 = forecast/live sensors only).",
+              "pv_baseload_w": "Subtracted from total PV production when estimating surplus available for the heat pump."
+            }
+          }
         }
       },
       "tuning": {
         "title": "Optimizer & Safety Tuning",
+        "description": "Configure core hydraulics and dwell protection, plus optional hardware features.",
         "data": {
           "always_on_weight": "Always-On Loops Hydraulic Weight",
-          "nominal_hp_power_w": "Nominal Heat Pump Output (W)",
-          "cold_keep_open_bonus": "Cold/Cloudy Keep-Open Bonus",
+          "nominal_hp_power_w": "Nominal Heat Pump Output",
           "min_active_flow_weight": "Minimum Active Controlled Flow Weight",
-          "min_flow_penalty": "Minimum Active Flow Penalty",
-          "min_dwell_minutes": "Minimum Valve Dwell Time (minutes)",
-          "switch_penalty": "Valve Switch Penalty",
-          "mid_cycle_close_penalty": "Mid-Cycle Valve Close Penalty",
-          "mid_cycle_open_penalty": "Mid-Cycle Valve Open Penalty",
-          "dew_point_guard_enabled": "Enable Emergency Dew-Point Valve Shutoff",
-          "dew_point_margin_c": "Cooling Dew-Point Safety Margin (°C)",
-          "max_luxtronik_writes_per_day": "Max Luxtronik Writes per 24h",
-          "luxtronik_cooldown_hours": "Luxtronik Write Cooldown (hours)",
-          "luxtronik_suppress_offset_k": "Luxtronik Overheat Suppress Offset (K, e.g. -0.5)",
-          "luxtronik_boost_offset_k": "Luxtronik Underheat / PV Boost Offset (K, e.g. +0.5)",
-          "brine_cycle_trim_enabled": "Enable Brine-Drop Long-Cycle Curve Trim",
-          "brine_trim_min_minutes": "Brine Trim Min Cycle Age (minutes)",
-          "brine_trim_drop_k": "Brine Drop Trigger Threshold (K)",
-          "brine_trim_max_offset_k": "Brine Trim Curve Offset (K, e.g. -2.0)",
-          "brine_trim_hold_minutes": "Brine Trim Post-Stop Hold Duration (minutes)",
-          "post_dhw_bonus_enabled": "Enable Post-DHW Heating Alignment Bonus",
-          "post_dhw_delay_minutes": "Post-DHW Bonus Start Delay (minutes)",
-          "post_dhw_window_end_minutes": "Post-DHW Bonus End Time (minutes after DHW)",
-          "post_dhw_bonus": "Post-DHW Heating Alignment Bonus Weight"
+          "min_dwell_minutes": "Minimum Valve Dwell Time"
+        },
+        "data_description": {
+          "min_active_flow_weight": "Minimum controlled loop weight before solo-loop short-cycle penalty applies.",
+          "min_dwell_minutes": "Minimum minutes a valve holds its state after switching."
+        },
+        "sections": {
+          "hp_curve_control": {
+            "name": "Heat Pump Curve / Target Offset",
+            "description": "Rate limits and K offsets for bounded heating-curve nudges.",
+            "data": {
+              "max_luxtronik_writes_per_day": "Max Curve Writes per 24h",
+              "luxtronik_cooldown_hours": "Curve Write Cooldown",
+              "luxtronik_suppress_offset_k": "Overheat Suppress Offset",
+              "luxtronik_boost_offset_k": "Underheat / PV Boost Offset"
+            },
+            "data_description": {
+              "luxtronik_suppress_offset_k": "Negative offset applied when rooms are overheating (e.g., -0.5 K).",
+              "luxtronik_boost_offset_k": "Positive offset applied on cold underheat or PV surplus (e.g., +0.5 K)."
+            }
+          },
+          "brine_trim": {
+            "name": "Brine Cycle Trim",
+            "description": "Temporarily trim the curve when a long heating cycle drops source brine temperature.",
+            "data": {
+              "brine_cycle_trim_enabled": "Enable Brine-Drop Long-Cycle Curve Trim",
+              "brine_trim_min_minutes": "Brine Trim Min Cycle Age",
+              "brine_trim_drop_k": "Brine Drop Trigger Threshold",
+              "brine_trim_max_offset_k": "Brine Trim Curve Offset",
+              "brine_trim_hold_minutes": "Post-Stop Hold Duration"
+            }
+          },
+          "post_dhw": {
+            "name": "Post-DHW Heating Alignment",
+            "description": "Gently align heating cycles after domestic hot water runs to reduce restarts.",
+            "data": {
+              "post_dhw_bonus_enabled": "Enable Post-DHW Alignment Bonus",
+              "post_dhw_delay_minutes": "Alignment Window Start Delay",
+              "post_dhw_window_end_minutes": "Alignment Window End",
+              "post_dhw_bonus": "Alignment Bonus Weight"
+            }
+          },
+          "cooling_safety": {
+            "name": "Cooling Safety (Dew-Point Guard)",
+            "description": "Condensation protection during passive cooling.",
+            "data": {
+              "dew_point_guard_enabled": "Enable Emergency Dew-Point Valve Shutoff",
+              "dew_point_margin_c": "Cooling Dew-Point Safety Margin"
+            }
+          },
+          "expert_weights": {
+            "name": "Expert / Cost Weights",
+            "description": "Dimensionless MPC objective penalties and bonuses — leave at defaults unless tuning cycle behavior.",
+            "data": {
+              "cold_keep_open_bonus": "Cold/Cloudy Keep-Open Bonus",
+              "min_flow_penalty": "Minimum Active Flow Penalty",
+              "switch_penalty": "Valve Switch Penalty",
+              "mid_cycle_close_penalty": "Mid-Cycle Valve Close Penalty",
+              "mid_cycle_open_penalty": "Mid-Cycle Valve Open Penalty"
+            }
+          }
         }
       }
     }

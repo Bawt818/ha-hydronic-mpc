@@ -39,25 +39,41 @@ def test_json_manifests_and_syntax():
         "window_remove",
         "manage_gains",
         "gain_add",
+        "gain_add_details",
         "gain_edit",
         "gain_edit_form",
         "gain_remove",
         "manage_couplings",
         "coupling_add",
+        "coupling_edit",
+        "coupling_edit_form",
         "coupling_remove",
         "hub_settings",
         "schedule_pv",
         "tuning",
     ]:
         assert step_key in strings["options"]["step"]
-    assert "switch_penalty" in strings["options"]["step"]["tuning"]["data"]
-    assert "luxtronik_suppress_offset_k" in strings["options"]["step"]["tuning"]["data"]
-    assert "brine_cycle_trim_enabled" in strings["options"]["step"]["tuning"]["data"]
-    assert "post_dhw_bonus_enabled" in strings["options"]["step"]["tuning"]["data"]
-    assert "brine_in_entity" in strings["options"]["step"]["hub_settings"]["data"]
-    assert "hp_target_temp_entity" in strings["options"]["step"]["hub_settings"]["data"]
-    assert "envelope_loss_factor" in strings["options"]["step"]["zone_edit_form"]["data"]
+    tuning_secs = strings["options"]["step"]["tuning"]["sections"]
+    assert "switch_penalty" in tuning_secs["expert_weights"]["data"]
+    assert "luxtronik_suppress_offset_k" in tuning_secs["hp_curve_control"]["data"]
+    assert "brine_cycle_trim_enabled" in tuning_secs["brine_trim"]["data"]
+    assert "post_dhw_bonus_enabled" in tuning_secs["post_dhw"]["data"]
+    hub_secs = strings["options"]["step"]["hub_settings"]["sections"]
+    assert "brine_in_entity" in hub_secs["optional_hp_sensors"]["data"]
+    assert "hp_target_temp_entity" in hub_secs["optional_hp_sensors"]["data"]
+    assert "envelope_loss_factor" in strings["options"]["step"]["zone_edit_form"]["sections"]["thermal_hydraulic"]["data"]
     assert "evening_start_hour" in strings["options"]["step"]["schedule_pv"]["data"]
+    assert "pv_power_entity" in strings["options"]["step"]["schedule_pv"]["sections"]["pv_settings"]["data"]
+    assert "floor_type" in strings["selector"]
+    assert "gain_type" in strings["selector"]
+    assert "glazing_preset" in strings["selector"]
+    for err_key in ("invalid_dhw_window", "invalid_azimuth_range", "invalid_schedule_order", "same_coupling_zones"):
+        assert err_key in strings["options"]["error"]
+    assert "data_description" in strings["config"]["step"]["user"]
+    assert "luxtronik" not in (COMP_DIR / "strings.json").read_text().lower().replace("luxtronik_", "")
+    assert "Luxtronik" not in (COMP_DIR / "strings.json").read_text()
+    assert "Luxtronik" not in (COMP_DIR / "switch.py").read_text().split('"""', 2)[2]
+    assert "Luxtronik" not in (COMP_DIR / "sensor.py").read_text()
 
     # Compile every Python file
     for py_file in COMP_DIR.rglob("*.py"):
@@ -99,6 +115,7 @@ def _install_ha_mocks(monkeypatch_states: dict[str, tuple[str, dict]]):
     ha_comp_select = types.ModuleType("homeassistant.components.select")
     ha_const = types.ModuleType("homeassistant.const")
     ha_core = types.ModuleType("homeassistant.core")
+    ha_def = types.ModuleType("homeassistant.data_entry_flow")
     ha_helpers = types.ModuleType("homeassistant.helpers")
     ha_dr = types.ModuleType("homeassistant.helpers.device_registry")
     ha_ep = types.ModuleType("homeassistant.helpers.entity_platform")
@@ -274,6 +291,8 @@ def _install_ha_mocks(monkeypatch_states: dict[str, tuple[str, dict]]):
     ha_sel.SelectSelectorConfig = lambda **kw: kw
     ha_sel.SelectSelectorMode = types.SimpleNamespace(DROPDOWN="dropdown")
     ha_sel.TextSelector = lambda *a, **kw: ("text", kw)
+    ha_sel.TimeSelector = lambda *a, **kw: ("time", kw)
+    ha_def.section = lambda schema, options=None: {"schema": schema, "options": options}
 
     ha_ce.ConfigEntry = ConfigEntry
     ha_ce.ConfigFlow = ConfigFlow
@@ -305,6 +324,7 @@ def _install_ha_mocks(monkeypatch_states: dict[str, tuple[str, dict]]):
         ("homeassistant.config_entries", ha_ce),
         ("homeassistant.const", ha_const),
         ("homeassistant.core", ha_core),
+        ("homeassistant.data_entry_flow", ha_def),
         ("homeassistant.helpers", ha_helpers),
         ("homeassistant.helpers.device_registry", ha_dr),
         ("homeassistant.helpers.entity_platform", ha_ep),
@@ -1274,5 +1294,281 @@ def test_unavailable_entities_preserve_dwell_timers_brine_trim_and_luxtronik():
         assert coord._dhw_ended_ts is None
 
     asyncio.run(_run())
+
+
+def test_refactored_config_and_options_flow():
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks({})
+        cf_mod = importlib.import_module("custom_components.hydronic_mpc.config_flow")
+
+        hass = HomeAssistant({})
+        updated_titles = []
+        hass.config_entries = types.SimpleNamespace(
+            async_update_entry=lambda entry, title=None: (
+                setattr(entry, "title", title),
+                updated_titles.append(title),
+            )
+        )
+
+        # 1. Initial flow flattens sections and preserves default targets
+        flow = cf_mod.HydronicMPCConfigFlow()
+        flow.async_show_form = lambda **kw: {"type": "form", **kw}
+        flow.async_create_entry = lambda title, data: {"type": "create_entry", "title": title, "data": data}
+        user_form = await flow.async_step_user()
+        assert "optional_hp_sensors" in user_form["data_schema"]
+        assert user_form["data_schema"]["optional_hp_sensors"]["options"] == {"collapsed": True}
+        assert "pv_power_entity" not in user_form["data_schema"]
+
+        zone_step = await flow.async_step_user(
+            {
+                "hub_name": "My Hydronic",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "outdoor_temp_entity": "sensor.t_out",
+                "always_on_weight": 6.0,
+                "nominal_hp_power_w": 10500.0,
+                "optional_hp_sensors": {"brine_in_entity": None},
+                "weather_overrides": {},
+                "hp_curve_control": {},
+            }
+        )
+        assert zone_step["step_id"] == "add_zone"
+        assert "target_heat_c" not in zone_step["data_schema"]
+        assert "target_cool_c" not in zone_step["data_schema"]
+
+        created = await flow.async_step_add_zone(
+            {
+                "name": "Living",
+                "temp_entity": "sensor.t_liv",
+                "valve_entities": ["switch.v_liv"],
+                "floor_area_m2": 40.0,
+                "floor_type": "tile",
+                "hydraulic_weight": 4.0,
+                "thermal_hydraulic": {"normally_closed": True, "envelope_loss_factor": 1.1},
+                "schedule_cooling_pv": {"night_setback_c": 0.4},
+                "add_another": False,
+            }
+        )
+        assert created["title"] == "My Hydronic"
+        assert created["data"]["zones"][0]["target_heat_c"] == 21.5
+        assert created["data"]["zones"][0]["target_cool_c"] == 23.5
+
+        entry = ConfigEntry("entry_cf_1", created["data"])
+        entry.title = "My Hydronic"
+
+        def _make_opt_flow():
+            opt = cf_mod.HydronicMPCOptionsFlow()
+            opt.hass = hass
+            opt.config_entry = entry
+            opt.async_show_form = lambda **kw: {"type": "form", **kw}
+            opt.async_show_menu = lambda **kw: {"type": "menu", **kw}
+            opt.async_create_entry = lambda title="", data=None: {"type": "create_entry", "title": title, "data": data}
+            return opt
+
+        # 2. Batch zone_add via add_another and preserve existing target_heat_c on zone_edit_form
+        opt = _make_opt_flow()
+        res_more = await opt.async_step_zone_add(
+            {
+                "name": "Office",
+                "temp_entity": "sensor.t_off",
+                "valve_entities": ["switch.v_off"],
+                "floor_area_m2": 12.0,
+                "floor_type": "hardwood",
+                "hydraulic_weight": 1.0,
+                "add_another": True,
+            }
+        )
+        assert res_more["type"] == "form" and res_more["step_id"] == "zone_add"
+        res_done = await opt.async_step_zone_add(
+            {
+                "name": "Bedroom",
+                "temp_entity": "sensor.t_bed",
+                "valve_entities": ["switch.v_bed"],
+                "floor_area_m2": 18.0,
+                "floor_type": "carpet",
+                "hydraulic_weight": 2.0,
+                "add_another": False,
+            }
+        )
+        assert res_done["type"] == "create_entry"
+        assert [z["id"] for z in res_done["data"]["zones"]] == ["living", "office", "bedroom"]
+        entry.options = res_done["data"]
+
+        # Preserve custom target_heat_c when editing Living
+        entry.options["zones"][0]["target_heat_c"] = 22.8
+        opt_edit = _make_opt_flow()
+        opt_edit._selected_id = "living"
+        res_zedit = await opt_edit.async_step_zone_edit_form(
+            {
+                "name": "Living",
+                "temp_entity": "sensor.t_liv",
+                "valve_entities": ["switch.v_liv"],
+                "floor_area_m2": 42.0,
+                "floor_type": "tile",
+                "hydraulic_weight": 4.0,
+            }
+        )
+        assert res_zedit["data"]["zones"][0]["target_heat_c"] == 22.8
+        entry.options = res_zedit["data"]
+
+        # 3. Window default azimuth=180, glazing preset, and azimuth validation
+        opt_w = _make_opt_flow()
+        w_form = await opt_w.async_step_window_add()
+        assert w_form["data_schema"]["azimuth_deg"] is not None
+        assert any(
+            getattr(k, "schema", k) == "azimuth_deg" and True
+            for k in w_form["data_schema"]
+        )
+        w_err = await opt_w.async_step_window_add(
+            {
+                "name": "South",
+                "zone_id": "living",
+                "width_cm": 200.0,
+                "height_cm": 150.0,
+                "azimuth_deg": 180.0,
+                "tilt_deg": 90.0,
+                "glazing_shading": {
+                    "glazing_preset": "double",
+                    "shgc": 0.50,
+                    "azimuth_min_deg": 200.0,
+                    "azimuth_max_deg": 100.0,
+                },
+                "shutters": {},
+            }
+        )
+        assert w_err["type"] == "form" and w_err["errors"] == {"base": "invalid_azimuth_range"}
+
+        w_ok = await opt_w.async_step_window_add(
+            {
+                "name": "South",
+                "zone_id": "living",
+                "width_cm": 200.0,
+                "height_cm": 150.0,
+                "azimuth_deg": 180.0,
+                "tilt_deg": 90.0,
+                "glazing_shading": {"glazing_preset": "double", "shgc": 0.50},
+                "shutters": {},
+                "add_another": False,
+            }
+        )
+        assert w_ok["data"]["windows"][0]["shgc"] == 0.60
+        assert "glazing_preset" not in w_ok["data"]["windows"][0]
+        entry.options = w_ok["data"]
+
+        # 4. 2-step gain_add hides state_step fields for power_sensor
+        opt_g = _make_opt_flow()
+        g_step1 = await opt_g.async_step_gain_add()
+        assert g_step1["step_id"] == "gain_add"
+        g_step2 = await opt_g.async_step_gain_add({"gain_type": "power_sensor"})
+        assert g_step2["step_id"] == "gain_add_details"
+        assert "fixed_watts" not in g_step2["data_schema"]
+        assert "active_states" not in g_step2["data_schema"]
+        g_step2_state = await opt_g.async_step_gain_add({"gain_type": "state_step"})
+        assert "fixed_watts" in g_step2_state["data_schema"]
+        assert "active_states" in g_step2_state["data_schema"]
+
+        # 5. Couplings: same-zone validation + edit flow
+        opt_c = _make_opt_flow()
+        c_err = await opt_c.async_step_coupling_add(
+            {"zone_a": "living", "zone_b": "living", "conductance_wk": 15.0}
+        )
+        assert c_err["errors"] == {"base": "same_coupling_zones"}
+        c_ok = await opt_c.async_step_coupling_add(
+            {"zone_a": "living", "zone_b": "office", "conductance_wk": 15.0, "add_another": False}
+        )
+        entry.options = c_ok["data"]
+        opt_ce = _make_opt_flow()
+        opt_ce._selected_id = c_ok["data"]["couplings"][0]["id"]
+        c_edited = await opt_ce.async_step_coupling_edit_form(
+            {"zone_a": "living", "zone_b": "bedroom", "conductance_wk": 25.0}
+        )
+        assert c_edited["data"]["couplings"][0]["zone_b"] == "bedroom"
+        assert c_edited["data"]["couplings"][0]["conductance_wk"] == 25.0
+        entry.options = c_edited["data"]
+
+        # 6. Schedule & PV: TimeSelector conversion, co-located PV entities, order validation
+        opt_spv = _make_opt_flow()
+        spv_err = await opt_spv.async_step_schedule_pv(
+            {
+                "morning_end_hour": "18:00:00",
+                "evening_start_hour": "17:30:00",
+                "night_start_hour": "00:00:00",
+                "solar_morning_forgiveness_c": 0.25,
+                "pv_settings": {},
+            }
+        )
+        assert spv_err["errors"] == {"base": "invalid_schedule_order"}
+
+        spv_ok = await opt_spv.async_step_schedule_pv(
+            {
+                "morning_end_hour": "09:00:00",
+                "evening_start_hour": "17:30:00",
+                "night_start_hour": "00:00:00",
+                "solar_morning_forgiveness_c": 0.20,
+                "pv_settings": {
+                    "pv_power_entity": "sensor.pv_now",
+                    "grid_export_entity": "sensor.grid_exp",
+                    "pv_forecast_entities": ["sensor.solcast_1h"],
+                    "pv_installed_kwp": 8.0,
+                },
+            }
+        )
+        assert spv_ok["data"]["tuning"]["night_start_hour"] == 24.0
+        assert spv_ok["data"]["tuning"]["evening_start_hour"] == 17.5
+        assert spv_ok["data"]["hub"]["pv_power_entity"] == "sensor.pv_now"
+        entry.options = spv_ok["data"]
+
+        # 7. hub_settings updates config_entry.title and preserves PV entities
+        opt_hub = _make_opt_flow()
+        hub_saved = await opt_hub.async_step_hub_settings(
+            {
+                "hub_name": "Main Floor MPC",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "outdoor_temp_entity": "sensor.t_out",
+                "optional_hp_sensors": {},
+                "weather_overrides": {},
+                "hp_curve_control": {},
+            }
+        )
+        assert updated_titles[-1] == "Main Floor MPC"
+        assert hub_saved["data"]["hub"]["pv_power_entity"] == "sensor.pv_now"
+        entry.options = hub_saved["data"]
+
+        # 8. Tuning conditional sections + post_dhw validation
+        opt_t = _make_opt_flow()
+        t_form_hidden = await opt_t.async_step_tuning()
+        assert "hp_curve_control" not in t_form_hidden["data_schema"]
+        assert "brine_trim" not in t_form_hidden["data_schema"]
+        assert "cooling_safety" not in t_form_hidden["data_schema"]
+        assert "expert_weights" in t_form_hidden["data_schema"]
+
+        # Enable prerequisites and confirm conditional sections appear
+        entry.options["hub"]["luxtronik_correction_entity"] = "number.hp_corr"
+        entry.options["hub"]["brine_in_entity"] = "sensor.brine_in"
+        entry.options["hub"]["cooling_active_entity"] = "binary_sensor.cooling"
+        t_form_shown = await _make_opt_flow().async_step_tuning()
+        assert "hp_curve_control" in t_form_shown["data_schema"]
+        assert "brine_trim" in t_form_shown["data_schema"]
+        assert "cooling_safety" in t_form_shown["data_schema"]
+
+        t_err = await _make_opt_flow().async_step_tuning(
+            {
+                "always_on_weight": 6.0,
+                "nominal_hp_power_w": 10500.0,
+                "min_active_flow_weight": 4.5,
+                "min_dwell_minutes": 25,
+                "post_dhw": {
+                    "post_dhw_bonus_enabled": True,
+                    "post_dhw_delay_minutes": 40,
+                    "post_dhw_window_end_minutes": 40,
+                    "post_dhw_bonus": 0.06,
+                },
+            }
+        )
+        assert t_err["errors"] == {"base": "invalid_dhw_window"}
+
+    asyncio.run(_run())
+
 
 

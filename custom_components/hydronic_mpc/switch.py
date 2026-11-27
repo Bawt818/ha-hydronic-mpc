@@ -26,7 +26,7 @@ async def async_setup_entry(
                 coordinator,
                 entry,
                 "luxtronik_nudge_enabled",
-                "Allow Bounded Luxtronik Curve Nudge",
+                "Allow Bounded Heat Pump Curve Nudge",
             ),
             HubControlSwitch(
                 coordinator,
