@@ -367,6 +367,8 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         self._draft: dict[str, Any] | None = None
         self._selected_id: str | None = None
         self._gain_type: str = "power_sensor"
+        self._removed_zone_ids: list[str] = []
+        self._pending_title: str | None = None
 
     def _opts(self) -> dict[str, Any]:
         return {
@@ -413,8 +415,29 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                 "hub_settings",
                 "schedule_pv",
                 "tuning",
+                "finish",
             ],
         )
+
+    async def async_step_finish(self, user_input: dict[str, Any] | None = None) -> Any:
+        """Apply all staged edits, clean up removed zone devices, and reload once."""
+        draft = self._get_draft()
+        if self._removed_zone_ids and self.hass is not None:
+            dev_reg = dr.async_get(self.hass)
+            for rid in self._removed_zone_ids:
+                device = dev_reg.async_get_device(
+                    identifiers={(DOMAIN, f"{self.config_entry.entry_id}_{rid}")}
+                )
+                if device is not None:
+                    dev_reg.async_remove_device(device.id)
+        if (
+            self._pending_title
+            and self.hass is not None
+            and hasattr(self.hass, "config_entries")
+            and hasattr(self.hass.config_entries, "async_update_entry")
+        ):
+            self.hass.config_entries.async_update_entry(self.config_entry, title=self._pending_title)
+        return self.async_create_entry(title="", data=draft)
 
     # ---------------- HUB & WEATHER ----------------
     async def async_step_hub_settings(self, user_input: dict[str, Any] | None = None) -> Any:
@@ -447,16 +470,10 @@ class HydronicMPCOptionsFlow(OptionsFlow):
             cleaned[CONF_PV_FORECAST_ENTITIES] = list(cur.get(CONF_PV_FORECAST_ENTITIES) or [])
             cleaned[CONF_SCHEDULE_ENTITY] = cur.get(CONF_SCHEDULE_ENTITY) or None
             draft[CONF_HUB] = cleaned
-
             new_title = cleaned.get(CONF_HUB_NAME)
-            if (
-                new_title
-                and self.hass is not None
-                and hasattr(self.hass, "config_entries")
-                and hasattr(self.hass.config_entries, "async_update_entry")
-            ):
-                self.hass.config_entries.async_update_entry(self.config_entry, title=new_title)
-            return self.async_create_entry(title="", data=draft)
+            if new_title:
+                self._pending_title = str(new_title)
+            return await self.async_step_init()
 
         schema_dict: dict[Any, Any] = {
             vol.Required(
@@ -496,11 +513,9 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         if user_input is not None:
             zid = _unique_id(user_input["name"], {z["id"] for z in draft[CONF_ZONES]})
             draft[CONF_ZONES].append(_zone_payload_from_input(zid, user_input))
-            if user_input.get("add_another"):
-                return await self.async_step_zone_add()
-            return self.async_create_entry(title="", data=draft)
+            return await self.async_step_manage_zones()
         return self.async_show_form(
-            step_id="zone_add", data_schema=_zone_form_schema(show_add_another=True)
+            step_id="zone_add", data_schema=_zone_form_schema()
         )
 
     async def async_step_zone_edit(self, user_input: dict[str, Any] | None = None) -> Any:
@@ -528,7 +543,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         cur = draft[CONF_ZONES][idx]
         if user_input is not None:
             draft[CONF_ZONES][idx] = _zone_payload_from_input(cur["id"], user_input, existing=cur)
-            return self.async_create_entry(title="", data=draft)
+            return await self.async_step_manage_zones()
         return self.async_show_form(step_id="zone_edit_form", data_schema=_zone_form_schema(cur))
 
     async def async_step_zone_remove(self, user_input: dict[str, Any] | None = None) -> Any:
@@ -544,14 +559,9 @@ class HydronicMPCOptionsFlow(OptionsFlow):
             draft[CONF_COUPLINGS] = [
                 c for c in draft[CONF_COUPLINGS] if c["zone_a"] != rid and c["zone_b"] != rid
             ]
-            if self.hass is not None:
-                dev_reg = dr.async_get(self.hass)
-                device = dev_reg.async_get_device(
-                    identifiers={(DOMAIN, f"{self.config_entry.entry_id}_{rid}")}
-                )
-                if device is not None:
-                    dev_reg.async_remove_device(device.id)
-            return self.async_create_entry(title="", data=draft)
+            if rid not in self._removed_zone_ids:
+                self._removed_zone_ids.append(rid)
+            return await self.async_step_manage_zones()
         schema = vol.Schema(
             {
                 vol.Required("target_id"): SelectSelector(
@@ -677,17 +687,15 @@ class HydronicMPCOptionsFlow(OptionsFlow):
             if float(flat.get("azimuth_min_deg", 0.0)) >= float(flat.get("azimuth_max_deg", 360.0)):
                 return self.async_show_form(
                     step_id="window_add",
-                    data_schema=self._window_schema(draft[CONF_ZONES], flat, show_add_another=True),
+                    data_schema=self._window_schema(draft[CONF_ZONES], flat),
                     errors={"base": "invalid_azimuth_range"},
                 )
             wid = _unique_id(flat["name"], {w["id"] for w in draft[CONF_WINDOWS]})
             draft[CONF_WINDOWS].append(self._window_payload_from_input(wid, flat))
-            if flat.get("add_another"):
-                return await self.async_step_window_add()
-            return self.async_create_entry(title="", data=draft)
+            return await self.async_step_manage_windows()
         return self.async_show_form(
             step_id="window_add",
-            data_schema=self._window_schema(draft[CONF_ZONES], show_add_another=True),
+            data_schema=self._window_schema(draft[CONF_ZONES]),
         )
 
     async def async_step_window_edit(self, user_input: dict[str, Any] | None = None) -> Any:
@@ -725,7 +733,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                     errors={"base": "invalid_azimuth_range"},
                 )
             draft[CONF_WINDOWS][idx] = self._window_payload_from_input(cur["id"], flat, existing=cur)
-            return self.async_create_entry(title="", data=draft)
+            return await self.async_step_manage_windows()
         return self.async_show_form(
             step_id="window_edit_form", data_schema=self._window_schema(draft[CONF_ZONES], cur)
         )
@@ -738,7 +746,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         if user_input is not None:
             rid = user_input["target_id"]
             draft[CONF_WINDOWS] = [w for w in wins if w["id"] != rid]
-            return self.async_create_entry(title="", data=draft)
+            return await self.async_step_manage_windows()
         schema = vol.Schema(
             {
                 vol.Required("target_id"): SelectSelector(
@@ -860,12 +868,10 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         if user_input is not None:
             gid = _unique_id(user_input["name"], {g["id"] for g in draft[CONF_GAINS]})
             draft[CONF_GAINS].append(self._gain_payload_from_input(gid, self._gain_type, user_input))
-            if user_input.get("add_another"):
-                return await self.async_step_gain_add()
-            return self.async_create_entry(title="", data=draft)
+            return await self.async_step_manage_gains()
         return self.async_show_form(
             step_id="gain_add_details",
-            data_schema=self._gain_details_schema(draft[CONF_ZONES], self._gain_type, show_add_another=True),
+            data_schema=self._gain_details_schema(draft[CONF_ZONES], self._gain_type),
         )
 
     async def async_step_gain_edit(self, user_input: dict[str, Any] | None = None) -> Any:
@@ -897,7 +903,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         g_type = str(cur.get("gain_type", "power_sensor"))
         if user_input is not None:
             draft[CONF_GAINS][idx] = self._gain_payload_from_input(cur["id"], g_type, user_input)
-            return self.async_create_entry(title="", data=draft)
+            return await self.async_step_manage_gains()
         return self.async_show_form(
             step_id="gain_edit_form",
             data_schema=self._gain_details_schema(draft[CONF_ZONES], g_type, cur),
@@ -911,7 +917,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         if user_input is not None:
             rid = user_input["target_id"]
             draft[CONF_GAINS] = [g for g in gains if g["id"] != rid]
-            return self.async_create_entry(title="", data=draft)
+            return await self.async_step_manage_gains()
         schema = vol.Schema(
             {
                 vol.Required("target_id"): SelectSelector(
@@ -974,7 +980,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
             if user_input["zone_a"] == user_input["zone_b"]:
                 return self.async_show_form(
                     step_id="coupling_add",
-                    data_schema=self._coupling_schema(draft[CONF_ZONES], user_input, show_add_another=True),
+                    data_schema=self._coupling_schema(draft[CONF_ZONES], user_input),
                     errors={"base": "same_coupling_zones"},
                 )
             cid = _unique_id(
@@ -989,12 +995,10 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                     "conductance_wk": float(user_input["conductance_wk"]),
                 }
             )
-            if user_input.get("add_another"):
-                return await self.async_step_coupling_add()
-            return self.async_create_entry(title="", data=draft)
+            return await self.async_step_manage_couplings()
         return self.async_show_form(
             step_id="coupling_add",
-            data_schema=self._coupling_schema(draft[CONF_ZONES], show_add_another=True),
+            data_schema=self._coupling_schema(draft[CONF_ZONES]),
         )
 
     async def async_step_coupling_edit(self, user_input: dict[str, Any] | None = None) -> Any:
@@ -1036,7 +1040,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                 "zone_b": user_input["zone_b"],
                 "conductance_wk": float(user_input["conductance_wk"]),
             }
-            return self.async_create_entry(title="", data=draft)
+            return await self.async_step_manage_couplings()
         return self.async_show_form(
             step_id="coupling_edit_form", data_schema=self._coupling_schema(draft[CONF_ZONES], cur)
         )
@@ -1049,7 +1053,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         if user_input is not None:
             rid = user_input["target_id"]
             draft[CONF_COUPLINGS] = [c for c in couplings if c["id"] != rid]
-            return self.async_create_entry(title="", data=draft)
+            return await self.async_step_manage_couplings()
         schema = vol.Schema(
             {
                 vol.Required("target_id"): SelectSelector(
@@ -1137,7 +1141,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
 
             draft[CONF_HUB] = cur_hub_next
             draft[CONF_TUNING] = t
-            return self.async_create_entry(title="", data=draft)
+            return await self.async_step_init()
 
         return self.async_show_form(
             step_id="schedule_pv",
@@ -1311,7 +1315,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                     errors={"base": "invalid_dhw_window"},
                 )
             draft[CONF_TUNING] = t
-            return self.async_create_entry(title="", data=draft)
+            return await self.async_step_init()
 
         return self.async_show_form(
             step_id="tuning",

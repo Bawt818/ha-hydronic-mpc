@@ -154,6 +154,8 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             z.id: PRESET_COMFORT for z in self.system_config.zones
         }
         self._last_sched_mode: dict[str, str] = {}
+        self.zone_schedule_sources: dict[str, str] = {}
+        self.zone_next_schedule_change: dict[str, str | None] = {}
         self.zone_hvac_modes: dict[str, str] = {
             z.id: z.hvac_mode for z in self.system_config.zones
         }
@@ -499,6 +501,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         # 1. Discover enabled Scheduler Card switches targeting our zone climate entities
         climate_ids = self._resolve_zone_climate_entity_ids()
         scheduler_cards_by_zone: dict[str, list[dict[str, Any]]] = {z.id: [] for z in zones}
+        scheduler_card_eids: dict[str, list[str]] = {z.id: [] for z in zones}
         states_obj = getattr(self.hass, "states", None)
         all_switches = states_obj.async_all("switch") if states_obj is not None and hasattr(states_obj, "async_all") else []
         for st in all_switches:
@@ -513,6 +516,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             for z in zones:
                 if climate_ids[z.id] in target_set:
                     scheduler_cards_by_zone[z.id].append(attrs)
+                    scheduler_card_eids[z.id].append(eid)
 
         # 2. Fetch any linked native HA schedule.* blocks once per tick
         hub_sched_ent = self._hub_val(CONF_SCHEDULE_ENTITY) or None
@@ -547,10 +551,16 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             and any_legacy_sb
             and all(self.zone_preset_modes.get(z.id, PRESET_COMFORT) == PRESET_COMFORT for z in zones)
         ):
+            for z in zones:
+                self.zone_schedule_sources[z.id] = (
+                    "legacy_hours" if z.night_setback_c > 0.0 else "none (24/7 preset)"
+                )
+                self.zone_next_schedule_change[z.id] = None
             return None
 
         # 3. Build per-zone horizon column, then transpose to [step][zone]
         per_zone_steps: list[list[ZoneScheduleStep]] = []
+        now_local = step_dts_local[0]
         for z in zones:
             comfort_c = self.zone_targets_heat.get(z.id, z.target_heat_c)
             eco_c = self.zone_eco_targets_heat.get(z.id, round(max(15.0, comfort_c - z.night_setback_c), 1))
@@ -558,9 +568,10 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             eval_fn = None
             sc_list = scheduler_cards_by_zone.get(z.id) or []
             if sc_list:
+                self.zone_schedule_sources[z.id] = f"scheduler_card ({', '.join(scheduler_card_eids[z.id])})"
                 eval_fn = make_scheduler_card_evaluator(sc_list, comfort_c, eco_c)
                 if self.night_setback_enabled:
-                    _, sched_mode0 = eval_fn(step_dts_local[0])
+                    _, sched_mode0 = eval_fn(now_local)
                     if self._last_sched_mode.get(z.id) != sched_mode0:
                         self._last_sched_mode[z.id] = sched_mode0
                         self.zone_preset_modes[z.id] = sched_mode0
@@ -568,24 +579,42 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 sched_ent = z.schedule_entity or hub_sched_ent
                 week_blocks = ha_schedules.get(sched_ent) if sched_ent else None
                 if isinstance(week_blocks, dict):
+                    self.zone_schedule_sources[z.id] = f"ha_schedule ({sched_ent})"
                     eval_fn = lambda dt_l, wb=week_blocks, cc=comfort_c, ec=eco_c: evaluate_ha_schedule_at(wb, dt_l, cc, ec)
                     if self.night_setback_enabled:
-                        _, sched_mode0 = eval_fn(step_dts_local[0])
+                        _, sched_mode0 = eval_fn(now_local)
                         if self._last_sched_mode.get(z.id) != sched_mode0:
                             self._last_sched_mode[z.id] = sched_mode0
                             self.zone_preset_modes[z.id] = sched_mode0
+                elif sched_ent:
+                    self.zone_schedule_sources[z.id] = f"ha_schedule_unavailable ({sched_ent})"
+                else:
+                    self.zone_schedule_sources[z.id] = "none (24/7 preset)"
 
             cur_preset = self.zone_preset_modes.get(z.id, PRESET_COMFORT)
-            per_zone_steps.append(
-                build_zone_schedule_horizon(
-                    step_dts_local,
-                    eval_fn,
-                    comfort_c,
-                    eco_c,
-                    cur_preset,
-                    step_minutes=step_min,
-                )
+            z_steps = build_zone_schedule_horizon(
+                step_dts_local,
+                eval_fn,
+                comfort_c,
+                eco_c,
+                cur_preset,
+                step_minutes=step_min,
             )
+            s0 = z_steps[0]
+            candidates: list[tuple[float, str]] = []
+            if s0.hrs_to_step_up is not None:
+                candidates.append((s0.hrs_to_step_up, "comfort"))
+            if s0.hrs_to_step_down is not None:
+                candidates.append((s0.hrs_to_step_down, "eco"))
+            if candidates:
+                hrs, next_m = min(candidates, key=lambda item: item[0])
+                chg_dt = now_local + timedelta(hours=hrs)
+                self.zone_next_schedule_change[z.id] = (
+                    f"{chg_dt.strftime('%H:%M')} (in {hrs:.1f}h -> {next_m})"
+                )
+            else:
+                self.zone_next_schedule_change[z.id] = None
+            per_zone_steps.append(z_steps)
 
         return [[per_zone_steps[i][k] for i in range(len(zones))] for k in range(n_steps)]
 

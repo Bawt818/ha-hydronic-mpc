@@ -63,6 +63,7 @@ def test_json_manifests_and_syntax():
     assert "hp_target_temp_entity" in hub_secs["optional_hp_sensors"]["data"]
     assert "schedule_entity" in strings["options"]["step"]["zone_edit_form"]["sections"]["schedule_cooling_pv"]["data"]
     assert "schedule_entity" in strings["options"]["step"]["schedule_pv"]["data"]
+    assert "finish" in strings["options"]["step"]["init"]["menu_options"]
     assert "pv_power_entity" in strings["options"]["step"]["schedule_pv"]["sections"]["pv_settings"]["data"]
     assert "floor_type" in strings["selector"]
     assert "gain_type" in strings["selector"]
@@ -596,8 +597,11 @@ def test_device_grouping_precision_and_zone_edit_recompute():
         flow = cf_mod.HydronicMPCOptionsFlow()
         flow.hass = hass
         flow.config_entry = entry
+        flow.async_show_menu = lambda **kw: {"type": "menu", **kw}
         flow.async_create_entry = lambda title, data: {"title": title, "data": data}
-        res = await flow.async_step_zone_remove({"target_id": "living_room"})
+        menu = await flow.async_step_zone_remove({"target_id": "living_room"})
+        assert menu["type"] == "menu" and menu["step_id"] == "manage_zones"
+        res = await flow.async_step_finish()
         assert res["data"]["zones"] == []
         assert "dev_uuid_lr" in dev_reg.removed
         assert dev.id in dev_reg.removed
@@ -1386,9 +1390,9 @@ def test_refactored_config_and_options_flow():
             opt.async_create_entry = lambda title="", data=None: {"type": "create_entry", "title": title, "data": data}
             return opt
 
-        # 2. Batch zone_add via add_another and preserve existing target_heat_c on zone_edit_form
+        # 2. VTherm-style multi-zone add returns to manage_zones submenu until Save & Finish
         opt = _make_opt_flow()
-        res_more = await opt.async_step_zone_add(
+        res_m1 = await opt.async_step_zone_add(
             {
                 "name": "Office",
                 "temp_entity": "sensor.t_off",
@@ -1396,11 +1400,10 @@ def test_refactored_config_and_options_flow():
                 "floor_area_m2": 12.0,
                 "floor_type": "hardwood",
                 "hydraulic_weight": 1.0,
-                "add_another": True,
             }
         )
-        assert res_more["type"] == "form" and res_more["step_id"] == "zone_add"
-        res_done = await opt.async_step_zone_add(
+        assert res_m1["type"] == "menu" and res_m1["step_id"] == "manage_zones"
+        res_m2 = await opt.async_step_zone_add(
             {
                 "name": "Bedroom",
                 "temp_entity": "sensor.t_bed",
@@ -1408,9 +1411,10 @@ def test_refactored_config_and_options_flow():
                 "floor_area_m2": 18.0,
                 "floor_type": "carpet",
                 "hydraulic_weight": 2.0,
-                "add_another": False,
             }
         )
+        assert res_m2["type"] == "menu" and res_m2["step_id"] == "manage_zones"
+        res_done = await opt.async_step_finish()
         assert res_done["type"] == "create_entry"
         assert [z["id"] for z in res_done["data"]["zones"]] == ["living", "office", "bedroom"]
         entry.options = res_done["data"]
@@ -1419,7 +1423,7 @@ def test_refactored_config_and_options_flow():
         entry.options["zones"][0]["target_heat_c"] = 22.8
         opt_edit = _make_opt_flow()
         opt_edit._selected_id = "living"
-        res_zedit = await opt_edit.async_step_zone_edit_form(
+        res_zm = await opt_edit.async_step_zone_edit_form(
             {
                 "name": "Living",
                 "temp_entity": "sensor.t_liv",
@@ -1429,6 +1433,8 @@ def test_refactored_config_and_options_flow():
                 "hydraulic_weight": 4.0,
             }
         )
+        assert res_zm["type"] == "menu" and res_zm["step_id"] == "manage_zones"
+        res_zedit = await opt_edit.async_step_finish()
         assert res_zedit["data"]["zones"][0]["target_heat_c"] == 22.8
         entry.options = res_zedit["data"]
 
@@ -1459,7 +1465,7 @@ def test_refactored_config_and_options_flow():
         )
         assert w_err["type"] == "form" and w_err["errors"] == {"base": "invalid_azimuth_range"}
 
-        w_ok = await opt_w.async_step_window_add(
+        w_menu = await opt_w.async_step_window_add(
             {
                 "name": "South",
                 "zone_id": "living",
@@ -1469,9 +1475,10 @@ def test_refactored_config_and_options_flow():
                 "tilt_deg": 90.0,
                 "glazing_shading": {"glazing_preset": "double", "shgc": 0.50},
                 "shutters": {},
-                "add_another": False,
             }
         )
+        assert w_menu["type"] == "menu" and w_menu["step_id"] == "manage_windows"
+        w_ok = await opt_w.async_step_finish()
         assert w_ok["data"]["windows"][0]["shgc"] == 0.60
         assert "glazing_preset" not in w_ok["data"]["windows"][0]
         entry.options = w_ok["data"]
@@ -1488,28 +1495,29 @@ def test_refactored_config_and_options_flow():
         assert "fixed_watts" in g_step2_state["data_schema"]
         assert "active_states" in g_step2_state["data_schema"]
 
-        # 5. Couplings: same-zone validation + edit flow
+        # 5. Couplings: same-zone validation + edit flow returning to submenu
         opt_c = _make_opt_flow()
         c_err = await opt_c.async_step_coupling_add(
             {"zone_a": "living", "zone_b": "living", "conductance_wk": 15.0}
         )
         assert c_err["errors"] == {"base": "same_coupling_zones"}
-        c_ok = await opt_c.async_step_coupling_add(
-            {"zone_a": "living", "zone_b": "office", "conductance_wk": 15.0, "add_another": False}
+        c_m1 = await opt_c.async_step_coupling_add(
+            {"zone_a": "living", "zone_b": "office", "conductance_wk": 15.0}
         )
-        entry.options = c_ok["data"]
-        opt_ce = _make_opt_flow()
-        opt_ce._selected_id = c_ok["data"]["couplings"][0]["id"]
-        c_edited = await opt_ce.async_step_coupling_edit_form(
+        assert c_m1["type"] == "menu" and c_m1["step_id"] == "manage_couplings"
+        opt_c._selected_id = opt_c._draft["couplings"][0]["id"]
+        c_m2 = await opt_c.async_step_coupling_edit_form(
             {"zone_a": "living", "zone_b": "bedroom", "conductance_wk": 25.0}
         )
+        assert c_m2["type"] == "menu" and c_m2["step_id"] == "manage_couplings"
+        c_edited = await opt_c.async_step_finish()
         assert c_edited["data"]["couplings"][0]["zone_b"] == "bedroom"
         assert c_edited["data"]["couplings"][0]["conductance_wk"] == 25.0
         entry.options = c_edited["data"]
 
-        # 6. Schedule & PV: optional HA schedule entity + co-located PV settings
-        opt_spv = _make_opt_flow()
-        spv_ok = await opt_spv.async_step_schedule_pv(
+        # 6 & 7. Batch Schedule/PV + Hub Settings before final Save & Finish
+        opt_all = _make_opt_flow()
+        spv_menu = await opt_all.async_step_schedule_pv(
             {
                 "schedule_entity": "schedule.house_heating",
                 "solar_morning_forgiveness_c": 0.20,
@@ -1521,13 +1529,8 @@ def test_refactored_config_and_options_flow():
                 },
             }
         )
-        assert spv_ok["data"]["hub"]["schedule_entity"] == "schedule.house_heating"
-        assert spv_ok["data"]["hub"]["pv_power_entity"] == "sensor.pv_now"
-        entry.options = spv_ok["data"]
-
-        # 7. hub_settings updates config_entry.title and preserves PV entities
-        opt_hub = _make_opt_flow()
-        hub_saved = await opt_hub.async_step_hub_settings(
+        assert spv_menu["type"] == "menu" and spv_menu["step_id"] == "init"
+        hub_menu = await opt_all.async_step_hub_settings(
             {
                 "hub_name": "Main Floor MPC",
                 "compressor_entity": "binary_sensor.comp",
@@ -1538,9 +1541,12 @@ def test_refactored_config_and_options_flow():
                 "hp_curve_control": {},
             }
         )
+        assert hub_menu["type"] == "menu" and hub_menu["step_id"] == "init"
+        all_saved = await opt_all.async_step_finish()
         assert updated_titles[-1] == "Main Floor MPC"
-        assert hub_saved["data"]["hub"]["pv_power_entity"] == "sensor.pv_now"
-        entry.options = hub_saved["data"]
+        assert all_saved["data"]["hub"]["schedule_entity"] == "schedule.house_heating"
+        assert all_saved["data"]["hub"]["pv_power_entity"] == "sensor.pv_now"
+        entry.options = all_saved["data"]
 
         # 8. Tuning conditional sections + post_dhw validation
         opt_t = _make_opt_flow()
@@ -1603,6 +1609,7 @@ def test_phase2_presets_numbers_cooling_and_scheduler_card():
         coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
         number_mod = importlib.import_module("custom_components.hydronic_mpc.number")
         climate_mod = importlib.import_module("custom_components.hydronic_mpc.climate")
+        sensor_mod = importlib.import_module("custom_components.hydronic_mpc.sensor")
         switch_mod = importlib.import_module("custom_components.hydronic_mpc.switch")
 
         hass = HomeAssistant(states_map)
@@ -1634,16 +1641,15 @@ def test_phase2_presets_numbers_cooling_and_scheduler_card():
 
         nums_heat_only = []
         await number_mod.async_setup_entry(hass, entry_no_cool, nums_heat_only.extend)
-        assert [n._attr_name for n in nums_heat_only] == [
-            "Comfort Heating Temperature",
-            "Eco Heating Temperature",
-        ]
+        assert [n._attr_name for n in nums_heat_only] == ["Comfort", "Eco"]
+        assert [n._attr_icon for n in nums_heat_only] == ["mdi:sofa", "mdi:leaf"]
 
         # 2. Switch climate preset to Eco, update slider -> edits Eco number without altering Comfort!
         clims = []
         await climate_mod.async_setup_entry(hass, entry_no_cool, clims.extend)
         clim = clims[0]
         assert clim.preset_mode == "eco"  # auto-synced from active switch.schedule_living!
+        assert clim.extra_state_attributes["schedule_source"] == "scheduler_card (switch.schedule_living)"
         await clim.async_set_temperature(temperature=20.8)
         assert coord.zone_eco_targets_heat["living"] == 20.8
         assert coord.zone_targets_heat["living"] == 22.5
@@ -1654,6 +1660,12 @@ def test_phase2_presets_numbers_cooling_and_scheduler_card():
         await nums_heat_only[0].async_set_native_value(23.0)
         assert coord.zone_targets_heat["living"] == 23.0
         assert clim.native_target_temperature == 20.8
+
+        # Schedule visibility attributes also exposed on Zone decision_reason & Hub schedule_pv_status
+        sched_diag = sensor_mod.HubDiagnosticSensor(coord, entry_no_cool, "schedule_pv_status")
+        assert sched_diag.extra_state_attributes["zone_schedule_sources"]["living"] == "scheduler_card (switch.schedule_living)"
+        z_reason = sensor_mod.ZoneDiagnosticSensor(coord, entry_no_cool, coord.system_config.zones[0], "decision_reason")
+        assert z_reason.extra_state_attributes["schedule_source"] == "scheduler_card (switch.schedule_living)"
 
         # 3. Hub switch exposes Adaptive Cold-Weather Setback
         switches = []
@@ -1686,10 +1698,16 @@ def test_phase2_presets_numbers_cooling_and_scheduler_card():
         await number_mod.async_setup_entry(hass, entry_cool, nums_with_cool.extend)
         assert len(nums_with_cool) == 4
         assert [n._attr_name for n in nums_with_cool] == [
-            "Comfort Heating Temperature",
-            "Eco Heating Temperature",
-            "Comfort Cooling Temperature",
-            "Eco Cooling Temperature",
+            "Comfort",
+            "Eco",
+            "Comfort Cooling",
+            "Eco Cooling",
+        ]
+        assert [n._attr_icon for n in nums_with_cool] == [
+            "mdi:sofa",
+            "mdi:leaf",
+            "mdi:snowflake",
+            "mdi:snowflake-thermometer",
         ]
 
     asyncio.run(_run())

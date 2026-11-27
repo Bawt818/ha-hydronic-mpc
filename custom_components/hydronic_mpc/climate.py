@@ -138,6 +138,8 @@ class HydronicZoneClimate(CoordinatorEntity[HydronicMPCCoordinator], ClimateEnti
                 "cool" if self.hvac_mode == HVACMode.COOL else "heat",
                 PRESET_ECO,
             ),
+            "schedule_source": self.coordinator.zone_schedule_sources.get(self._zone_id),
+            "next_schedule_change": self.coordinator.zone_next_schedule_change.get(self._zone_id),
             "effective_lower_target_c": data.decision.effective_lower_target_c.get(self._zone_id),
             "effective_upper_target_c": data.decision.effective_upper_target_c.get(self._zone_id),
         }

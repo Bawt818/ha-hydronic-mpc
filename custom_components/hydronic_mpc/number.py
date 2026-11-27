@@ -26,26 +26,26 @@ async def async_setup_entry(
         entities.append(
             HydronicZoneTempNumber(
                 coordinator, entry, z, mode="heat", preset=PRESET_COMFORT,
-                label="Comfort Heating Temperature", min_c=15.0, max_c=26.0,
+                label="Comfort", icon="mdi:sofa", min_c=15.0, max_c=26.0,
             )
         )
         entities.append(
             HydronicZoneTempNumber(
                 coordinator, entry, z, mode="heat", preset=PRESET_ECO,
-                label="Eco Heating Temperature", min_c=15.0, max_c=26.0,
+                label="Eco", icon="mdi:leaf", min_c=15.0, max_c=26.0,
             )
         )
         if include_cooling:
             entities.append(
                 HydronicZoneTempNumber(
                     coordinator, entry, z, mode="cool", preset=PRESET_COMFORT,
-                    label="Comfort Cooling Temperature", min_c=18.0, max_c=28.0,
+                    label="Comfort Cooling", icon="mdi:snowflake", min_c=18.0, max_c=28.0,
                 )
             )
             entities.append(
                 HydronicZoneTempNumber(
                     coordinator, entry, z, mode="cool", preset=PRESET_ECO,
-                    label="Eco Cooling Temperature", min_c=18.0, max_c=28.0,
+                    label="Eco Cooling", icon="mdi:snowflake-thermometer", min_c=18.0, max_c=28.0,
                 )
             )
     async_add_entities(entities)
@@ -69,6 +69,7 @@ class HydronicZoneTempNumber(CoordinatorEntity[HydronicMPCCoordinator], NumberEn
         mode: str,
         preset: str,
         label: str,
+        icon: str,
         min_c: float,
         max_c: float,
     ) -> None:
@@ -77,6 +78,7 @@ class HydronicZoneTempNumber(CoordinatorEntity[HydronicMPCCoordinator], NumberEn
         self._mode = mode
         self._preset = preset
         self._attr_name = label
+        self._attr_icon = icon
         self._attr_unique_id = f"{entry.entry_id}_{zone.id}_{preset}_{mode}_c"
         self._attr_native_min_value = min_c
         self._attr_native_max_value = max_c

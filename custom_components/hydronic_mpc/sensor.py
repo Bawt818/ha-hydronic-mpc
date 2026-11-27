@@ -134,6 +134,8 @@ class ZoneDiagnosticSensor(CoordinatorEntity[HydronicMPCCoordinator], SensorEnti
             "effective_upper_c": data.decision.effective_upper_target_c.get(self._zone_id),
             "coast_6h_peak_c": round(coast_peak, 2) if coast_peak is not None else None,
             "schedule_phase": data.decision.schedule_phase,
+            "schedule_source": self.coordinator.zone_schedule_sources.get(self._zone_id),
+            "next_schedule_change": self.coordinator.zone_next_schedule_change.get(self._zone_id),
         }
 
 
@@ -257,6 +259,9 @@ class HubDiagnosticSensor(CoordinatorEntity[HydronicMPCCoordinator], SensorEntit
             tel = data.telemetry
             return {
                 "night_setback_enabled": self.coordinator.night_setback_enabled,
+                "adaptive_cold_setback_enabled": self.coordinator.adaptive_cold_setback_enabled,
+                "zone_schedule_sources": dict(self.coordinator.zone_schedule_sources),
+                "zone_next_schedule_change": dict(self.coordinator.zone_next_schedule_change),
                 "pv_power_w": round(tel.pv_power_w, 1) if tel.pv_power_w is not None else None,
                 "grid_export_w": (
                     round(tel.grid_export_w, 1) if tel.grid_export_w is not None else None
