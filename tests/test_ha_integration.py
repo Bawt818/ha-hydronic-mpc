@@ -1790,4 +1790,11 @@ def test_coordinator_next_schedule_change_formatting():
             == "16:00 (in 3.1h -> comfort, comfort == eco)"
         )
 
+        # Scheduler Component transitions switch.schedule_* to "triggered" for 1 min at slot boundary
+        _, sched_attrs = states_map["switch.schedule_0f08bb"]
+        states_map["switch.schedule_0f08bb"] = ("triggered", sched_attrs)
+        await coord._build_zone_schedule_horizon(now_utc)
+        assert coord.zone_schedule_sources["bedroom"] == "scheduler_card (switch.schedule_0f08bb)"
+        assert coord.zone_next_schedule_change["bedroom"] == "16:00 (in 3.1h -> comfort)"
+
     asyncio.run(_run())

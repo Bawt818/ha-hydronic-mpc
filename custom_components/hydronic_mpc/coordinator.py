@@ -506,7 +506,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         all_switches = states_obj.async_all("switch") if states_obj is not None and hasattr(states_obj, "async_all") else []
         for st in all_switches:
             eid = getattr(st, "entity_id", "")
-            if not eid.startswith("switch.schedule_") or str(getattr(st, "state", "")).lower() != "on":
+            if not eid.startswith("switch.schedule_") or str(getattr(st, "state", "")).lower() not in ("on", "triggered"):
                 continue
             attrs = getattr(st, "attributes", None) or {}
             targets = attrs.get("entities") or []

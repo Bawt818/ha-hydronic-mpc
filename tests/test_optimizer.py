@@ -3471,9 +3471,84 @@ def test_min_flow_blocked_not_reported_when_another_zone_open():
     assert dec.zone_reasons["office"] == "night_coast_down"
 
 
+def test_mid_cycle_close_penalty_released_above_upper_target():
+    cfg = _build_test_cfg()
+    cfg.tuning.deadband_c = 0.15
+    cfg.tuning.mid_cycle_close_penalty = 0.25
+    cfg.tuning.hard_overheat_c = 0.8
+    cfg.tuning.switch_penalty = 0.02
+    opt = HydronicMPCOptimizer()
+    t_now = datetime(2026, 11, 28, 15, 0, tzinfo=timezone.utc)
+    fc = [ForecastStep(t_now + timedelta(hours=h), 2.0, 95.0, "cloudy") for h in range(1, 9)]
+    old_change = {
+        "living": t_now.timestamp() - 3600,
+        "office": t_now.timestamp() - 3600,
+        "pola": t_now.timestamp() - 3600,
+    }
 
+    # Case A: Pola is above upper deadband (op > 21.65) though well below comfort + hard_overheat_c (22.3)
+    # -> mid_cycle_close_penalty releases while Living keeps total flow above min_active_flow_weight.
+    obs_over = CoupledThermalObserver(cfg, {"living": 21.2, "office": 21.5, "pola": 21.75})
+    obs_over.t_slab = [21.3, 21.5, 22.35]  # pola op = 21.93 > 21.65
+    tel_over = TelemetrySnapshot(
+        timestamp_utc=t_now,
+        zone_temps={"living": 21.2, "office": 21.5, "pola": 21.75},
+        zone_humidities={},
+        valve_open={"living": True, "office": False, "pola": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=5000.0,
+        flow_in_temp=30.0,
+        flow_out_temp=26.0,
+        outdoor_temp=2.0,
+        cloud_coverage_pct=95.0,
+        weather_condition="cloudy",
+        heating_cycle_age_s=1800.0,
+    )
+    dec_over = opt.decide(
+        cfg,
+        obs_over,
+        tel_over,
+        fc,
+        {"living": True, "office": False, "pola": True},
+        old_change,
+        t_now.timestamp(),
+        season_mode="heating",
+        schedule_enabled=False,
+    )
+    assert dec_over.recommended_valves["living"] is True
+    assert dec_over.recommended_valves["pola"] is False
 
-
-
+    # Case B: Pola is inside its comfort band (op <= 21.65) -> mid_cycle_close_penalty still holds it open.
+    obs_in = CoupledThermalObserver(cfg, {"living": 21.2, "office": 21.5, "pola": 21.48})
+    obs_in.t_slab = [21.3, 21.5, 21.55]  # pola op = 21.50 <= 21.65
+    tel_in = TelemetrySnapshot(
+        timestamp_utc=t_now,
+        zone_temps={"living": 21.2, "office": 21.5, "pola": 21.48},
+        zone_humidities={},
+        valve_open={"living": True, "office": False, "pola": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=5000.0,
+        flow_in_temp=30.0,
+        flow_out_temp=26.0,
+        outdoor_temp=2.0,
+        cloud_coverage_pct=95.0,
+        weather_condition="cloudy",
+        heating_cycle_age_s=1800.0,
+    )
+    dec_in = opt.decide(
+        cfg,
+        obs_in,
+        tel_in,
+        fc,
+        {"living": True, "office": False, "pola": True},
+        old_change,
+        t_now.timestamp(),
+        season_mode="heating",
+        schedule_enabled=False,
+    )
+    assert dec_in.recommended_valves["living"] is True
+    assert dec_in.recommended_valves["pola"] is True
 
 

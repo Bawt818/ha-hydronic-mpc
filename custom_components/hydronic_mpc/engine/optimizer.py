@@ -1117,7 +1117,7 @@ class HydronicMPCOptimizer:
                         )
                         if (
                             not allow_night_close
-                            and max(cur_ops[i], peaks[i]) < comfort_h[0][i] + tuning.hard_overheat_c
+                            and max(cur_ops[i], peaks[i]) <= high_h[0][i]
                         ):
                             cost += tuning.mid_cycle_close_penalty
                     if is_heating_now and mid_cycle_mature and (not cur_vec[i]) and cand[i]:
