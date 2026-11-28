@@ -601,16 +601,11 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 step_minutes=step_min,
             )
             s0 = z_steps[0]
-            candidates: list[tuple[float, str]] = []
-            if s0.hrs_to_step_up is not None:
-                candidates.append((s0.hrs_to_step_up, "comfort"))
-            if s0.hrs_to_step_down is not None:
-                candidates.append((s0.hrs_to_step_down, "eco"))
-            if candidates:
-                hrs, next_m = min(candidates, key=lambda item: item[0])
-                chg_dt = now_local + timedelta(hours=hrs)
+            if s0.next_change_dt is not None and s0.next_change_mode is not None:
+                hrs = max(0.0, (s0.next_change_dt - now_local).total_seconds() / 3600.0)
+                suffix = ", comfort == eco" if s0.next_change_is_flat else ""
                 self.zone_next_schedule_change[z.id] = (
-                    f"{chg_dt.strftime('%H:%M')} (in {hrs:.1f}h -> {next_m})"
+                    f"{s0.next_change_dt.strftime('%H:%M')} (in {hrs:.1f}h -> {s0.next_change_mode}{suffix})"
                 )
             else:
                 self.zone_next_schedule_change[z.id] = None

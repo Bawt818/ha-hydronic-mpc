@@ -223,3 +223,56 @@ def test_optimizer_unified_schedule_ramp_anti_overheat_and_adaptive_cold():
     )
     assert dec_strict.effective_lower_target_c["living"] == 21.2
     assert dec_adapt.effective_lower_target_c["living"] > 21.8
+
+
+def test_schedule_horizon_clock_alignment_refinement_flat_and_long_lookahead():
+    tz = ZoneInfo("Europe/Warsaw")
+    attrs_1600 = {
+        "weekdays": ["daily"],
+        "timeslots": ["00:00:00 - 16:00:00", "16:00:00 - 23:30:00", "23:30:00 - 00:00:00"],
+        "actions": [
+            {"service": "climate.set_preset_mode", "data": {"preset_mode": "eco"}},
+            {"service": "climate.set_preset_mode", "data": {"preset_mode": "comfort"}},
+            {"service": "climate.set_preset_mode", "data": {"preset_mode": "eco"}},
+        ],
+    }
+
+    # 1) Non-aligned t0 (12:52:40) -> exact 16:00:00 transition
+    ev = make_scheduler_card_evaluator([attrs_1600], 22.5, 21.0)
+    t_unaligned = datetime(2026, 11, 28, 12, 52, 40, tzinfo=tz)
+    dts_unaligned = [t_unaligned + timedelta(minutes=30 * k) for k in range(16)]
+    h1 = build_zone_schedule_horizon(dts_unaligned, ev, 22.5, 21.0, "eco")
+    assert h1[0].next_change_dt == datetime(2026, 11, 28, 16, 0, tzinfo=tz)
+    assert h1[0].next_change_mode == "comfort"
+    assert h1[0].next_change_is_flat is False
+
+    # 2) Non-5-minute boundary (16:02:00) -> 1-min refinement resolves exact 16:02:00
+    attrs_1602 = {
+        "weekdays": ["daily"],
+        "timeslots": ["00:00:00 - 16:02:00", "16:02:00 - 23:30:00", "23:30:00 - 00:00:00"],
+        "actions": attrs_1600["actions"],
+    }
+    ev_02 = make_scheduler_card_evaluator([attrs_1602], 22.5, 21.0)
+    h2 = build_zone_schedule_horizon(dts_unaligned, ev_02, 22.5, 21.0, "eco")
+    assert h2[0].next_change_dt == datetime(2026, 11, 28, 16, 2, tzinfo=tz)
+    assert h2[0].next_change_mode == "comfort"
+    assert h2[0].next_change_is_flat is False
+
+    # 3) Equal comfort & eco (22.3 == 22.3) -> no MPC temp step, but flat preset transition visible
+    ev_flat = make_scheduler_card_evaluator([attrs_1600], 22.3, 22.3)
+    h_flat = build_zone_schedule_horizon(dts_unaligned, ev_flat, 22.3, 22.3, "eco")
+    assert h_flat[0].hrs_to_step_up is None
+    assert h_flat[0].hrs_to_step_down is None
+    assert h_flat[0].next_change_dt == datetime(2026, 11, 28, 16, 0, tzinfo=tz)
+    assert h_flat[0].next_change_mode == "comfort"
+    assert h_flat[0].next_change_is_flat is True
+
+    # 4) Transition >12h ahead (00:10 -> 16:00 = 15.83h): hrs_to_step_up stays None (12h MPC cutoff),
+    # while diagnostic next_change_dt still resolves 16:00 within 24h display lookahead
+    t_night = datetime(2026, 11, 28, 0, 10, tzinfo=tz)
+    dts_night = [t_night + timedelta(minutes=30 * k) for k in range(16)]
+    h_long = build_zone_schedule_horizon(dts_night, ev, 22.5, 21.0, "eco")
+    assert h_long[0].hrs_to_step_up is None
+    assert h_long[0].next_change_dt == datetime(2026, 11, 28, 16, 0, tzinfo=tz)
+    assert h_long[0].next_change_mode == "comfort"
+    assert h_long[0].next_change_is_flat is False

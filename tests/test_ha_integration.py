@@ -1713,5 +1713,81 @@ def test_phase2_presets_numbers_cooling_and_scheduler_card():
     asyncio.run(_run())
 
 
+def test_coordinator_next_schedule_change_formatting():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
 
+    states_map = {
+        "binary_sensor.comp": ("off", {}),
+        "sensor.hp_status": ("no_request", {}),
+        "sensor.t_out": ("1.0", {}),
+        "sensor.t_liv": ("22.1", {}),
+        "sensor.t_bed": ("19.6", {}),
+        "switch.liv_1": ("off", {}),
+        "switch.bed_1": ("off", {}),
+        "switch.schedule_0f08bb": (
+            "on",
+            {
+                "weekdays": ["daily"],
+                "timeslots": ["00:00:00 - 16:00:00", "16:00:00 - 23:30:00", "23:30:00 - 00:00:00"],
+                "actions": [
+                    {"service": "climate.set_preset_mode", "data": {"preset_mode": "eco"}},
+                    {"service": "climate.set_preset_mode", "data": {"preset_mode": "comfort"}},
+                    {"service": "climate.set_preset_mode", "data": {"preset_mode": "eco"}},
+                ],
+                "entities": [
+                    "climate.hydronic_coupled_mpc_living_room",
+                    "climate.hydronic_coupled_mpc_bedroom",
+                ],
+            },
+        ),
+    }
 
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+
+        hass = HomeAssistant(states_map)
+        hass.config.time_zone = "Europe/Warsaw"
+        entry = ConfigEntry(
+            "entry_fmt",
+            {
+                "hub_name": "Fmt Hub",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "outdoor_temp_entity": "sensor.t_out",
+                "zones": [
+                    {
+                        "id": "living_room",
+                        "name": "Living Room",
+                        "temp_entity": "sensor.t_liv",
+                        "valve_entities": ["switch.liv_1"],
+                        "hydraulic_weight": 5.0,
+                        "target_heat_c": 22.3,
+                        "eco_heat_c": 22.3,
+                    },
+                    {
+                        "id": "bedroom",
+                        "name": "Bedroom",
+                        "temp_entity": "sensor.t_bed",
+                        "valve_entities": ["switch.bed_1"],
+                        "hydraulic_weight": 3.0,
+                        "target_heat_c": 20.0,
+                        "eco_heat_c": 19.6,
+                    },
+                ],
+            },
+        )
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        coord.night_setback_enabled = True
+        now_utc = datetime(2026, 11, 28, 12, 52, 40, tzinfo=ZoneInfo("Europe/Warsaw")).astimezone(
+            ZoneInfo("UTC")
+        )
+        await coord._build_zone_schedule_horizon(now_utc)
+        assert coord.zone_next_schedule_change["bedroom"] == "16:00 (in 3.1h -> comfort)"
+        assert (
+            coord.zone_next_schedule_change["living_room"]
+            == "16:00 (in 3.1h -> comfort, comfort == eco)"
+        )
+
+    asyncio.run(_run())

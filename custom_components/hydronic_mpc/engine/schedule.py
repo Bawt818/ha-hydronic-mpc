@@ -1,6 +1,7 @@
 """Pure-Python schedule evaluation & lookahead builder (Scheduler Card + HA Schedule)."""
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Callable
@@ -27,6 +28,9 @@ class ZoneScheduleStep:
     hrs_to_step_up: float | None = None
     next_up_target_c: float | None = None
     hrs_to_step_down: float | None = None
+    next_change_dt: datetime | None = None
+    next_change_mode: str | None = None
+    next_change_is_flat: bool = False
 
 
 def _weekday_matches(weekdays: list[str] | tuple[str, ...] | None, dt_local: datetime) -> bool:
@@ -199,6 +203,25 @@ def evaluate_ha_schedule_at(
     return (float(eco_c), "eco")
 
 
+def _refine_transition_dt(
+    eval_fn: Callable[[datetime], tuple[float, str]],
+    t_prev: datetime,
+    t_curr: datetime,
+    predicate: Callable[[float, str], bool],
+) -> datetime:
+    """Refine a 5-min grid transition to 1-minute resolution when raw eval_fn agrees."""
+    if (t_curr - t_prev).total_seconds() <= 60.0:
+        return t_curr
+    if predicate(*eval_fn(t_prev)) or not predicate(*eval_fn(t_curr)):
+        return t_curr
+    probe = t_prev.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    while probe < t_curr:
+        if predicate(*eval_fn(probe)):
+            return probe
+        probe += timedelta(minutes=1)
+    return t_curr
+
+
 def build_zone_schedule_horizon(
     step_datetimes_local: list[datetime],
     eval_fn: Callable[[datetime], tuple[float, str]] | None,
@@ -218,13 +241,20 @@ def build_zone_schedule_horizon(
         val = float(eco_c) if active_mode == "eco" else float(comfort_c)
         return [ZoneScheduleStep(target_c=val, mode=active_mode) for _ in range(n_steps)]
 
-    sample_min = 15
     t0 = step_datetimes_local[0]
-    t_end = step_datetimes_local[-1] + timedelta(hours=lookahead_hours)
-    total_samples = max(1, int((t_end - t0).total_seconds() // (sample_min * 60)) + 1)
-    grid: list[tuple[float, str]] = [
-        eval_fn(t0 + timedelta(minutes=sample_min * idx)) for idx in range(total_samples)
-    ]
+    display_lookahead_h = max(lookahead_hours, 24.0)
+    t_end = max(
+        step_datetimes_local[-1] + timedelta(hours=lookahead_hours),
+        t0 + timedelta(hours=display_lookahead_h),
+    ) + timedelta(minutes=5)
+    t0_floor = t0.replace(second=0, microsecond=0)
+    first_mark = t0_floor + timedelta(minutes=(5 - (t0_floor.minute % 5)))
+    grid_times: list[datetime] = [t0]
+    cur = first_mark
+    while cur <= t_end:
+        grid_times.append(cur)
+        cur += timedelta(minutes=5)
+    grid: list[tuple[float, str]] = [eval_fn(dt) for dt in grid_times]
 
     # Respect manual preset override on the climate entity until next scheduled transition
     sched0_target, sched0_mode = grid[0]
@@ -241,24 +271,56 @@ def build_zone_schedule_horizon(
         for idx in range(trans_idx):
             grid[idx] = (override_target, active_mode)
 
-    look_samples = max(1, int(round(lookahead_hours * 60.0 / sample_min)))
     out: list[ZoneScheduleStep] = []
-    for dt_k in step_datetimes_local:
-        g_idx = max(0, min(len(grid) - 1, int(round((dt_k - t0).total_seconds() / (sample_min * 60)))))
+    for k, dt_k in enumerate(step_datetimes_local):
+        g_idx = max(0, min(len(grid) - 1, bisect_right(grid_times, dt_k) - 1))
         cur_target, cur_mode = grid[g_idx]
 
         hrs_up: float | None = None
         next_up_target: float | None = None
         hrs_down: float | None = None
-        max_scan = min(len(grid), g_idx + look_samples + 1)
-        for j in range(g_idx + 1, max_scan):
-            cand_t, _ = grid[j]
+        next_change_dt: datetime | None = None
+        next_change_mode: str | None = None
+        next_change_is_flat = False
+
+        opt_cutoff = dt_k + timedelta(hours=lookahead_hours)
+        disp_cutoff = dt_k + timedelta(hours=display_lookahead_h if k == 0 else lookahead_hours)
+        for j in range(g_idx + 1, len(grid)):
+            if grid_times[j] > disp_cutoff + timedelta(minutes=5):
+                break
+            cand_t, cand_mode = grid[j]
             if hrs_up is None and cand_t > cur_target + 0.05:
-                hrs_up = round((j - g_idx) * (sample_min / 60.0), 3)
-                next_up_target = cand_t
+                trans_dt = _refine_transition_dt(
+                    eval_fn,
+                    grid_times[j - 1],
+                    grid_times[j],
+                    lambda t, _m, ct=cur_target: t > ct + 0.05,
+                )
+                if trans_dt <= opt_cutoff:
+                    hrs_up = round(max(0.0, (trans_dt - dt_k).total_seconds()) / 3600.0, 3)
+                    next_up_target = cand_t
             if hrs_down is None and cand_t < cur_target - 0.05:
-                hrs_down = round((j - g_idx) * (sample_min / 60.0), 3)
-            if hrs_up is not None and hrs_down is not None:
+                trans_dt = _refine_transition_dt(
+                    eval_fn,
+                    grid_times[j - 1],
+                    grid_times[j],
+                    lambda t, _m, ct=cur_target: t < ct - 0.05,
+                )
+                if trans_dt <= opt_cutoff:
+                    hrs_down = round(max(0.0, (trans_dt - dt_k).total_seconds()) / 3600.0, 3)
+            if next_change_dt is None and (abs(cand_t - cur_target) > 0.05 or cand_mode != cur_mode):
+                is_temp_change = abs(cand_t - cur_target) > 0.05
+                trans_dt = _refine_transition_dt(
+                    eval_fn,
+                    grid_times[j - 1],
+                    grid_times[j],
+                    lambda t, m, ct=cur_target, cm=cur_mode: abs(t - ct) > 0.05 or m != cm,
+                )
+                if trans_dt <= disp_cutoff:
+                    next_change_dt = trans_dt
+                    next_change_is_flat = not is_temp_change
+                    next_change_mode = cand_mode if cand_mode != cur_mode else f"{cand_t:.1f}°C"
+            if hrs_up is not None and hrs_down is not None and next_change_dt is not None:
                 break
 
         out.append(
@@ -268,6 +330,9 @@ def build_zone_schedule_horizon(
                 hrs_to_step_up=hrs_up,
                 next_up_target_c=next_up_target,
                 hrs_to_step_down=hrs_down,
+                next_change_dt=next_change_dt,
+                next_change_mode=next_change_mode,
+                next_change_is_flat=next_change_is_flat,
             )
         )
     return out
