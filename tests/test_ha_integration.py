@@ -1798,3 +1798,83 @@ def test_coordinator_next_schedule_change_formatting():
         assert coord.zone_next_schedule_change["bedroom"] == "16:00 (in 3.1h -> comfort)"
 
     asyncio.run(_run())
+
+
+def test_climate_operative_current_temp_and_brine_trim_persistence():
+    states_map = {
+        "binary_sensor.comp": ("on", {}),
+        "sensor.hp_status": ("heating", {}),
+        "sensor.t_out": ("1.0", {}),
+        "sensor.t_liv": ("21.4", {}),
+        "switch.liv_1": ("on", {}),
+        "sensor.brine_in": ("5.4", {}),
+        "number.lux_corr": ("0.0", {}),
+        "sensor.hp_target_temp": ("27.2", {}),
+    }
+
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        climate_mod = importlib.import_module("custom_components.hydronic_mpc.climate")
+
+        hass = HomeAssistant(states_map)
+        entry = ConfigEntry(
+            "entry_persist_test",
+            {
+                "hub_name": "Persist Hub",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "outdoor_temp_entity": "sensor.t_out",
+                "luxtronik_correction_entity": "number.lux_corr",
+                "brine_in_entity": "sensor.brine_in",
+                "hp_target_temp_entity": "sensor.hp_target_temp",
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.t_liv",
+                        "valve_entities": ["switch.liv_1"],
+                        "hydraulic_weight": 9.0,
+                        "target_heat_c": 22.0,
+                    }
+                ],
+            },
+        )
+        coord1 = coord_mod.HydronicMPCCoordinator(hass, entry)
+        coord1.observer.t_slab = [23.0]
+        d1 = await coord1._async_update_data()
+        coord1.data = d1
+        entry.runtime_data = coord1
+
+        # 1. Climate native_current_temperature reports operative temp, while air_temperature attribute preserves t_air
+        clims = []
+        await climate_mod.async_setup_entry(hass, entry, clims.extend)
+        clim = clims[0]
+        est = d1.estimates["living"]
+        assert round(est.t_operative, 2) != round(est.t_air, 2)
+        assert clim.native_current_temperature == round(est.t_operative, 2)
+        assert clim.extra_state_attributes["air_temperature"] == round(est.t_air, 2)
+        assert clim.extra_state_attributes["operative_temperature"] == round(est.t_operative, 2)
+
+        # 2. Latch brine baseline (>= 240s into cycle), save, then reload into a fresh coordinator
+        coord1._comp_started_ts -= 300.0
+        coord1._heating_started_ts -= 300.0
+        d_latch = await coord1._async_update_data()
+        assert coord1._brine_baseline_c == 5.4
+        assert d_latch.telemetry.brine_drop_k == 0.0
+        saved_comp_ts = coord1._comp_started_ts
+        saved_heat_ts = coord1._heating_started_ts
+
+        coord2 = coord_mod.HydronicMPCCoordinator(hass, entry)
+        await coord2.async_load_storage()
+        assert coord2._comp_started_ts == saved_comp_ts
+        assert coord2._heating_started_ts == saved_heat_ts
+        assert coord2._brine_baseline_c == 5.4
+
+        states_map["sensor.brine_in"] = ("3.1", {})
+        d2 = await coord2._async_update_data()
+        assert coord2._brine_baseline_c == 5.4
+        assert abs(d2.telemetry.brine_drop_k - 2.3) < 1e-6
+
+    asyncio.run(_run())
+

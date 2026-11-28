@@ -1115,9 +1115,15 @@ class HydronicMPCOptimizer:
                         allow_night_close = in_setback_hold and (
                             cur_ops[i] >= night_upper - 0.10 or peaks[i] >= night_upper
                         )
+                        mid_close_ceil = (
+                            high_h[0][i]
+                            if (schedule_enabled and pv_cov_h[0] > 0.25 and z.pv_precharge_max_c > 0.0)
+                            else min(high_h[0][i], comfort_h[0][i])
+                        )
                         if (
                             not allow_night_close
-                            and max(cur_ops[i], peaks[i]) <= high_h[0][i]
+                            and cur_ops[i] < mid_close_ceil
+                            and peaks[i] <= high_h[0][i]
                         ):
                             cost += tuning.mid_cycle_close_penalty
                     if is_heating_now and mid_cycle_mature and (not cur_vec[i]) and cand[i]:

@@ -294,6 +294,15 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._brine_trim_open_w = float(raw_trim_w) if raw_trim_w is not None else None
         raw_stop_ts = stored.get("comp_stopped_ts")
         self._comp_stopped_ts = float(raw_stop_ts) if raw_stop_ts is not None else None
+        raw_comp_start = stored.get("comp_started_ts")
+        if raw_comp_start is not None and 0.0 <= (now_ts - float(raw_comp_start)) < 43200.0:
+            self._comp_started_ts = float(raw_comp_start)
+            raw_heat_start = stored.get("heating_started_ts")
+            if raw_heat_start is not None and 0.0 <= (now_ts - float(raw_heat_start)) < 43200.0:
+                self._heating_started_ts = float(raw_heat_start)
+            raw_brine_base = stored.get("brine_baseline_c")
+            self._brine_baseline_c = float(raw_brine_base) if raw_brine_base is not None else None
+            self._was_comp_on = bool(stored.get("was_comp_on", True))
         raw_dhw_ts = stored.get("dhw_ended_ts")
         self._dhw_ended_ts = float(raw_dhw_ts) if raw_dhw_ts is not None else None
         raw_out_temp = stored.get("last_valid_outdoor_temp")
@@ -327,6 +336,10 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 "brine_trim_offset_k": self._brine_trim_offset_k,
                 "brine_trim_open_w": self._brine_trim_open_w,
                 "comp_stopped_ts": self._comp_stopped_ts,
+                "comp_started_ts": self._comp_started_ts,
+                "heating_started_ts": self._heating_started_ts,
+                "brine_baseline_c": self._brine_baseline_c,
+                "was_comp_on": self._was_comp_on,
                 "dhw_ended_ts": self._dhw_ended_ts,
                 "last_valid_outdoor_temp": self._last_valid_outdoor_temp,
             }
@@ -891,6 +904,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             else None
         )
 
+        brine_baseline_latched = False
         if comp_on:
             if self._comp_started_ts is None:
                 self._comp_started_ts = now_ts
@@ -903,6 +917,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 and compressor_cycle_age_s >= 240.0
             ):
                 self._brine_baseline_c = brine_in_c
+                brine_baseline_latched = True
             brine_drop_k: float | None = (
                 max(0.0, self._brine_baseline_c - brine_in_c)
                 if (brine_in_c is not None and self._brine_baseline_c is not None)
@@ -1048,7 +1063,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         await self._apply_decision(decision, telemetry, now_ts)
 
         self._tick_count += 1
-        if self._tick_count % 6 == 0:
+        if self._tick_count % 6 == 0 or brine_baseline_latched:
             await self.async_save_storage()
 
         recent_writes = [

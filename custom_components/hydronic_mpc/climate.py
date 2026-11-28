@@ -77,7 +77,7 @@ class HydronicZoneClimate(CoordinatorEntity[HydronicMPCCoordinator], ClimateEnti
         if not data:
             return None
         est = data.estimates.get(self._zone_id)
-        return round(est.t_air, 2) if est else None
+        return round(est.t_operative, 2) if est else None
 
     @property
     def preset_mode(self) -> str:
@@ -114,6 +114,7 @@ class HydronicZoneClimate(CoordinatorEntity[HydronicMPCCoordinator], ClimateEnti
             return {}
         return {
             "operative_temperature": round(est.t_operative, 2),
+            "air_temperature": round(est.t_air, 2),
             "estimated_slab_temperature": round(est.t_slab, 2),
             "disturbance_bias_w": round(est.d_bias_w, 1),
             "solar_gain_w": round(est.solar_gain_w, 1),

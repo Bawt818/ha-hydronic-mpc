@@ -3519,12 +3519,45 @@ def test_mid_cycle_close_penalty_released_above_upper_target():
     assert dec_over.recommended_valves["living"] is True
     assert dec_over.recommended_valves["pola"] is False
 
-    # Case B: Pola is inside its comfort band (op <= 21.65) -> mid_cycle_close_penalty still holds it open.
-    obs_in = CoupledThermalObserver(cfg, {"living": 21.2, "office": 21.5, "pola": 21.48})
-    obs_in.t_slab = [21.3, 21.5, 21.55]  # pola op = 21.50 <= 21.65
+    # Case A2: Pola just above Comfort (21.50 <= op < 21.65) with warm slab & active heating -> closes cleanly before hitting high_h
+    fc_mild = [ForecastStep(t_now + timedelta(hours=h), 6.0, 95.0, "cloudy") for h in range(1, 9)]
+    obs_comfort = CoupledThermalObserver(cfg, {"living": 21.2, "office": 21.5, "pola": 21.42})
+    obs_comfort.t_slab = [21.3, 21.5, 21.95]  # pola op = 0.7*21.42 + 0.3*21.95 = 21.579 in [21.50, 21.65)
+    tel_comfort = TelemetrySnapshot(
+        timestamp_utc=t_now,
+        zone_temps={"living": 21.2, "office": 21.5, "pola": 21.42},
+        zone_humidities={},
+        valve_open={"living": True, "office": False, "pola": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=10000.0,
+        flow_in_temp=31.0,
+        flow_out_temp=26.5,
+        outdoor_temp=6.0,
+        cloud_coverage_pct=95.0,
+        weather_condition="cloudy",
+        heating_cycle_age_s=1800.0,
+    )
+    dec_comfort = opt.decide(
+        cfg,
+        obs_comfort,
+        tel_comfort,
+        fc_mild,
+        {"living": True, "office": False, "pola": True},
+        old_change,
+        t_now.timestamp(),
+        season_mode="heating",
+        schedule_enabled=False,
+    )
+    assert dec_comfort.recommended_valves["living"] is True
+    assert dec_comfort.recommended_valves["pola"] is False
+
+    # Case B: Pola is below Comfort (op < 21.50) -> mid_cycle_close_penalty still holds it open.
+    obs_in = CoupledThermalObserver(cfg, {"living": 21.2, "office": 21.5, "pola": 21.38})
+    obs_in.t_slab = [21.3, 21.5, 21.45]  # pola op = 21.401 < 21.50
     tel_in = TelemetrySnapshot(
         timestamp_utc=t_now,
-        zone_temps={"living": 21.2, "office": 21.5, "pola": 21.48},
+        zone_temps={"living": 21.2, "office": 21.5, "pola": 21.38},
         zone_humidities={},
         valve_open={"living": True, "office": False, "pola": True},
         compressor_on=True,
