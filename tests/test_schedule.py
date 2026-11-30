@@ -276,3 +276,124 @@ def test_schedule_horizon_clock_alignment_refinement_flat_and_long_lookahead():
     assert h_long[0].next_change_dt == datetime(2026, 11, 28, 16, 0, tzinfo=tz)
     assert h_long[0].next_change_mode == "comfort"
     assert h_long[0].next_change_is_flat is False
+
+
+def test_preheat_ramp_upper_bound_and_per_zone_adaptive_cold_setback():
+    zones = [
+        ZoneConfig(
+            id="living",
+            name="Living",
+            temp_entity="sensor.t_liv",
+            valve_entities=["switch.v_liv"],
+            hydraulic_weight=6.0,
+            c_slab_mj_k=24.0,
+            c_air_mj_k=8.0,
+            g_sa_wk=520.0,
+            u_out_wk=24.0,
+            target_heat_c=22.5,
+            eco_heat_c=21.2,
+            adaptive_cold_setback=True,
+        ),
+        ZoneConfig(
+            id="bedroom",
+            name="Bedroom",
+            temp_entity="sensor.t_bed",
+            valve_entities=["switch.v_bed"],
+            hydraulic_weight=3.0,
+            c_slab_mj_k=10.0,
+            c_air_mj_k=4.0,
+            g_sa_wk=220.0,
+            u_out_wk=14.0,
+            target_heat_c=20.0,
+            eco_heat_c=18.8,
+            adaptive_cold_setback=False,
+        ),
+    ]
+    cfg = SystemConfig(
+        latitude=52.23,
+        longitude=21.01,
+        zones=zones,
+        tuning=TuningConfig(
+            min_active_flow_weight=4.5,
+            deadband_c=0.15,
+            solar_morning_forgiveness_c=0.0,
+        ),
+    )
+    opt = HydronicMPCOptimizer()
+    tz = ZoneInfo("Europe/Warsaw")
+    attrs_sched = {
+        "weekdays": ["daily"],
+        "timeslots": ["00:00:00 - 15:00:00", "15:00:00 - 22:00:00", "22:00:00 - 00:00:00"],
+        "actions": [
+            {"service": "climate.set_preset_mode", "data": {"preset_mode": "eco"}},
+            {"service": "climate.set_preset_mode", "data": {"preset_mode": "comfort"}},
+            {"service": "climate.set_preset_mode", "data": {"preset_mode": "eco"}},
+        ],
+    }
+    ev_liv = make_scheduler_card_evaluator([attrs_sched], 22.5, 21.2)
+    ev_bed = make_scheduler_card_evaluator([attrs_sched], 20.0, 18.8)
+
+    # 1) Pre-heat ramp upper bound tightens to exact comfort target (22.5, no +0.15 deadband)
+    t_ramp = datetime(2026, 11, 27, 13, 0, tzinfo=tz)
+    dts_ramp = [t_ramp if k == 0 else t_ramp + timedelta(minutes=int((k + 0.5) * 30)) for k in range(16)]
+    h_liv_r = build_zone_schedule_horizon(dts_ramp, ev_liv, 22.5, 21.2, "eco")
+    h_bed_r = build_zone_schedule_horizon(dts_ramp, ev_bed, 20.0, 18.8, "eco")
+    sched_ramp = [[h_liv_r[k], h_bed_r[k]] for k in range(len(dts_ramp))]
+
+    obs = CoupledThermalObserver(cfg, {"living": 21.4, "bedroom": 19.0})
+    obs.t_slab = [21.4, 19.0]
+    tel_r = TelemetrySnapshot(
+        timestamp_utc=t_ramp.astimezone(timezone.utc),
+        zone_temps={"living": 21.4, "bedroom": 19.0},
+        zone_humidities={},
+        valve_open={"living": False, "bedroom": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=2.0,
+        cloud_coverage_pct=100.0,
+        weather_condition="cloudy",
+    )
+    fc_mild = [ForecastStep(tel_r.timestamp_utc + timedelta(hours=h), 2.0, 100.0, "cloudy") for h in range(1, 9)]
+    dec_ramp = opt.decide(
+        cfg, obs, tel_r, fc_mild, {"living": False, "bedroom": False}, {}, tel_r.timestamp_utc.timestamp(),
+        season_mode="heating", schedule_enabled=True, local_tz_name="Europe/Warsaw",
+        zone_schedule_h=sched_ramp, adaptive_cold_setback=True,
+    )
+    assert dec_ramp.effective_upper_target_c["living"] == 22.5
+
+    # 2) At -10 °C night Eco hold with hub adaptive_cold_setback=True:
+    # Living (adaptive=True) shrinks setback (>21.8), Bedroom (adaptive=False) cools all way to 18.8!
+    t_night = datetime(2026, 11, 27, 23, 0, tzinfo=tz)
+    dts_night = [t_night if k == 0 else t_night + timedelta(minutes=int((k + 0.5) * 30)) for k in range(16)]
+    h_liv_n = build_zone_schedule_horizon(dts_night, ev_liv, 22.5, 21.2, "eco")
+    h_bed_n = build_zone_schedule_horizon(dts_night, ev_bed, 20.0, 18.8, "eco")
+    sched_night = [[h_liv_n[k], h_bed_n[k]] for k in range(len(dts_night))]
+
+    obs_n = CoupledThermalObserver(cfg, {"living": 21.8, "bedroom": 19.3})
+    obs_n.t_slab = [21.8, 19.3]
+    tel_n = TelemetrySnapshot(
+        timestamp_utc=t_night.astimezone(timezone.utc),
+        zone_temps={"living": 21.8, "bedroom": 19.3},
+        zone_humidities={},
+        valve_open={"living": False, "bedroom": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=-10.0,
+        cloud_coverage_pct=100.0,
+        weather_condition="cloudy",
+    )
+    fc_cold = [ForecastStep(tel_n.timestamp_utc + timedelta(hours=h), -10.0, 100.0, "cloudy") for h in range(1, 9)]
+    dec_night = opt.decide(
+        cfg, obs_n, tel_n, fc_cold, {"living": False, "bedroom": False}, {}, tel_n.timestamp_utc.timestamp(),
+        season_mode="heating", schedule_enabled=True, local_tz_name="Europe/Warsaw",
+        zone_schedule_h=sched_night, adaptive_cold_setback=True,
+    )
+    assert dec_night.effective_lower_target_c["living"] > 21.8
+    assert dec_night.effective_lower_target_c["bedroom"] == 18.8
+

@@ -145,6 +145,7 @@ class ZoneConfig:
     schedule_entity: str | None = None
     eco_heat_c: float | None = None
     eco_cool_c: float | None = None
+    adaptive_cold_setback: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -179,6 +180,7 @@ class ZoneConfig:
             schedule_entity=data.get("schedule_entity") or None,
             eco_heat_c=float(data["eco_heat_c"]) if data.get("eco_heat_c") is not None else None,
             eco_cool_c=float(data["eco_cool_c"]) if data.get("eco_cool_c") is not None else None,
+            adaptive_cold_setback=bool(data.get("adaptive_cold_setback", True)),
         )
 
 

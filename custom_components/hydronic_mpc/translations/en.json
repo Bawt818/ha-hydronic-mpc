@@ -108,10 +108,12 @@
               "humidity_entity": "Room Humidity Sensor",
               "schedule_entity": "Zone Schedule Override (Optional)",
               "cooling_priority_offset_c": "Cooling Priority Offset (°C)",
-              "pv_precharge_max_c": "Max PV Pre-Charge Overheat (°C)"
+              "pv_precharge_max_c": "Max PV Pre-Charge Overheat (°C)",
+              "adaptive_cold_setback": "Reduce Eco Setback in Cold Weather"
             },
             "data_description": {
-              "schedule_entity": "Optional HA Schedule helper (e.g., schedule.office). Leave empty to follow Scheduler Card or hub default."
+              "schedule_entity": "Optional HA Schedule helper (e.g., schedule.office). Leave empty to follow Scheduler Card or hub default.",
+              "adaptive_cold_setback": "Shrinks Eco drop during freezing weather for faster recovery. Turn off for bedrooms that should always cool fully to Eco."
             }
           }
         }
@@ -223,10 +225,12 @@
               "humidity_entity": "Room Humidity Sensor",
               "schedule_entity": "Zone Schedule Override (Optional)",
               "cooling_priority_offset_c": "Cooling Priority Offset (°C)",
-              "pv_precharge_max_c": "Max PV Pre-Charge Overheat (°C)"
+              "pv_precharge_max_c": "Max PV Pre-Charge Overheat (°C)",
+              "adaptive_cold_setback": "Reduce Eco Setback in Cold Weather"
             },
             "data_description": {
-              "schedule_entity": "Optional HA Schedule helper (e.g., schedule.office). Leave empty to follow Scheduler Card or hub default."
+              "schedule_entity": "Optional HA Schedule helper (e.g., schedule.office). Leave empty to follow Scheduler Card or hub default.",
+              "adaptive_cold_setback": "Shrinks Eco drop during freezing weather for faster recovery. Turn off for bedrooms that should always cool fully to Eco."
             }
           }
         }
@@ -270,10 +274,12 @@
               "humidity_entity": "Room Humidity Sensor",
               "schedule_entity": "Zone Schedule Override (Optional)",
               "cooling_priority_offset_c": "Cooling Priority Offset (°C)",
-              "pv_precharge_max_c": "Max PV Pre-Charge Overheat (°C)"
+              "pv_precharge_max_c": "Max PV Pre-Charge Overheat (°C)",
+              "adaptive_cold_setback": "Reduce Eco Setback in Cold Weather"
             },
             "data_description": {
-              "schedule_entity": "Optional HA Schedule helper (e.g., schedule.office). Leave empty to follow Scheduler Card or hub default."
+              "schedule_entity": "Optional HA Schedule helper (e.g., schedule.office). Leave empty to follow Scheduler Card or hub default.",
+              "adaptive_cold_setback": "Shrinks Eco drop during freezing weather for faster recovery. Turn off for bedrooms that should always cool fully to Eco."
             }
           }
         }

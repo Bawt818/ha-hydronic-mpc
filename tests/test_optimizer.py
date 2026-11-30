@@ -3585,3 +3585,117 @@ def test_mid_cycle_close_penalty_released_above_upper_target():
     assert dec_in.recommended_valves["pola"] is True
 
 
+def test_mid_cycle_hold_reason_omitted_when_penalty_zero():
+    cfg = _build_test_cfg()
+    cfg.tuning.deadband_c = 0.15
+    cfg.tuning.mid_cycle_close_penalty = 0.0
+    cfg.tuning.cold_keep_open_bonus = 0.22
+    opt = HydronicMPCOptimizer()
+    t_now = datetime(2026, 11, 30, 10, 0, tzinfo=timezone.utc)
+    fc = [ForecastStep(t_now + timedelta(hours=h), 2.0, 95.0, "cloudy") for h in range(1, 9)]
+    old_change = {z.id: t_now.timestamp() - 3600 for z in cfg.zones}
+
+    obs = CoupledThermalObserver(cfg, {"living": 21.1, "office": 21.5, "pola": 21.40})
+    obs.t_slab = [21.2, 21.5, 21.45]
+    tel = TelemetrySnapshot(
+        timestamp_utc=t_now,
+        zone_temps={"living": 21.1, "office": 21.5, "pola": 21.40},
+        zone_humidities={},
+        valve_open={"living": True, "office": False, "pola": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=5000.0,
+        flow_in_temp=30.0,
+        flow_out_temp=26.0,
+        outdoor_temp=2.0,
+        cloud_coverage_pct=95.0,
+        weather_condition="cloudy",
+        heating_cycle_age_s=1800.0,
+    )
+    dec = opt.decide(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {"living": True, "office": False, "pola": True},
+        old_change,
+        t_now.timestamp(),
+        season_mode="heating",
+        schedule_enabled=False,
+    )
+    assert dec.recommended_valves["pola"] is True
+    assert dec.zone_reasons["pola"] != "mid_cycle_hold"
+
+
+def test_high_excess_slab_charge_tightens_upper_bound_and_blocks_flow_buddy_draft():
+    cfg = _build_test_cfg()
+    cfg.tuning.deadband_c = 0.15
+    opt = HydronicMPCOptimizer()
+    t_now = datetime(2026, 11, 30, 10, 0, tzinfo=timezone.utc)
+    fc = [ForecastStep(t_now + timedelta(hours=h), 2.0, 95.0, "cloudy") for h in range(1, 9)]
+    old_change = {z.id: t_now.timestamp() - 3600 for z in cfg.zones}
+
+    # 1) Normal equilibrium slab (excess_slab == 0) keeps full +0.15 upper deadband (22.15)
+    obs_eq = CoupledThermalObserver(cfg, {"living": 22.0, "office": 21.5, "pola": 21.5})
+    obs_eq.t_slab = [22.8, 21.7, 21.7]
+    tel_eq = TelemetrySnapshot(
+        timestamp_utc=t_now,
+        zone_temps={"living": 22.0, "office": 21.5, "pola": 21.5},
+        zone_humidities={},
+        valve_open={"living": False, "office": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=2.0,
+        cloud_coverage_pct=95.0,
+        weather_condition="cloudy",
+    )
+    dec_eq = opt.decide(
+        cfg,
+        obs_eq,
+        tel_eq,
+        fc,
+        {"living": False, "office": False, "pola": False},
+        old_change,
+        t_now.timestamp(),
+        season_mode="heating",
+        schedule_enabled=False,
+    )
+    assert dec_eq.effective_upper_target_c["living"] == 22.15
+
+    # 2) Heavy slab charge ((23.38 - 21.55) - 1.125 = 0.705 >= 0.70) tapers upper bound to exact 22.00
+    # and prevents Living (cur_op = 22.10 > 22.00) from being drafted as a flow buddy by Office.
+    obs_hot = CoupledThermalObserver(cfg, {"living": 21.55, "office": 21.0, "pola": 21.8})
+    obs_hot.t_slab = [23.38, 21.1, 22.0]
+    tel_hot = TelemetrySnapshot(
+        timestamp_utc=t_now,
+        zone_temps={"living": 21.55, "office": 21.0, "pola": 21.8},
+        zone_humidities={},
+        valve_open={"living": False, "office": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=2.0,
+        cloud_coverage_pct=95.0,
+        weather_condition="cloudy",
+    )
+    dec_hot = opt.decide(
+        cfg,
+        obs_hot,
+        tel_hot,
+        fc,
+        {"living": False, "office": False, "pola": False},
+        old_change,
+        t_now.timestamp(),
+        season_mode="heating",
+        schedule_enabled=False,
+    )
+    assert dec_hot.effective_upper_target_c["living"] == 22.0
+    assert dec_hot.recommended_valves["living"] is False
+
+
+

@@ -225,6 +225,10 @@ def _zone_form_schema(
                     vol.Required(
                         "pv_precharge_max_c", default=float(d.get("pv_precharge_max_c", 0.35))
                     ): NumberSelector(NumberSelectorConfig(min=0.0, max=1.5, step=0.05, mode=NumberSelectorMode.BOX)),
+                    vol.Required(
+                        "adaptive_cold_setback",
+                        default=bool(d.get("adaptive_cold_setback", True)),
+                    ): BooleanSelector(),
                 }
             ),
             {"collapsed": True},
@@ -274,6 +278,9 @@ def _zone_payload_from_input(
             "night_setback_c": float(flat.get("night_setback_c", base.get("night_setback_c", 0.0))),
             "schedule_entity": flat.get(CONF_SCHEDULE_ENTITY) or None,
             "pv_precharge_max_c": float(flat.get("pv_precharge_max_c", 0.35)),
+            "adaptive_cold_setback": bool(
+                flat.get("adaptive_cold_setback", base.get("adaptive_cold_setback", True))
+            ),
         }
     )
     base.pop("thermal_mass", None)

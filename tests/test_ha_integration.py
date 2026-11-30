@@ -1878,3 +1878,40 @@ def test_climate_operative_current_temp_and_brine_trim_persistence():
 
     asyncio.run(_run())
 
+
+def test_zone_adaptive_cold_setback_config_roundtrip():
+    _install_ha_mocks({})
+    cf_mod = importlib.import_module("custom_components.hydronic_mpc.config_flow")
+    models_mod = importlib.import_module("custom_components.hydronic_mpc.engine.models")
+
+    p_default = cf_mod._zone_payload_from_input(
+        "living",
+        {
+            "name": "Living",
+            "temp_entity": "sensor.t_liv",
+            "valve_entities": ["switch.v_liv"],
+            "hydraulic_weight": 5.0,
+            "floor_area_m2": 30.0,
+        },
+    )
+    assert p_default["adaptive_cold_setback"] is True
+    assert models_mod.ZoneConfig.from_dict(p_default).adaptive_cold_setback is True
+
+    p_bed = cf_mod._zone_payload_from_input(
+        "bedroom",
+        {
+            "name": "Bedroom",
+            "temp_entity": "sensor.t_bed",
+            "valve_entities": ["switch.v_bed"],
+            "hydraulic_weight": 2.0,
+            "floor_area_m2": 16.0,
+            "schedule_cooling_pv": {
+                "adaptive_cold_setback": False,
+                "pv_precharge_max_c": 0.25,
+            },
+        },
+    )
+    assert p_bed["adaptive_cold_setback"] is False
+    assert models_mod.ZoneConfig.from_dict(p_bed).adaptive_cold_setback is False
+
+
