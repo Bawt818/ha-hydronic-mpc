@@ -817,7 +817,7 @@ class HydronicMPCOptimizer:
                                 rhs[i],
                                 tuning.rh_comfort_coeff,
                             )
-                            < config.zones[i].target_heat_c + tuning.deadband_c
+                            < high_h[k][i]
                         )
                         for i in range(n)
                     ]
@@ -865,45 +865,59 @@ class HydronicMPCOptimizer:
                             u_k.append(t_op_cur < comfort_h[k][i])
 
                 open_w_k = sum(z.hydraulic_weight for z, u in zip(config.zones, u_k) if u)
+                cand_total_w = tuning.always_on_weight + open_w_k
                 q_per_w = max(
                     0.0,
                     ((u_always + u_ctrl_sum) / max(1.0, total_house_w))
                     * (t_curve_ref - t_out_h[k]),
                 )
-                q_curve = q_per_w * (tuning.always_on_weight + open_w_k)
-
-                deficit_num = 0.0
-                for i, z in enumerate(config.zones):
-                    if u_k[i]:
-                        q_loss_i = max(0.0, u_ctrl_eff[i] * (t_curve_ref - t_out_h[k]))
-                        ts_eq_i = t_curve_ref + q_loss_i / max(10.0, z.g_sa_wk)
-                        deficit_num += z.hydraulic_weight * (ts_eq_i - ts[i])
-
-                if any(u_k):
-                    mean_slab_def = clamp(
-                        deficit_num / max(0.1, tuning.always_on_weight + open_w_k),
-                        -0.8,
-                        2.0,
-                    )
-                    hp_w_fb = clamp(
-                        q_curve + 0.15 * tuning.nominal_hp_power_w * mean_slab_def,
-                        0.55 * q_curve,
-                        tuning.nominal_hp_power_w,
-                    )
-                else:
-                    hp_w_fb = clamp(q_curve, 0.0, 0.35 * tuning.nominal_hp_power_w)
-
+                active_per_w = 0.0
                 if k == 0 and is_heating_now:
                     actual_w = (
                         float(telemetry.hp_heat_output_w)
                         if (telemetry.hp_heat_output_w and telemetry.hp_heat_output_w > 500.0)
                         else tuning.nominal_hp_power_w
                     )
-                    hp_w = max(hp_w_fb, 0.40 * actual_w)
-                else:
-                    hp_w = hp_w_fb
+                    cur_total_w = max(0.1, tuning.always_on_weight + cur_open_w)
+                    active_per_w = 0.40 * actual_w / max(cur_total_w, cand_total_w)
 
-                q_ufh = compute_ufh_power_w(config, u_k, hp_w)
+                if any(u_k):
+                    base_per_w = max(q_per_w, active_per_w)
+                    hp_per_w_nom = tuning.nominal_hp_power_w / max(1.0, total_house_w)
+                    zone_per_w: list[float] = []
+                    ctrl_heat_sum = 0.0
+                    for i, z in enumerate(config.zones):
+                        if u_k[i]:
+                            q_loss_i = max(0.0, u_ctrl_eff[i] * (t_curve_ref - t_out_h[k]))
+                            ts_eq_i = t_curve_ref + q_loss_i / max(10.0, z.g_sa_wk)
+                            def_i = clamp(ts_eq_i - ts[i], -0.8, 2.0)
+                            z_pw = max(0.55 * q_per_w, q_per_w + 0.15 * hp_per_w_nom * def_i)
+                            z_pw = max(z_pw, active_per_w)
+                            zone_per_w.append(z_pw)
+                            ctrl_heat_sum += z.hydraulic_weight * z_pw
+                        else:
+                            zone_per_w.append(base_per_w)
+
+                    ao_heat = tuning.always_on_weight * base_per_w
+                    total_raw_heat = ao_heat + ctrl_heat_sum
+                    cap_scale = (
+                        tuning.nominal_hp_power_w / total_raw_heat
+                        if total_raw_heat > tuning.nominal_hp_power_w
+                        else 1.0
+                    )
+                    q_ufh = [
+                        (
+                            (z.hydraulic_weight * zone_per_w[i] if u_k[i] else 0.0)
+                            + z.pass_through_weight * base_per_w
+                        )
+                        * cap_scale
+                        for i, z in enumerate(config.zones)
+                    ]
+                else:
+                    q_curve = q_per_w * cand_total_w
+                    hp_w_fb = clamp(q_curve, 0.0, 0.35 * tuning.nominal_hp_power_w)
+                    hp_w = max(hp_w_fb, active_per_w * cand_total_w)
+                    q_ufh = compute_ufh_power_w(config, u_k, hp_w)
                 ta, ts, db = step_thermal_model(
                     config,
                     ta,
@@ -1152,7 +1166,7 @@ class HydronicMPCOptimizer:
                         )
                         if (
                             cur_ops[i] > open_thresh
-                            and cur_open_w >= tuning.min_active_flow_weight
+                            and (cur_open_w == 0.0 or cur_open_w >= tuning.min_active_flow_weight)
                         ):
                             cost += tuning.mid_cycle_open_penalty
 
@@ -1266,7 +1280,7 @@ class HydronicMPCOptimizer:
                     and tuning.mid_cycle_open_penalty > 0.0
                     and is_heating_now
                     and mid_cycle_mature
-                    and cur_open_w >= tuning.min_active_flow_weight
+                    and (cur_open_w == 0.0 or cur_open_w >= tuning.min_active_flow_weight)
                     and cur_ops[i] < comfort_h[0][i]
                 ):
                     zone_reasons[z.id] = "mid_cycle_open_blocked"
@@ -1301,6 +1315,10 @@ class HydronicMPCOptimizer:
                     and cur_ops[i] < comfort_h[0][i] - tuning.deadband_c
                 ):
                     zone_reasons[z.id] = "day_deferral"
+                elif cur_ops[i] < low_h[0][i]:
+                    zone_reasons[z.id] = (
+                        "coast_to_target" if coast_peak_i >= low_h[0][i] else "deferred"
+                    )
                 else:
                     zone_reasons[z.id] = "at_target"
 

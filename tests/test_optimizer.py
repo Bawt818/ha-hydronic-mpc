@@ -3543,20 +3543,20 @@ def test_mid_cycle_close_penalty_released_above_upper_target():
     assert dec_over.zone_reasons["pola"] == "overheat_guard"
 
     # Case A2: Pola just above Comfort (21.50 <= op < 21.65) with warm slab & active heating -> closes cleanly before hitting high_h
-    fc_mild = [ForecastStep(t_now + timedelta(hours=h), 6.0, 95.0, "cloudy") for h in range(1, 9)]
-    obs_comfort = CoupledThermalObserver(cfg, {"living": 21.2, "office": 21.5, "pola": 21.42})
-    obs_comfort.t_slab = [21.3, 21.5, 21.95]  # pola op = 0.7*21.42 + 0.3*21.95 = 21.579 in [21.50, 21.65)
+    fc_mild = [ForecastStep(t_now + timedelta(hours=h), 9.0, 95.0, "cloudy") for h in range(1, 9)]
+    obs_comfort = CoupledThermalObserver(cfg, {"living": 21.2, "office": 21.5, "pola": 21.40})
+    obs_comfort.t_slab = [21.3, 21.5, 22.20]  # pola op = 0.7*21.40 + 0.3*22.20 = 21.640 in [21.50, 21.65)
     tel_comfort = TelemetrySnapshot(
         timestamp_utc=t_now,
-        zone_temps={"living": 21.2, "office": 21.5, "pola": 21.42},
+        zone_temps={"living": 21.2, "office": 21.5, "pola": 21.40},
         zone_humidities={},
         valve_open={"living": True, "office": False, "pola": True},
         compressor_on=True,
         hp_status="heating",
-        hp_heat_output_w=10000.0,
+        hp_heat_output_w=10500.0,
         flow_in_temp=31.0,
         flow_out_temp=26.5,
-        outdoor_temp=6.0,
+        outdoor_temp=9.0,
         cloud_coverage_pct=95.0,
         weather_condition="cloudy",
         heating_cycle_age_s=1800.0,
@@ -3794,6 +3794,169 @@ def test_small_zone_below_low_does_not_close_when_mid_cycle_close_penalty_zero()
     )
     assert dec.recommended_valves["living"] is True
     assert dec.recommended_valves["office"] is True
+
+
+def test_mid_cycle_open_penalty_applies_when_all_controlled_valves_closed():
+    from engine.schedule import build_zone_schedule_horizon, make_scheduler_card_evaluator
+    from zoneinfo import ZoneInfo
+
+    cfg = _build_test_cfg()
+    cfg.tuning.deadband_c = 0.15
+    cfg.tuning.min_active_flow_weight = 2.5
+    cfg.tuning.mid_cycle_open_penalty = 0.50
+    opt = HydronicMPCOptimizer()
+    tz = ZoneInfo("Europe/Warsaw")
+    t_local = datetime(2026, 11, 30, 20, 9, tzinfo=tz)
+    t_now = t_local.astimezone(timezone.utc)
+    dts = [
+        t_local if k == 0 else t_local + timedelta(minutes=int((k + 0.5) * 30))
+        for k in range(16)
+    ]
+    attrs_sched = {
+        "weekdays": ["daily"],
+        "timeslots": ["00:00:00 - 16:00:00", "16:00:00 - 23:30:00", "23:30:00 - 00:00:00"],
+        "actions": [
+            {"service": "climate.set_preset_mode", "data": {"preset_mode": "eco"}},
+            {"service": "climate.set_preset_mode", "data": {"preset_mode": "comfort"}},
+            {"service": "climate.set_preset_mode", "data": {"preset_mode": "eco"}},
+        ],
+    }
+    zone_sched = [
+        build_zone_schedule_horizon(
+            dts,
+            make_scheduler_card_evaluator([attrs_sched], z.target_heat_c, z.target_heat_c - 0.6),
+            z.target_heat_c,
+            z.target_heat_c - 0.6,
+            "comfort",
+        )
+        for z in cfg.zones
+    ]
+    sched_h = [[zone_sched[i][k] for i in range(len(cfg.zones))] for k in range(len(dts))]
+    fc = [ForecastStep(t_now + timedelta(hours=h), 2.0, 100.0, "cloudy") for h in range(1, 9)]
+
+    # Mature heating cycle with all controlled valves closed (cur_open_w == 0.0, AO-only tail):
+    # Pola closed at op = 21.395 (target = 21.5, low_h = 21.35 -> above open_thresh) must be blocked!
+    obs = CoupledThermalObserver(cfg, {"living": 22.4, "office": 21.9, "pola": 21.20})
+    obs.t_slab = [22.8, 22.0, 21.85]  # pola op = 0.7*21.20 + 0.3*21.85 = 21.395 in [21.35, 21.50)
+    tel = TelemetrySnapshot(
+        timestamp_utc=t_now,
+        zone_temps={"living": 22.4, "office": 21.9, "pola": 21.20},
+        zone_humidities={},
+        valve_open={"living": False, "office": False, "pola": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=9000.0,
+        flow_in_temp=30.0,
+        flow_out_temp=26.0,
+        outdoor_temp=2.0,
+        cloud_coverage_pct=100.0,
+        weather_condition="cloudy",
+        heating_cycle_age_s=2100.0,
+    )
+    dec = opt.decide(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {"living": False, "office": False, "pola": False},
+        {z.id: t_now.timestamp() - 3600.0 for z in cfg.zones},
+        t_now.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+        zone_schedule_h=sched_h,
+    )
+    assert dec.recommended_valves["pola"] is False
+    assert dec.zone_reasons["pola"] == "mid_cycle_open_blocked"
+
+
+def test_warm_slab_small_zone_below_low_not_sacrificed_for_colder_zone():
+    zones = [
+        ZoneConfig(
+            id="office",
+            name="Office",
+            temp_entity="sensor.t_off",
+            valve_entities=["switch.v_off"],
+            hydraulic_weight=1.0,
+            c_slab_mj_k=10.0,
+            c_air_mj_k=3.0,
+            g_sa_wk=200.0,
+            u_out_wk=22.0,
+            target_heat_c=22.5,
+        ),
+        ZoneConfig(
+            id="bedroom",
+            name="Bedroom",
+            temp_entity="sensor.t_bed",
+            valve_entities=["switch.v_bed"],
+            hydraulic_weight=2.0,
+            c_slab_mj_k=10.0,
+            c_air_mj_k=3.0,
+            g_sa_wk=220.0,
+            u_out_wk=24.0,
+            target_heat_c=20.0,
+        ),
+        ZoneConfig(
+            id="kuba",
+            name="Kuba",
+            temp_entity="sensor.t_kub",
+            valve_entities=["switch.v_kub"],
+            hydraulic_weight=3.0,
+            c_slab_mj_k=12.0,
+            c_air_mj_k=4.0,
+            g_sa_wk=260.0,
+            u_out_wk=18.0,
+            target_heat_c=20.6,
+        ),
+    ]
+    cfg = SystemConfig(
+        latitude=52.23,
+        longitude=21.01,
+        zones=zones,
+        tuning=TuningConfig(
+            always_on_weight=6.0,
+            nominal_hp_power_w=10500.0,
+            min_active_flow_weight=2.5,
+            deadband_c=0.15,
+            mid_cycle_close_penalty=0.0,
+            switch_penalty=0.02,
+        ),
+    )
+    opt = HydronicMPCOptimizer()
+    t_now = datetime(2026, 11, 30, 18, 44, tzinfo=timezone.utc)
+    fc = [ForecastStep(t_now + timedelta(hours=h), 2.0, 100.0, "cloudy") for h in range(1, 9)]
+
+    obs = CoupledThermalObserver(cfg, {"office": 21.41, "bedroom": 18.59, "kuba": 20.19})
+    obs.t_slab = [23.60, 20.13, 21.01]  # office op = 22.07 (< low 22.35, coast = 22.02) with warm slab
+    tel = TelemetrySnapshot(
+        timestamp_utc=t_now,
+        zone_temps={"office": 21.41, "bedroom": 18.59, "kuba": 20.19},
+        zone_humidities={},
+        valve_open={"office": True, "bedroom": True, "kuba": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=10500.0,
+        flow_in_temp=31.0,
+        flow_out_temp=27.0,
+        outdoor_temp=2.0,
+        cloud_coverage_pct=100.0,
+        weather_condition="cloudy",
+        heating_cycle_age_s=600.0,
+    )
+    dec = opt.decide(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {"office": True, "bedroom": True, "kuba": True},
+        {z.id: t_now.timestamp() - 3600.0 for z in cfg.zones},
+        t_now.timestamp(),
+        season_mode="heating",
+        schedule_enabled=False,
+    )
+    assert dec.recommended_valves["bedroom"] is True
+    assert dec.recommended_valves["office"] is True
+
 
 
 
