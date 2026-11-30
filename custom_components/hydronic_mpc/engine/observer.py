@@ -5,7 +5,12 @@ import math
 from collections import deque
 from typing import Any
 
-from .comfort import is_dew_point_safe, operative_temperature
+from .comfort import (
+    envelope_radiant_offset_c,
+    is_dew_point_safe,
+    operative_temperature,
+    zone_window_u_wk,
+)
 from .linalg import eye, mat_add, mat_inv, mat_mul, mat_sub, transpose, zeros
 from .models import SystemConfig, TelemetrySnapshot, ZoneEstimate
 from .thermal import compute_ufh_power_w, step_thermal_model
@@ -56,6 +61,7 @@ class CoupledThermalObserver:
         self._last_q_int: dict[str, float] = {}
         self._last_q_int_burst_ts: dict[str, float] = {}
         self._initialized_from_sensors: bool = bool(initial_temps)
+        self.t_out_slow: float | None = None
 
     def _initial_cov(self) -> list[list[float]]:
         dim = 3 * self.n
@@ -355,16 +361,43 @@ class CoupledThermalObserver:
             telemetry.outdoor_temp,
         )
 
-        # 5. Build diagnostic zone estimates
+        # 5. Update 6h outdoor wall lag and build diagnostic zone estimates
+        if math.isfinite(telemetry.outdoor_temp):
+            if self.t_out_slow is None or not math.isfinite(self.t_out_slow):
+                self.t_out_slow = float(telemetry.outdoor_temp)
+            elif dt_s > 0.0:
+                alpha_out = 1.0 - math.exp(-dt_s / 21600.0)
+                self.t_out_slow = self.t_out_slow + alpha_out * (
+                    float(telemetry.outdoor_temp) - self.t_out_slow
+                )
+
+        t_out_wall = (
+            self.t_out_slow
+            if self.t_out_slow is not None
+            else telemetry.outdoor_temp
+        )
         estimates: list[ZoneEstimate] = []
         for i, z in enumerate(self.config.zones):
             rh = telemetry.zone_humidities.get(z.id)
+            win_u = zone_window_u_wk(
+                self.config.windows, z.id, telemetry.shutter_closures
+            )
+            env_off = envelope_radiant_offset_c(
+                self.t_air[i],
+                telemetry.outdoor_temp,
+                t_out_wall,
+                z.u_out_wk * self.u_out_scale.get(z.id, 1.0),
+                z.c_slab_mj_k,
+                window_eff_u_wk=win_u,
+                coeff=self.config.tuning.envelope_radiant_coeff,
+            )
             t_op = operative_temperature(
                 self.t_air[i],
                 self.t_slab[i],
                 alpha=z.operative_alpha,
                 rh_pct=rh,
                 rh_coeff=self.config.tuning.rh_comfort_coeff,
+                env_offset_c=env_off,
             )
             _, dp = is_dew_point_safe(
                 self.t_air[i],
@@ -390,6 +423,7 @@ class CoupledThermalObserver:
                     solar_mult=self.solar_mult.get(z.id, 1.0),
                     dew_point_c=dp,
                     sensor_healthy=healthy,
+                    env_radiant_offset_c=env_off,
                 )
             )
         return estimates
@@ -498,6 +532,7 @@ class CoupledThermalObserver:
             "horizon_mae_c": dict(self.horizon_mae_c),
             "zone_horizon_mae_c": {k: dict(v) for k, v in self.zone_horizon_mae_c.items()},
             "last_seen_temp_ts": dict(self._last_seen_temp_ts),
+            "t_out_slow": self.t_out_slow,
         }
 
     @classmethod
@@ -549,4 +584,9 @@ class CoupledThermalObserver:
         obs._last_seen_temp_ts = {
             str(k): float(v) for k, v in data.get("last_seen_temp_ts", {}).items()
         }
+        raw_t_out_slow = data.get("t_out_slow")
+        if raw_t_out_slow is not None:
+            val_tos = float(raw_t_out_slow)
+            if math.isfinite(val_tos):
+                obs.t_out_slow = val_tos
         return obs

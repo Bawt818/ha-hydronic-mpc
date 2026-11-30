@@ -6,7 +6,13 @@ import math
 import time
 from zoneinfo import ZoneInfo
 
-from .comfort import clamp, is_dew_point_safe, operative_temperature
+from .comfort import (
+    clamp,
+    envelope_radiant_offset_c,
+    is_dew_point_safe,
+    operative_temperature,
+    zone_window_u_wk,
+)
 from .models import (
     ControlDecision,
     ForecastStep,
@@ -464,6 +470,7 @@ class HydronicMPCOptimizer:
         commit_steps = max(1, int(round(60.0 / max(10, tuning.step_minutes))))
 
         u_scales = [observer.u_out_scale.get(z.id, 1.0) for z in config.zones]
+        u_ctrl_eff = [z.u_out_wk * u_scales[i] for i, z in enumerate(config.zones)]
         cur_vec = [bool(current_valves.get(z.id, False)) for z in config.zones]
         rhs = [telemetry.zone_humidities.get(z.id) for z in config.zones]
         last_seen = [observer._last_seen_temp_ts.get(z.id, now_ts) for z in config.zones]
@@ -478,15 +485,52 @@ class HydronicMPCOptimizer:
         n_heat = max(1, sum(1 for z in config.zones if z.hvac_mode == "heat"))
         zone_weights = [1.0 if z.hvac_mode == "heat" else 0.0 for z in config.zones]
         total_zone_w = float(n_heat)
-        cur_ops = [
-            operative_temperature(
-                observer.t_air[i],
-                observer.t_slab[i],
-                z.operative_alpha,
+
+        win_u_i = [
+            zone_window_u_wk(config.windows, z.id, telemetry.shutter_closures)
+            for z in config.zones
+        ]
+        t_out_wall_0 = (
+            observer.t_out_slow
+            if observer.t_out_slow is not None
+            else telemetry.outdoor_temp
+        )
+        wall_step_alpha = 1.0 - math.exp(-step_s / 21600.0)
+        t_out_wall_h: list[float] = []
+        tw = t_out_wall_0
+        for k in range(n_steps):
+            tw = tw + wall_step_alpha * (t_out_h[k] - tw)
+            t_out_wall_h.append(tw)
+
+        def _zone_t_op(i: int, ta_i: float, ts_i: float, t_win: float, t_wall: float) -> float:
+            z_i = config.zones[i]
+            env_off = envelope_radiant_offset_c(
+                ta_i,
+                t_win,
+                t_wall,
+                u_ctrl_eff[i],
+                z_i.c_slab_mj_k,
+                window_eff_u_wk=win_u_i[i],
+                coeff=tuning.envelope_radiant_coeff,
+            )
+            return operative_temperature(
+                ta_i,
+                ts_i,
+                z_i.operative_alpha,
                 rhs[i],
                 tuning.rh_comfort_coeff,
+                env_offset_c=env_off,
             )
-            for i, z in enumerate(config.zones)
+
+        cur_ops = [
+            _zone_t_op(
+                i,
+                observer.t_air[i],
+                observer.t_slab[i],
+                telemetry.outdoor_temp,
+                t_out_wall_0,
+            )
+            for i in range(n)
         ]
 
         is_cold_cloudy = (
@@ -496,7 +540,6 @@ class HydronicMPCOptimizer:
         is_heating_now = telemetry.compressor_on and telemetry.hp_status.lower() == "heating"
         max_ctrl_w = sum(z.hydraulic_weight for z in config.zones) or 1.0
         total_house_w = tuning.always_on_weight + max_ctrl_w
-        u_ctrl_eff = [z.u_out_wk * u_scales[i] for i, z in enumerate(config.zones)]
         u_ctrl_sum = sum(u_ctrl_eff)
         u_always = u_ctrl_sum * (tuning.always_on_weight / max(1.0, max_ctrl_w))
         t_curve_ref = max(
@@ -797,26 +840,19 @@ class HydronicMPCOptimizer:
             any_open = any(cand)
 
             cost = 0.0
-            peaks = [
-                operative_temperature(ta[i], ts[i], config.zones[i].operative_alpha, rhs[i], tuning.rh_comfort_coeff)
-                for i in range(n)
-            ]
-            end_op = peaks[:]
+            peaks = cur_ops[:]
+            end_op = cur_ops[:]
 
             for k in range(n_steps):
+                t_win_pre = telemetry.outdoor_temp if k == 0 else t_out_h[k - 1]
+                t_wall_pre = t_out_wall_0 if k == 0 else t_out_wall_h[k - 1]
                 if k < commit_steps:
                     u_k = cand
                 elif not schedule_enabled:
                     u_k = [
                         cand[i]
                         and (
-                            operative_temperature(
-                                ta[i],
-                                ts[i],
-                                config.zones[i].operative_alpha,
-                                rhs[i],
-                                tuning.rh_comfort_coeff,
-                            )
+                            _zone_t_op(i, ta[i], ts[i], t_win_pre, t_wall_pre)
                             < high_h[k][i]
                         )
                         for i in range(n)
@@ -829,9 +865,7 @@ class HydronicMPCOptimizer:
                         if not eligible[i]:
                             u_k.append(False)
                             continue
-                        t_op_cur = operative_temperature(
-                            ta[i], ts[i], z.operative_alpha, rhs[i], tuning.rh_comfort_coeff
-                        )
+                        t_op_cur = _zone_t_op(i, ta[i], ts[i], t_win_pre, t_wall_pre)
                         if use_zone_sched:
                             sk = zone_schedule_h[k][i]
                             if sk.mode == "eco" and not is_ramp_h[k][i] and pv_cov_h[k] <= 0.25:
@@ -936,9 +970,7 @@ class HydronicMPCOptimizer:
                 for i, z in enumerate(config.zones):
                     if z.hvac_mode != "heat":
                         continue
-                    t_op = operative_temperature(
-                        ta[i], ts[i], z.operative_alpha, rhs[i], tuning.rh_comfort_coeff
-                    )
+                    t_op = _zone_t_op(i, ta[i], ts[i], t_out_h[k], t_out_wall_h[k])
                     if k < steps_6h and t_op > peaks[i]:
                         peaks[i] = t_op
                     if k == n_steps - 1:

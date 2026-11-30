@@ -1288,6 +1288,9 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                     vol.Required("mid_cycle_open_penalty", default=t["mid_cycle_open_penalty"]): NumberSelector(
                         NumberSelectorConfig(min=0.0, max=1.0, step=0.05, mode=NumberSelectorMode.BOX)
                     ),
+                    vol.Required("envelope_radiant_coeff", default=t["envelope_radiant_coeff"]): NumberSelector(
+                        NumberSelectorConfig(min=0.0, max=2.0, step=0.1, mode=NumberSelectorMode.BOX)
+                    ),
                 }
             ),
             {"collapsed": True},

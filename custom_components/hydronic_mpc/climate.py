@@ -116,6 +116,7 @@ class HydronicZoneClimate(CoordinatorEntity[HydronicMPCCoordinator], ClimateEnti
             "operative_temperature": round(est.t_operative, 2),
             "air_temperature": round(est.t_air, 2),
             "estimated_slab_temperature": round(est.t_slab, 2),
+            "envelope_radiant_offset_c": round(est.env_radiant_offset_c, 2),
             "disturbance_bias_w": round(est.d_bias_w, 1),
             "solar_gain_w": round(est.solar_gain_w, 1),
             "ufh_power_w": round(est.ufh_power_w, 1),

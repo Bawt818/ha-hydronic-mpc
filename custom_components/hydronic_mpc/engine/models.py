@@ -221,6 +221,7 @@ class TuningConfig:
     pv_baseload_w: float = 400.0
     pv_self_consumption_bonus: float = 0.22
     rh_comfort_coeff: float = 0.01
+    envelope_radiant_coeff: float = 1.0
     brine_cycle_trim_enabled: bool = False
     brine_trim_min_minutes: int = 75
     brine_trim_drop_k: float = 2.2
@@ -347,6 +348,7 @@ class ZoneEstimate:
     solar_mult: float
     dew_point_c: float | None = None
     sensor_healthy: bool = True
+    env_radiant_offset_c: float = 0.0
 
 
 @dataclass

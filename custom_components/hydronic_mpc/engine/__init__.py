@@ -1,7 +1,13 @@
 """Pure-Python thermal physics, EKF observer, comfort, solar, and MPC engine."""
 from __future__ import annotations
 
-from .comfort import dew_point_c, is_dew_point_safe, operative_temperature
+from .comfort import (
+    dew_point_c,
+    envelope_radiant_offset_c,
+    is_dew_point_safe,
+    operative_temperature,
+    zone_window_u_wk,
+)
 from .models import (
     ControlDecision,
     CouplingConfig,
@@ -43,9 +49,11 @@ __all__ = [
     "compute_ufh_power_w",
     "compute_zone_solar_watts",
     "dew_point_c",
+    "envelope_radiant_offset_c",
     "is_dew_point_safe",
     "operative_temperature",
     "poa_irradiance",
     "solar_position",
     "step_thermal_model",
+    "zone_window_u_wk",
 ]

@@ -1980,4 +1980,69 @@ def test_valve_change_persists_dwell_timestamp_immediately():
     asyncio.run(_run())
 
 
+def test_envelope_radiant_climate_attr_and_tuning_default():
+    models_mod = importlib.import_module("custom_components.hydronic_mpc.engine.models")
+    assert models_mod.TuningConfig.from_dict({}).envelope_radiant_coeff == 1.0
+
+    states_map = {
+        "binary_sensor.comp": ("off", {}),
+        "sensor.hp_status": ("no_request", {}),
+        "sensor.t_out": ("-6.4", {}),
+        "sensor.t_liv": ("22.14", {}),
+        "switch.liv_1": ("off", {}),
+    }
+
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        climate_mod = importlib.import_module("custom_components.hydronic_mpc.climate")
+
+        hass = HomeAssistant(states_map)
+        entry = ConfigEntry(
+            "entry_env_rad",
+            {
+                "hub_name": "Env Rad Hub",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "outdoor_temp_entity": "sensor.t_out",
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.t_liv",
+                        "valve_entities": ["switch.liv_1"],
+                        "normally_closed": True,
+                        "hydraulic_weight": 9.0,
+                        "c_slab_mj_k": 35.0,
+                        "u_out_wk": 40.0,
+                    }
+                ],
+                "windows": [
+                    {
+                        "id": "w_liv",
+                        "zone_id": "living",
+                        "name": "Living S",
+                        "height_cm": 240,
+                        "width_cm": 600,
+                        "azimuth_deg": 180,
+                    }
+                ],
+            },
+        )
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        await coord.async_config_entry_first_refresh()
+        entry.runtime_data = coord
+
+        added = []
+        await climate_mod.async_setup_entry(hass, entry, added.extend)
+        clim = added[0]
+        attrs = clim.extra_state_attributes
+        assert "envelope_radiant_offset_c" in attrs
+        assert attrs["envelope_radiant_offset_c"] < -0.15
+        assert attrs["operative_temperature"] < attrs["air_temperature"]
+
+    asyncio.run(_run())
+
+
+
 

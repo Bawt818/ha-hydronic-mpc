@@ -15,6 +15,7 @@ from engine.models import (  # noqa: E402
     SystemConfig,
     TelemetrySnapshot,
     TuningConfig,
+    WindowConfig,
     ZoneConfig,
 )
 from engine.observer import CoupledThermalObserver  # noqa: E402
@@ -543,5 +544,82 @@ def test_u_out_scale_learns_faster_at_night_and_pauses_on_q_int_burst():
         300.0, tel_burst, {"living": 0.0, "bedroom": 0.0}, {"living": 1165.0, "bedroom": 216.0}
     )
     assert obs_night.u_out_scale["living"] == before_burst
+
+
+def test_observer_t_out_slow_lag_shutters_and_serialization():
+    cfg = _two_zone_cfg()
+    cfg.windows = [
+        WindowConfig("w1", "living", "Living S", 220, 400, 180.0, shutter_entity="cover.liv"),
+    ]
+    obs = CoupledThermalObserver(cfg, {"living": 22.0, "bedroom": 20.0})
+    obs.t_slab = [23.0, 20.5]
+    t0 = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
+
+    # First tick initializes t_out_slow to current outdoor_temp (+10.0 °C)
+    tel_init = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 22.0, "bedroom": 20.0},
+        zone_humidities={},
+        valve_open={"living": False, "bedroom": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=22.0,
+        flow_out_temp=22.0,
+        outdoor_temp=10.0,
+    )
+    obs.predict_and_update(300.0, tel_init, {"living": 0.0, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0})
+    assert obs.t_out_slow == 10.0
+
+    # Sudden drop to -10.0 °C held for 6h (72 x 300s steps): moves ~(1 - 1/e) of -20 K toward -10 °C
+    for k in range(1, 73):
+        tel_cold = TelemetrySnapshot(
+            timestamp_utc=t0 + timedelta(minutes=5 * k),
+            zone_temps={"living": 22.0, "bedroom": 20.0},
+            zone_humidities={},
+            valve_open={"living": False, "bedroom": False},
+            compressor_on=False,
+            hp_status="no_request",
+            hp_heat_output_w=0.0,
+            flow_in_temp=22.0,
+            flow_out_temp=22.0,
+            outdoor_temp=-10.0,
+            shutter_closures={"cover.liv": 0.0},
+        )
+        ests = obs.predict_and_update(
+            300.0, tel_cold, {"living": 0.0, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0}
+        )
+
+    assert obs.t_out_slow is not None
+    # Expected 10 + (-20)*(1 - exp(-1)) = 10 - 12.64 = -2.64 °C
+    assert -3.0 < obs.t_out_slow < -2.2
+    est_open = ests[0]
+    assert est_open.env_radiant_offset_c < -0.15
+    base_op = obs.t_air[0] * cfg.zones[0].operative_alpha + obs.t_slab[0] * (1.0 - cfg.zones[0].operative_alpha)
+    assert est_open.t_operative < base_op - 0.15
+
+    # Closing window shutter attenuates glass radiant chill
+    tel_closed = TelemetrySnapshot(
+        timestamp_utc=t0 + timedelta(minutes=5 * 73),
+        zone_temps={"living": 22.0, "bedroom": 20.0},
+        zone_humidities={},
+        valve_open={"living": False, "bedroom": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=22.0,
+        flow_out_temp=22.0,
+        outdoor_temp=-10.0,
+        shutter_closures={"cover.liv": 1.0},
+    )
+    ests_closed = obs.predict_and_update(
+        300.0, tel_closed, {"living": 0.0, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0}
+    )
+    assert ests_closed[0].env_radiant_offset_c > est_open.env_radiant_offset_c
+
+    # Serialization roundtrip preserves t_out_slow
+    restored = CoupledThermalObserver.from_dict(cfg, obs.to_dict())
+    assert restored.t_out_slow == obs.t_out_slow
+
 
 

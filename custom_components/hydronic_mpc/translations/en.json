@@ -576,7 +576,11 @@
               "min_flow_penalty": "Minimum Active Flow Penalty",
               "switch_penalty": "Valve Switch Penalty",
               "mid_cycle_close_penalty": "Mid-Cycle Valve Close Penalty",
-              "mid_cycle_open_penalty": "Mid-Cycle Valve Open Penalty"
+              "mid_cycle_open_penalty": "Mid-Cycle Valve Open Penalty",
+              "envelope_radiant_coeff": "Cold Wall/Window Radiant Factor (0 = off, 1 = physical)"
+            },
+            "data_description": {
+              "envelope_radiant_coeff": "Models the radiant chill from cold exterior walls and windows in operative temperature (0 disables, 1 uses physical heat-flux weighting)."
             }
           }
         }

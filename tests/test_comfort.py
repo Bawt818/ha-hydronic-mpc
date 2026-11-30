@@ -8,7 +8,14 @@ ENGINE_PARENT = Path(__file__).resolve().parents[1] / "custom_components" / "hyd
 if str(ENGINE_PARENT) not in sys.path:
     sys.path.insert(0, str(ENGINE_PARENT))
 
-from engine.comfort import dew_point_c, is_dew_point_safe, operative_temperature  # noqa: E402
+from engine.comfort import (  # noqa: E402
+    dew_point_c,
+    envelope_radiant_offset_c,
+    is_dew_point_safe,
+    operative_temperature,
+    zone_window_u_wk,
+)
+from engine.models import WindowConfig  # noqa: E402
 
 
 def test_operative_temperature_slab_and_humidity():
@@ -32,3 +39,50 @@ def test_dew_point_and_condensation_interlock():
     # Flow temperature safely above dew point + margin -> SAFE
     safe_ok, _ = is_dew_point_safe(24.0, 60.0, 18.5, margin_c=1.5)
     assert safe_ok
+
+
+def test_envelope_radiant_offset_and_window_shutters():
+    # Freezing winter weather with glazed Living Room geometry gives meaningful negative shift
+    shift_cold = envelope_radiant_offset_c(
+        t_air=22.14,
+        t_out_win=-6.4,
+        t_out_wall=-6.4,
+        u_out_eff_wk=40.0,
+        c_slab_mj_k=35.0,
+        window_eff_u_wk=15.0,
+        coeff=1.0,
+    )
+    assert -0.35 <= shift_cold <= -0.18
+
+    # Hot summer outdoor temperature gives small positive radiant shift
+    shift_hot = envelope_radiant_offset_c(
+        t_air=23.0,
+        t_out_win=32.0,
+        t_out_wall=30.0,
+        u_out_eff_wk=35.0,
+        c_slab_mj_k=35.0,
+        window_eff_u_wk=12.0,
+        coeff=1.0,
+    )
+    assert 0.0 < shift_hot <= 0.5
+
+    # Disabled when coeff=0.0, and clamped within [-1.0, 0.5] for extreme deltas
+    assert envelope_radiant_offset_c(22.0, -20.0, -20.0, 40.0, 35.0, coeff=0.0) == 0.0
+    assert envelope_radiant_offset_c(25.0, -80.0, -80.0, 200.0, 6.0, coeff=2.0) == -1.0
+    assert envelope_radiant_offset_c(18.0, 80.0, 80.0, 200.0, 6.0, coeff=2.0) == 0.5
+
+    # Window U estimation sums only matching zone and attenuates 30% when shutter closed
+    wins = [
+        WindowConfig("w1", "living", "Living S", 220, 300, 180.0, shutter_entity="cover.sh_1"),
+        WindowConfig("w2", "living", "Living W", 200, 200, 270.0),
+        WindowConfig("w3", "office", "Office N", 150, 150, 0.0),
+    ]
+    u_open = zone_window_u_wk(wins, "living", shutter_closures={"cover.sh_1": 0.0})
+    u_closed = zone_window_u_wk(wins, "living", shutter_closures={"cover.sh_1": 1.0})
+    assert abs(u_open - (6.6 + 4.0)) < 1e-6
+    assert abs(u_closed - (6.6 * 0.70 + 4.0)) < 1e-6
+
+    # operative_temperature keeps backward compatibility and adds env_offset_c when supplied
+    op_base = operative_temperature(22.0, 23.0, alpha=0.72, rh_pct=45.0)
+    op_shifted = operative_temperature(22.0, 23.0, alpha=0.72, rh_pct=45.0, env_offset_c=-0.3)
+    assert abs(op_shifted - (op_base - 0.3)) < 1e-6

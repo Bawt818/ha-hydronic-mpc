@@ -73,7 +73,12 @@ def _build_test_cfg() -> SystemConfig:
         longitude=21.01,
         zones=zones,
         windows=wins,
-        tuning=TuningConfig(min_active_flow_weight=4.5, min_dwell_minutes=25),
+        # Isolate legacy threshold fixtures; dedicated tests cover envelope_radiant_coeff=1.0
+        tuning=TuningConfig(
+            min_active_flow_weight=4.5,
+            min_dwell_minutes=25,
+            envelope_radiant_coeff=0.0,
+        ),
     )
 
 
@@ -507,6 +512,7 @@ def _build_schedule_cfg() -> SystemConfig:
             pv_installed_kwp=19.2,
             pv_hp_elec_power_w=2000.0,
             pv_baseload_w=400.0,
+            envelope_radiant_coeff=0.0,
         ),
     )
 
@@ -3449,6 +3455,7 @@ def test_min_flow_blocked_not_reported_when_another_zone_open():
             switch_penalty=0.02,
             deadband_c=0.20,
             solar_morning_forgiveness_c=0.0,
+            envelope_radiant_coeff=0.0,
         ),
     )
     opt = HydronicMPCOptimizer()
@@ -3956,6 +3963,91 @@ def test_warm_slab_small_zone_below_low_not_sacrificed_for_colder_zone():
     )
     assert dec.recommended_valves["bedroom"] is True
     assert dec.recommended_valves["office"] is True
+
+
+def test_envelope_radiant_cooling_triggers_heating_earlier_at_minus_6_c():
+    living = ZoneConfig(
+        id="living",
+        name="Living",
+        temp_entity="sensor.t_liv",
+        valve_entities=["switch.v_liv"],
+        hydraulic_weight=9.0,
+        c_slab_mj_k=35.0,
+        c_air_mj_k=11.5,
+        g_sa_wk=750.0,
+        u_out_wk=40.0,
+        base_gain_w=850.0,
+        target_heat_c=22.0,
+    )
+    wins = [
+        WindowConfig("w_liv", "living", "Living S", 240, 625, azimuth_deg=180, tilt_deg=90),
+    ]
+
+    def _run(outdoor_c: float, coeff: float):
+        cfg = SystemConfig(
+            latitude=52.23,
+            longitude=21.01,
+            zones=[living],
+            windows=wins,
+            tuning=TuningConfig(
+                min_active_flow_weight=4.5,
+                deadband_c=0.15,
+                envelope_radiant_coeff=coeff,
+            ),
+        )
+        obs = CoupledThermalObserver(cfg, {"living": 21.98})
+        obs.t_slab = [22.15]  # base op = 22.03, safely above low_h (21.85) without envelope chill
+        obs.t_out_slow = outdoor_c
+        t0 = datetime(2026, 12, 1, 18, 0, tzinfo=timezone.utc)
+        tel = TelemetrySnapshot(
+            timestamp_utc=t0,
+            zone_temps={"living": 21.98},
+            zone_humidities={},
+            valve_open={"living": False},
+            compressor_on=False,
+            hp_status="no_request",
+            hp_heat_output_w=0.0,
+            flow_in_temp=22.0,
+            flow_out_temp=22.0,
+            outdoor_temp=outdoor_c,
+            cloud_coverage_pct=100.0,
+            weather_condition="cloudy",
+        )
+        # First update observer at t0 so est.t_operative uses identical state/temp
+        ests = obs.predict_and_update(0.0, tel, {"living": 0.0}, {"living": 0.0})
+        fc = [ForecastStep(t0 + timedelta(hours=h), outdoor_c, 100.0, "cloudy") for h in range(1, 9)]
+        opt = HydronicMPCOptimizer()
+        dec = opt.decide(
+            cfg,
+            obs,
+            tel,
+            fc,
+            {"living": False},
+            {},
+            t0.timestamp(),
+            season_mode="heating",
+            schedule_enabled=False,
+        )
+        return ests[0], dec
+
+    est_freeze, dec_freeze = _run(-6.4, coeff=1.0)
+    est_off, dec_off = _run(-6.4, coeff=0.0)
+    est_mild, dec_mild = _run(15.0, coeff=1.0)
+
+    # At -6.4 °C with default coeff=1.0, cold walls/windows lower t_op below low_h -> calls for heat
+    assert est_freeze.env_radiant_offset_c < -0.20
+    assert est_freeze.t_operative < 21.80
+    assert dec_freeze.recommended_valves["living"] is True
+
+    # Disabling (coeff=0.0) or mild weather (+15 °C) keeps the room satisfied and closed
+    assert est_off.env_radiant_offset_c == 0.0
+    assert dec_off.recommended_valves["living"] is False
+    assert dec_mild.recommended_valves["living"] is False
+
+    # Observer and optimizer k=0 peak operative temp align cleanly (no step mismatch)
+    assert dec_off.coast_6h_peak_c["living"] >= est_off.t_operative - 0.01
+    assert dec_freeze.coast_6h_peak_c["living"] < dec_off.coast_6h_peak_c["living"]
+
 
 
 
