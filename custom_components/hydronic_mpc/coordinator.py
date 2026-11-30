@@ -1113,6 +1113,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             return
 
         # Actuate physical relays atomically per zone
+        need_save = False
         for z in self.system_config.zones:
             want_open = bool(decision.recommended_valves.get(z.id, False))
             want_switch_on = want_open if z.normally_closed else (not want_open)
@@ -1131,6 +1132,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                     changed = True
             if changed:
                 self.last_valve_change_ts[z.id] = now_ts
+                need_save = True
 
         # Optional bounded Luxtronik nudge & brine-trim state sync
         corr_entity = self._hub_val(CONF_LUXTRONIK_CORRECTION_ENTITY)
@@ -1138,7 +1140,6 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         corr_available = (
             corr_state is not None and str(corr_state.state).lower() not in _UNAVAILABLE
         )
-        need_save = False
         if (
             self.luxtronik_nudge_enabled
             and corr_entity

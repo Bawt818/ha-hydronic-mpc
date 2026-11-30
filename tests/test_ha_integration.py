@@ -1933,3 +1933,51 @@ def test_zone_adaptive_cold_setback_config_roundtrip():
     assert models_mod.ZoneConfig.from_dict(p_bed).adaptive_cold_setback is False
 
 
+def test_valve_change_persists_dwell_timestamp_immediately():
+    states_map = {
+        "binary_sensor.comp": ("off", {}),
+        "sensor.hp_status": ("no_request", {}),
+        "sensor.t_out": ("1.0", {}),
+        "sensor.t_liv": ("20.0", {}),
+        "switch.liv_1": ("off", {}),
+    }
+
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        hass = HomeAssistant(states_map)
+        entry = ConfigEntry(
+            "entry_dwell_persist",
+            {
+                "hub_name": "Dwell Hub",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "outdoor_temp_entity": "sensor.t_out",
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.t_liv",
+                        "valve_entities": ["switch.liv_1"],
+                        "normally_closed": True,
+                        "hydraulic_weight": 9.0,
+                        "target_heat_c": 22.0,
+                    }
+                ],
+            },
+        )
+        coord1 = coord_mod.HydronicMPCCoordinator(hass, entry)
+        coord1.shadow_mode = False
+        await coord1._async_update_data()
+        assert "living" in coord1.last_valve_change_ts
+        saved_ts = coord1.last_valve_change_ts["living"]
+
+        # Reload into fresh coordinator (simulating HA restart before 30-min periodic save)
+        coord2 = coord_mod.HydronicMPCCoordinator(hass, entry)
+        await coord2.async_load_storage()
+        assert coord2.last_valve_change_ts.get("living") == saved_ts
+
+    asyncio.run(_run())
+
+
+

@@ -3539,6 +3539,8 @@ def test_mid_cycle_close_penalty_released_above_upper_target():
     )
     assert dec_over.recommended_valves["living"] is True
     assert dec_over.recommended_valves["pola"] is False
+    assert dec_over.zone_reasons["pola"] != "mid_cycle_open_blocked"
+    assert dec_over.zone_reasons["pola"] == "overheat_guard"
 
     # Case A2: Pola just above Comfort (21.50 <= op < 21.65) with warm slab & active heating -> closes cleanly before hitting high_h
     fc_mild = [ForecastStep(t_now + timedelta(hours=h), 6.0, 95.0, "cloudy") for h in range(1, 9)]
@@ -3717,6 +3719,82 @@ def test_high_excess_slab_charge_tightens_upper_bound_and_blocks_flow_buddy_draf
     )
     assert dec_hot.effective_upper_target_c["living"] == 22.0
     assert dec_hot.recommended_valves["living"] is False
+
+
+def test_small_zone_below_low_does_not_close_when_mid_cycle_close_penalty_zero():
+    from engine.schedule import build_zone_schedule_horizon, make_scheduler_card_evaluator
+    from zoneinfo import ZoneInfo
+
+    cfg = _build_test_cfg()
+    cfg.tuning.deadband_c = 0.15
+    cfg.tuning.mid_cycle_close_penalty = 0.0
+    cfg.tuning.switch_penalty = 0.02
+    opt = HydronicMPCOptimizer()
+
+    tz = ZoneInfo("Europe/Warsaw")
+    t_ev_local = datetime(2026, 11, 30, 17, 0, tzinfo=tz)
+    t_now = t_ev_local.astimezone(timezone.utc)
+    dts = [
+        t_ev_local if k == 0 else t_ev_local + timedelta(minutes=int((k + 0.5) * 30))
+        for k in range(16)
+    ]
+    attrs_sched = {
+        "weekdays": ["daily"],
+        "timeslots": ["00:00:00 - 16:00:00", "16:00:00 - 23:30:00", "23:30:00 - 00:00:00"],
+        "actions": [
+            {"service": "climate.set_preset_mode", "data": {"preset_mode": "eco"}},
+            {"service": "climate.set_preset_mode", "data": {"preset_mode": "comfort"}},
+            {"service": "climate.set_preset_mode", "data": {"preset_mode": "eco"}},
+        ],
+    }
+    zone_sched = [
+        build_zone_schedule_horizon(
+            dts,
+            make_scheduler_card_evaluator([attrs_sched], z.target_heat_c, z.target_heat_c - 0.6),
+            z.target_heat_c,
+            z.target_heat_c - 0.6,
+            "comfort",
+        )
+        for z in cfg.zones
+    ]
+    sched_h = [[zone_sched[i][k] for i in range(len(cfg.zones))] for k in range(len(dts))]
+
+    fc = [ForecastStep(t_now + timedelta(hours=h), 2.0, 100.0, "cloudy") for h in range(1, 9)]
+    # Evening Comfort heating cycle, dwell expired: small Office (weight 1.0, target 21.5, low 21.35)
+    # is at op = 21.10 (< low_h) alongside open Living -> must stay open!
+    obs = CoupledThermalObserver(cfg, {"living": 21.5, "office": 21.1, "pola": 21.6})
+    obs.t_slab = [21.7, 21.1, 21.8]
+    tel = TelemetrySnapshot(
+        timestamp_utc=t_now,
+        zone_temps={"living": 21.5, "office": 21.1, "pola": 21.6},
+        zone_humidities={},
+        valve_open={"living": True, "office": True, "pola": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=6000.0,
+        flow_in_temp=30.0,
+        flow_out_temp=26.0,
+        outdoor_temp=2.0,
+        cloud_coverage_pct=100.0,
+        weather_condition="cloudy",
+        heating_cycle_age_s=1800.0,
+    )
+    dec = opt.decide(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {"living": True, "office": True, "pola": False},
+        {z.id: t_now.timestamp() - 3600.0 for z in cfg.zones},
+        t_now.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+        zone_schedule_h=sched_h,
+    )
+    assert dec.recommended_valves["living"] is True
+    assert dec.recommended_valves["office"] is True
+
 
 
 

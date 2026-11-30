@@ -764,6 +764,7 @@ class HydronicMPCOptimizer:
             is_mode_eco_h.append(row_mode_eco)
 
         cands = self._candidate_vectors(n, eligible, cur_vec)
+        has_pv_in_horizon = any(cov > 0.25 for cov in pv_cov_h)
 
         best_cost = float("inf")
         best_vec = [v and e for v, e in zip(cur_vec, eligible)]
@@ -846,10 +847,7 @@ class HydronicMPCOptimizer:
                                     or (cand[i] and t_op_cur < high_h[k][i])
                                 )
                             else:
-                                u_k.append(
-                                    (t_op_cur < low_h[k][i])
-                                    or (cand[i] and t_op_cur < high_h[k][i])
-                                )
+                                u_k.append(t_op_cur < comfort_h[k][i])
                         elif phase_k == "night":
                             u_k.append(t_op_cur < low_h[k][i] + 0.08)
                         elif phase_k == "day":
@@ -864,10 +862,7 @@ class HydronicMPCOptimizer:
                                 )
                             )
                         else:  # "evening"
-                            u_k.append(
-                                (t_op_cur < low_h[k][i])
-                                or (cand[i] and t_op_cur < high_h[k][i])
-                            )
+                            u_k.append(t_op_cur < comfort_h[k][i])
 
                 open_w_k = sum(z.hydraulic_weight for z, u in zip(config.zones, u_k) if u)
                 q_per_w = max(
@@ -960,14 +955,15 @@ class HydronicMPCOptimizer:
                         )
 
                 if schedule_enabled:
-                    q_ctrl_k = sum(
-                        q_ufh[i]
-                        for i, z in enumerate(config.zones)
-                        if z.hvac_mode == "heat"
-                    )
-                    p_frac_k = q_ctrl_k / max(1000.0, tuning.nominal_hp_power_w)
-                    elec_price_k = 1.0 - 0.20 * pv_cov_h[k]
-                    cost += 0.04 * elec_price_k * p_frac_k
+                    if has_pv_in_horizon:
+                        q_ctrl_k = sum(
+                            q_ufh[i]
+                            for i, z in enumerate(config.zones)
+                            if z.hvac_mode == "heat"
+                        )
+                        p_frac_k = q_ctrl_k / max(1000.0, tuning.nominal_hp_power_w)
+                        elec_price_k = 1.0 - 0.20 * pv_cov_h[k]
+                        cost += 0.04 * elec_price_k * p_frac_k
                     if use_zone_sched:
                         open_setback_w_k = sum(
                             z.hydraulic_weight
@@ -1266,7 +1262,9 @@ class HydronicMPCOptimizer:
                 if held_by_dwell and cur_ops[i] < low_h[0][i]:
                     zone_reasons[z.id] = "dwell_hold_closed"
                 elif (
-                    is_heating_now
+                    not cur_vec[i]
+                    and tuning.mid_cycle_open_penalty > 0.0
+                    and is_heating_now
                     and mid_cycle_mature
                     and cur_open_w >= tuning.min_active_flow_weight
                     and cur_ops[i] < comfort_h[0][i]
