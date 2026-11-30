@@ -1562,8 +1562,9 @@ def test_brine_drop_trim_trigger_hold_and_release_modes():
         brine_trim_open_w=0.0,
         comp_stopped_ts=t0.timestamp() - 900.0,
     )
-    assert dec_rel_flow.brine_trim_active is False
-    assert dec_rel_flow.recommended_luxtronik_offset_k is not None
+    # Opening more floor loops before brine_trim_hold_minutes elapses must NOT release trim early
+    assert dec_rel_flow.brine_trim_active is True
+    assert dec_rel_flow.recommended_luxtronik_offset_k is None
 
 
 def test_luxtronik_restore_never_blocked_and_reserves_return_slot():
@@ -2103,8 +2104,9 @@ def test_brine_trim_not_released_when_valves_close_or_too_soon_after_stop():
     assert dec_too_soon.brine_trim_active is True
     assert dec_too_soon.recommended_luxtronik_offset_k is None
 
-    # Once >= 300s post-stop rest elapsed AND flow increased by >= 3.0 -> releases cleanly
-    dec_rel = opt.decide(
+    # Even when open flow increases significantly (+4.0 >= 3.0) at 6 min post-stop,
+    # brine trim holds until brine_trim_hold_minutes (45 min) has elapsed
+    dec_early_shift = opt.decide(
         cfg,
         obs_open,
         tel_open,
@@ -2118,6 +2120,25 @@ def test_brine_trim_not_released_when_valves_close_or_too_soon_after_stop():
         brine_trim_offset_k=-2.0,
         brine_trim_open_w=4.0,
         comp_stopped_ts=now_ts - 360.0,
+    )
+    assert dec_early_shift.brine_trim_active is True
+    assert dec_early_shift.recommended_luxtronik_offset_k is None
+
+    # Once >= 45 min post-stop rest elapsed -> releases cleanly
+    dec_rel = opt.decide(
+        cfg,
+        obs_open,
+        tel_open,
+        fc,
+        {"living": True, "office": False, "pola": False},
+        {"living": 0.0, "office": 0.0, "pola": 0.0},
+        now_ts,
+        season_mode="heating",
+        luxtronik_write_history=[now_ts - 2760.0],
+        brine_trim_active=True,
+        brine_trim_offset_k=-2.0,
+        brine_trim_open_w=4.0,
+        comp_stopped_ts=now_ts - 2760.0,
     )
     assert dec_rel.brine_trim_active is False
     assert dec_rel.recommended_luxtronik_offset_k is not None

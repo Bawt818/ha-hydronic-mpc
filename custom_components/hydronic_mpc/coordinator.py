@@ -1138,6 +1138,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         corr_available = (
             corr_state is not None and str(corr_state.state).lower() not in _UNAVAILABLE
         )
+        need_save = False
         if (
             self.luxtronik_nudge_enabled
             and corr_entity
@@ -1154,7 +1155,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 blocking=True,
             )
             self.luxtronik_write_history.append(now_ts)
-            await self.async_save_storage()
+            need_save = True
 
         if self.luxtronik_nudge_enabled and corr_entity:
             if corr_available:
@@ -1169,10 +1170,17 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                     )
                 elif not decision.brine_trim_active:
                     self._brine_trim_open_w = None
+                if self._brine_trim_active != was_active:
+                    need_save = True
         else:
+            if self._brine_trim_active:
+                need_save = True
             self._brine_trim_active = False
             self._brine_trim_offset_k = None
             self._brine_trim_open_w = None
+
+        if need_save:
+            await self.async_save_storage()
 
     async def async_set_zone_preset_temp(
         self, zone_id: str, mode: str, preset: str, temp_c: float

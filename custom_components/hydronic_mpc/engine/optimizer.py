@@ -1620,12 +1620,7 @@ class HydronicMPCOptimizer:
                     (now_ts - comp_stopped_ts) if comp_stopped_ts is not None else 0.0
                 )
                 hold_elapsed = rest_elapsed_s >= (float(tuning.brine_trim_hold_minutes) * 60.0)
-                flow_shifted = (
-                    (brine_trim_open_w is not None)
-                    and (rest_elapsed_s >= 300.0)
-                    and ((open_w - brine_trim_open_w) >= 3.0)
-                )
-                if not (hold_elapsed or flow_shifted):
+                if not hold_elapsed:
                     return None, True, brine_trim_offset_k
                 bypass_cooldown = True
                 bypass_budget = True

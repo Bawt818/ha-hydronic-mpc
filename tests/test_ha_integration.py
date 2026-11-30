@@ -1876,6 +1876,24 @@ def test_climate_operative_current_temp_and_brine_trim_persistence():
         assert coord2._brine_baseline_c == 5.4
         assert abs(d2.telemetry.brine_drop_k - 2.3) < 1e-6
 
+        # 3. Activating brine trim via _apply_decision immediately persists brine_trim_active & offset
+        coord2.shadow_mode = False
+        coord2.luxtronik_nudge_enabled = True
+        coord2.system_config.tuning.brine_cycle_trim_enabled = True
+        coord2.system_config.tuning.brine_trim_min_minutes = 75
+        coord2.system_config.tuning.brine_trim_drop_k = 2.2
+        coord2._comp_started_ts -= 5000.0
+        coord2._heating_started_ts -= 5000.0
+        d_trig = await coord2._async_update_data()
+        assert coord2._brine_trim_active is True
+        assert coord2._brine_trim_offset_k is not None
+        assert d_trig.decision.brine_trim_active is True
+
+        coord3 = coord_mod.HydronicMPCCoordinator(hass, entry)
+        await coord3.async_load_storage()
+        assert coord3._brine_trim_active is True
+        assert coord3._brine_trim_offset_k == coord2._brine_trim_offset_k
+
     asyncio.run(_run())
 
 
