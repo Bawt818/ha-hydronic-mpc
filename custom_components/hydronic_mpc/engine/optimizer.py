@@ -11,7 +11,7 @@ from .comfort import (
     envelope_radiant_offset_c,
     is_dew_point_safe,
     operative_temperature,
-    zone_window_u_wk,
+    zone_window_u_pair,
 )
 from .models import (
     ControlDecision,
@@ -366,6 +366,11 @@ class HydronicMPCOptimizer:
         dp_locked: dict[str, bool] = {}
         peak_6h: dict[str, float] = {}
         k_3h = min(len(q_sol_h), max(1, 180 // max(10, tuning.step_minutes)))
+        t_out_wall_0 = (
+            observer.t_out_slow
+            if observer.t_out_slow is not None
+            else telemetry.outdoor_temp
+        )
 
         for i, z in enumerate(config.zones):
             t_air = observer.t_air[i]
@@ -377,7 +382,30 @@ class HydronicMPCOptimizer:
             else:
                 safe = True
             dp_locked[z.id] = not safe
-            peak_6h[z.id] = t_air
+
+            win_base_u, win_eff_u = zone_window_u_pair(
+                config.windows, z.id, telemetry.shutter_closures
+            )
+            u_eff_i = z.u_out_wk * observer.u_out_scale.get(z.id, 1.0)
+            env_off = envelope_radiant_offset_c(
+                t_air,
+                telemetry.outdoor_temp,
+                t_out_wall_0,
+                u_eff_i,
+                z.c_slab_mj_k,
+                window_eff_u_wk=win_eff_u,
+                coeff=tuning.envelope_radiant_coeff,
+                window_base_u_wk=win_base_u,
+            )
+            t_op = operative_temperature(
+                t_air,
+                observer.t_slab[i],
+                z.operative_alpha,
+                rh,
+                tuning.rh_comfort_coeff,
+                env_offset_c=env_off,
+            )
+            peak_6h[z.id] = t_op
 
             if z.hvac_mode != "cool" or not safe:
                 rec[z.id] = False
@@ -389,7 +417,7 @@ class HydronicMPCOptimizer:
             ) / 1000.0
             # Positive cooling_priority_offset_c triggers upstairs zones earlier
             t_eff = (
-                t_air
+                t_op
                 + tuning.cool_solar_lead_c_per_kw * mean_3h_sol_kw
                 + z.cooling_priority_offset_c
             )
@@ -486,8 +514,8 @@ class HydronicMPCOptimizer:
         zone_weights = [1.0 if z.hvac_mode == "heat" else 0.0 for z in config.zones]
         total_zone_w = float(n_heat)
 
-        win_u_i = [
-            zone_window_u_wk(config.windows, z.id, telemetry.shutter_closures)
+        win_u_pairs = [
+            zone_window_u_pair(config.windows, z.id, telemetry.shutter_closures)
             for z in config.zones
         ]
         t_out_wall_0 = (
@@ -504,14 +532,16 @@ class HydronicMPCOptimizer:
 
         def _zone_t_op(i: int, ta_i: float, ts_i: float, t_win: float, t_wall: float) -> float:
             z_i = config.zones[i]
+            win_base_u, win_eff_u = win_u_pairs[i]
             env_off = envelope_radiant_offset_c(
                 ta_i,
                 t_win,
                 t_wall,
                 u_ctrl_eff[i],
                 z_i.c_slab_mj_k,
-                window_eff_u_wk=win_u_i[i],
+                window_eff_u_wk=win_eff_u,
                 coeff=tuning.envelope_radiant_coeff,
+                window_base_u_wk=win_base_u,
             )
             return operative_temperature(
                 ta_i,
@@ -814,6 +844,8 @@ class HydronicMPCOptimizer:
         best_peaks = [observer.t_air[i] for i in range(n)]
         best_end_op = [observer.t_air[i] for i in range(n)]
         coast_peaks: list[float] | None = None
+        best_overheats = [cur_ops[i] > high_h[0][i] for i in range(n)]
+        coast_overheats: list[bool] | None = None
 
         is_dhw_now = telemetry.compressor_on and telemetry.hp_status.lower() in _DHW_STATUSES
         post_dhw_frac = 0.0
@@ -842,6 +874,7 @@ class HydronicMPCOptimizer:
             cost = 0.0
             peaks = cur_ops[:]
             end_op = cur_ops[:]
+            overheats_6h = [cur_ops[i] > high_h[0][i] for i in range(n)]
 
             for k in range(n_steps):
                 t_win_pre = telemetry.outdoor_temp if k == 0 else t_out_h[k - 1]
@@ -973,6 +1006,8 @@ class HydronicMPCOptimizer:
                     t_op = _zone_t_op(i, ta[i], ts[i], t_out_h[k], t_out_wall_h[k])
                     if k < steps_6h and t_op > peaks[i]:
                         peaks[i] = t_op
+                    if k < steps_6h and t_op > high_h[k][i]:
+                        overheats_6h[i] = True
                     if k == n_steps - 1:
                         end_op[i] = t_op
 
@@ -1204,11 +1239,13 @@ class HydronicMPCOptimizer:
 
             if not any_open:
                 coast_peaks = peaks[:]
+                coast_overheats = overheats_6h[:]
             if cost < best_cost:
                 best_cost = cost
                 best_vec = cand
                 best_peaks = peaks
                 best_end_op = end_op
+                best_overheats = overheats_6h
 
         # Hard fallback for unhealthy sensors: close if overheated else hold last
         final_valves: dict[str, bool] = {}
@@ -1227,6 +1264,7 @@ class HydronicMPCOptimizer:
             z.id: (coast_peaks if coast_peaks is not None else best_peaks)[i]
             for i, z in enumerate(config.zones)
         }
+        coast_oh = coast_overheats if coast_overheats is not None else best_overheats
         open_heat_w = sum(
             z.hydraulic_weight for z in config.zones if z.hvac_mode == "heat" and final_valves[z.id]
         )
@@ -1322,7 +1360,7 @@ class HydronicMPCOptimizer:
                     and open_heat_w == 0.0
                 ):
                     zone_reasons[z.id] = "min_flow_blocked"
-                elif max(cur_ops[i], coast_peak_i) > high_h[0][i]:
+                elif coast_oh[i]:
                     zone_reasons[z.id] = "overheat_guard"
                 elif (
                     schedule_enabled

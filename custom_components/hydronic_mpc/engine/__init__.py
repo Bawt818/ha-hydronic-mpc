@@ -6,6 +6,7 @@ from .comfort import (
     envelope_radiant_offset_c,
     is_dew_point_safe,
     operative_temperature,
+    zone_window_u_pair,
     zone_window_u_wk,
 )
 from .models import (
@@ -55,5 +56,6 @@ __all__ = [
     "poa_irradiance",
     "solar_position",
     "step_thermal_model",
+    "zone_window_u_pair",
     "zone_window_u_wk",
 ]

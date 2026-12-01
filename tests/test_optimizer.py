@@ -4035,8 +4035,8 @@ def test_envelope_radiant_cooling_triggers_heating_earlier_at_minus_6_c():
     est_mild, dec_mild = _run(15.0, coeff=1.0)
 
     # At -6.4 °C with default coeff=1.0, cold walls/windows lower t_op below low_h -> calls for heat
-    assert est_freeze.env_radiant_offset_c < -0.20
-    assert est_freeze.t_operative < 21.80
+    assert est_freeze.env_radiant_offset_c < -0.18
+    assert est_freeze.t_operative < 21.85
     assert dec_freeze.recommended_valves["living"] is True
 
     # Disabling (coeff=0.0) or mild weather (+15 °C) keeps the room satisfied and closed
@@ -4047,6 +4047,163 @@ def test_envelope_radiant_cooling_triggers_heating_earlier_at_minus_6_c():
     # Observer and optimizer k=0 peak operative temp align cleanly (no step mismatch)
     assert dec_off.coast_6h_peak_c["living"] >= est_off.t_operative - 0.01
     assert dec_freeze.coast_6h_peak_c["living"] < dec_off.coast_6h_peak_c["living"]
+
+
+def test_cooling_uses_operative_temperature_including_envelope_and_slab():
+    zone_cool = ZoneConfig(
+        id="living",
+        name="Living",
+        temp_entity="sensor.t_liv",
+        valve_entities=["switch.v_liv"],
+        hydraulic_weight=9.0,
+        c_slab_mj_k=35.0,
+        c_air_mj_k=11.5,
+        g_sa_wk=750.0,
+        u_out_wk=40.0,
+        hvac_mode="cool",
+        target_cool_c=23.5,
+    )
+    wins = [
+        WindowConfig("w_liv", "living", "Living S", 240, 625, azimuth_deg=180, tilt_deg=90),
+    ]
+    t0 = datetime(2026, 7, 15, 22, 0, tzinfo=timezone.utc)  # Night: zero solar lead
+
+    def _run_cool(t_slab: float, outdoor_c: float, coeff: float, rh: float = 45.0):
+        cfg = SystemConfig(
+            latitude=52.23,
+            longitude=21.01,
+            zones=[zone_cool],
+            windows=wins,
+            tuning=TuningConfig(
+                min_dwell_minutes=25,
+                dew_point_guard_enabled=True,
+                dew_point_margin_c=1.5,
+                envelope_radiant_coeff=coeff,
+            ),
+        )
+        obs = CoupledThermalObserver(cfg, {"living": 23.40})
+        obs.t_slab = [t_slab]
+        obs.t_out_slow = outdoor_c
+        tel = TelemetrySnapshot(
+            timestamp_utc=t0,
+            zone_temps={"living": 23.40},
+            zone_humidities={"living": rh},
+            valve_open={"living": False},
+            compressor_on=False,
+            hp_status="cooling",
+            hp_heat_output_w=0.0,
+            flow_in_temp=19.0,
+            flow_out_temp=21.0,
+            outdoor_temp=outdoor_c,
+            cooling_active=True,
+        )
+        est = obs.predict_and_update(0.0, tel, {"living": 0.0}, {"living": 0.0})[0]
+        dec = HydronicMPCOptimizer().decide(
+            cfg,
+            obs,
+            tel,
+            [],
+            {"living": False},
+            {},
+            t0.timestamp(),
+            season_mode="cooling",
+        )
+        return est, dec
+
+    # Warm summer walls (+35 °C) + slightly warm slab (23.7 °C) push t_op >= 23.5 -> cools
+    est_warm, dec_warm = _run_cool(t_slab=23.70, outdoor_c=35.0, coeff=1.0)
+    assert est_warm.env_radiant_offset_c > 0.04
+    assert est_warm.t_operative >= 23.5
+    assert dec_warm.recommended_valves["living"] is True
+    assert dec_warm.predicted_6h_peak_c["living"] == est_warm.t_operative
+
+    # Disabling envelope radiant factor with neutral slab keeps t_op == 23.40 < 23.5 -> stays closed
+    est_off, dec_off = _run_cool(t_slab=23.40, outdoor_c=35.0, coeff=0.0)
+    assert est_off.env_radiant_offset_c == 0.0
+    assert dec_off.recommended_valves["living"] is False
+
+    # Already-chilled slab (22.0 °C) keeps operative temp < 23.5 despite 35 °C outside -> stays closed
+    est_chill, dec_chill = _run_cool(t_slab=22.00, outdoor_c=35.0, coeff=1.0)
+    assert est_chill.t_operative < 23.2
+    assert dec_chill.recommended_valves["living"] is False
+
+
+def test_overheat_guard_checks_future_step_ceiling_not_step0_eco():
+    from zoneinfo import ZoneInfo
+    from engine.schedule import build_zone_schedule_horizon, make_scheduler_card_evaluator
+
+    cfg = _build_test_cfg()
+    cfg.tuning.deadband_c = 0.15
+    opt = HydronicMPCOptimizer()
+
+    # 08:00 Europe/Warsaw (UTC 07:00): still Eco (target 21.4, high_h[0] = 21.55),
+    # outside pre-heat ramp, switching to Comfort at 10:30 (target 22.0, high_h[k >= 5] = 22.15).
+    tz = ZoneInfo("Europe/Warsaw")
+    attrs_sched = {
+        "weekdays": ["daily"],
+        "timeslots": ["00:00:00 - 10:30:00", "10:30:00 - 23:00:00", "23:00:00 - 00:00:00"],
+        "actions": [
+            {"service": "climate.set_preset_mode", "data": {"preset_mode": "eco"}},
+            {"service": "climate.set_preset_mode", "data": {"preset_mode": "comfort"}},
+            {"service": "climate.set_preset_mode", "data": {"preset_mode": "eco"}},
+        ],
+    }
+
+    # Living starts slightly above Eco band (21.42) so cur_op < high_h[0] (21.55),
+    # while sunny December midday forecast warms coast_6h_peak_c above Eco high 21.55,
+    # yet below Comfort high 22.15 once Comfort begins.
+    t_sun = datetime(2026, 12, 1, 7, 0, tzinfo=timezone.utc)
+    t_sun_local = t_sun.astimezone(tz)
+    dts_sun = [
+        t_sun_local if k == 0 else t_sun_local + timedelta(minutes=int((k + 0.5) * 30))
+        for k in range(16)
+    ]
+    zone_sched_sun = [
+        build_zone_schedule_horizon(
+            dts_sun,
+            make_scheduler_card_evaluator([attrs_sched], z.target_heat_c, z.target_heat_c - 0.6),
+            z.target_heat_c,
+            z.target_heat_c - 0.6,
+            "eco",
+        )
+        for z in cfg.zones
+    ]
+    sched_sun_h = [[zone_sched_sun[i][k] for i in range(len(cfg.zones))] for k in range(len(dts_sun))]
+
+    fc = [ForecastStep(t_sun + timedelta(hours=h), -4.0, 94.0, "partlycloudy") for h in range(1, 9)]
+    obs = CoupledThermalObserver(cfg, {"living": 21.42, "office": 22.0, "pola": 22.0})
+    obs.t_slab = [21.45, 22.0, 22.0]
+    tel = TelemetrySnapshot(
+        timestamp_utc=t_sun,
+        zone_temps={"living": 21.42, "office": 22.0, "pola": 22.0},
+        zone_humidities={},
+        valve_open={"living": False, "office": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=22.0,
+        flow_out_temp=22.0,
+        outdoor_temp=-4.0,
+        cloud_coverage_pct=94.0,
+        weather_condition="partlycloudy",
+    )
+    dec = opt.decide(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {"living": False, "office": False, "pola": False},
+        {"living": t_sun.timestamp() - 3600.0},
+        t_sun.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+        zone_schedule_h=sched_sun_h,
+    )
+    assert dec.coast_6h_peak_c["living"] > dec.effective_upper_target_c["living"]
+    assert dec.coast_6h_peak_c["living"] <= cfg.zones[0].target_heat_c + cfg.tuning.deadband_c
+    assert dec.zone_reasons["living"] != "overheat_guard"
+
 
 
 

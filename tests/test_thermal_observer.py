@@ -621,5 +621,43 @@ def test_observer_t_out_slow_lag_shutters_and_serialization():
     restored = CoupledThermalObserver.from_dict(cfg, obs.to_dict())
     assert restored.t_out_slow == obs.t_out_slow
 
+    # Steady-state shutter closure (when t_out_slow == outdoor_temp) still reduces radiant chill
+    restored.t_out_slow = -10.0
+    tel_ss_open = TelemetrySnapshot(
+        timestamp_utc=t0 + timedelta(minutes=5 * 74),
+        zone_temps={"living": 22.0, "bedroom": 20.0},
+        zone_humidities={},
+        valve_open={"living": False, "bedroom": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=22.0,
+        flow_out_temp=22.0,
+        outdoor_temp=-10.0,
+        shutter_closures={"cover.liv": 0.0},
+    )
+    tel_ss_closed = TelemetrySnapshot(
+        timestamp_utc=t0 + timedelta(minutes=5 * 74),
+        zone_temps={"living": 22.0, "bedroom": 20.0},
+        zone_humidities={},
+        valve_open={"living": False, "bedroom": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=22.0,
+        flow_out_temp=22.0,
+        outdoor_temp=-10.0,
+        shutter_closures={"cover.liv": 1.0},
+    )
+    obs_open = CoupledThermalObserver.from_dict(cfg, restored.to_dict())
+    obs_closed = CoupledThermalObserver.from_dict(cfg, restored.to_dict())
+    est_ss_open = obs_open.predict_and_update(
+        0.0, tel_ss_open, {"living": 0.0, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0}
+    )[0]
+    est_ss_closed = obs_closed.predict_and_update(
+        0.0, tel_ss_closed, {"living": 0.0, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0}
+    )[0]
+    assert est_ss_closed.env_radiant_offset_c > est_ss_open.env_radiant_offset_c + 0.015
+
 
 

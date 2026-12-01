@@ -13,6 +13,7 @@ from engine.comfort import (  # noqa: E402
     envelope_radiant_offset_c,
     is_dew_point_safe,
     operative_temperature,
+    zone_window_u_pair,
     zone_window_u_wk,
 )
 from engine.models import WindowConfig  # noqa: E402
@@ -42,7 +43,7 @@ def test_dew_point_and_condensation_interlock():
 
 
 def test_envelope_radiant_offset_and_window_shutters():
-    # Freezing winter weather with glazed Living Room geometry gives meaningful negative shift
+    # Freezing winter weather with glazed Living Room geometry gives meaningful negative shift (~-0.21 °C with 0.75 factor)
     shift_cold = envelope_radiant_offset_c(
         t_air=22.14,
         t_out_win=-6.4,
@@ -52,7 +53,38 @@ def test_envelope_radiant_offset_and_window_shutters():
         window_eff_u_wk=15.0,
         coeff=1.0,
     )
-    assert -0.35 <= shift_cold <= -0.18
+    assert -0.25 <= shift_cold <= -0.18
+
+    # Closing shutters genuinely reduces radiant chill even when t_out_win == t_out_wall
+    # (does not leak removed window conductance back into u_wall)
+    shift_shuttered = envelope_radiant_offset_c(
+        t_air=22.14,
+        t_out_win=-6.4,
+        t_out_wall=-6.4,
+        u_out_eff_wk=40.0,
+        c_slab_mj_k=35.0,
+        window_eff_u_wk=15.0 * 0.70,
+        coeff=1.0,
+        window_base_u_wk=15.0,
+    )
+    assert shift_shuttered > shift_cold + 0.02
+    assert -0.20 <= shift_shuttered <= -0.15
+
+    # NaN and non-finite inputs on ANY parameter must safely return 0.0 (never NaN)
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        assert envelope_radiant_offset_c(bad, -5.0, -5.0, 40.0, 35.0) == 0.0
+        assert envelope_radiant_offset_c(22.0, bad, -5.0, 40.0, 35.0) == 0.0
+        assert envelope_radiant_offset_c(22.0, -5.0, bad, 40.0, 35.0) == 0.0
+        assert envelope_radiant_offset_c(22.0, -5.0, -5.0, bad, 35.0) == 0.0
+        assert envelope_radiant_offset_c(22.0, -5.0, -5.0, 40.0, bad) == 0.0
+        assert envelope_radiant_offset_c(22.0, -5.0, -5.0, 40.0, 35.0, window_eff_u_wk=bad) == 0.0
+        assert envelope_radiant_offset_c(22.0, -5.0, -5.0, 40.0, 35.0, coeff=bad) == 0.0
+        assert (
+            envelope_radiant_offset_c(
+                22.0, -5.0, -5.0, 40.0, 35.0, window_eff_u_wk=10.0, window_base_u_wk=bad
+            )
+            == 0.0
+        )
 
     # Hot summer outdoor temperature gives small positive radiant shift
     shift_hot = envelope_radiant_offset_c(
@@ -79,8 +111,15 @@ def test_envelope_radiant_offset_and_window_shutters():
     ]
     u_open = zone_window_u_wk(wins, "living", shutter_closures={"cover.sh_1": 0.0})
     u_closed = zone_window_u_wk(wins, "living", shutter_closures={"cover.sh_1": 1.0})
+    u_base_pair, u_eff_pair = zone_window_u_pair(wins, "living", shutter_closures={"cover.sh_1": 1.0})
     assert abs(u_open - (6.6 + 4.0)) < 1e-6
     assert abs(u_closed - (6.6 * 0.70 + 4.0)) < 1e-6
+    assert abs(u_base_pair - u_open) < 1e-6
+    assert abs(u_eff_pair - u_closed) < 1e-6
+    assert zone_window_u_pair(wins, "living", shutter_closures={"cover.sh_1": float("nan")}) == (
+        u_open,
+        u_open,
+    )
 
     # operative_temperature keeps backward compatibility and adds env_offset_c when supplied
     op_base = operative_temperature(22.0, 23.0, alpha=0.72, rh_pct=45.0)

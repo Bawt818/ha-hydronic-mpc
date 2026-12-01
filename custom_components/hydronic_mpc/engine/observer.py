@@ -9,7 +9,7 @@ from .comfort import (
     envelope_radiant_offset_c,
     is_dew_point_safe,
     operative_temperature,
-    zone_window_u_wk,
+    zone_window_u_pair,
 )
 from .linalg import eye, mat_add, mat_inv, mat_mul, mat_sub, transpose, zeros
 from .models import SystemConfig, TelemetrySnapshot, ZoneEstimate
@@ -379,7 +379,7 @@ class CoupledThermalObserver:
         estimates: list[ZoneEstimate] = []
         for i, z in enumerate(self.config.zones):
             rh = telemetry.zone_humidities.get(z.id)
-            win_u = zone_window_u_wk(
+            win_base_u, win_eff_u = zone_window_u_pair(
                 self.config.windows, z.id, telemetry.shutter_closures
             )
             env_off = envelope_radiant_offset_c(
@@ -388,8 +388,9 @@ class CoupledThermalObserver:
                 t_out_wall,
                 z.u_out_wk * self.u_out_scale.get(z.id, 1.0),
                 z.c_slab_mj_k,
-                window_eff_u_wk=win_u,
+                window_eff_u_wk=win_eff_u,
                 coeff=self.config.tuning.envelope_radiant_coeff,
+                window_base_u_wk=win_base_u,
             )
             t_op = operative_temperature(
                 self.t_air[i],
