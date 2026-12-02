@@ -4205,6 +4205,173 @@ def test_overheat_guard_checks_future_step_ceiling_not_step0_eco():
     assert dec.zone_reasons["living"] != "overheat_guard"
 
 
+def test_evening_comfort_not_starved_by_future_deep_eco_setback():
+    from zoneinfo import ZoneInfo
+    from engine.schedule import build_zone_schedule_horizon, make_scheduler_card_evaluator
+
+    zones = [
+        ZoneConfig(
+            id="living",
+            name="Living",
+            temp_entity="sensor.t_liv",
+            valve_entities=["switch.v_liv"],
+            hydraulic_weight=9.0,
+            c_slab_mj_k=35.0,
+            c_air_mj_k=11.5,
+            g_sa_wk=750.0,
+            u_out_wk=31.0,
+            target_heat_c=22.6,
+            eco_heat_c=21.9,
+            adaptive_cold_setback=True,
+        ),
+        ZoneConfig(
+            id="bedroom",
+            name="Bedroom",
+            temp_entity="sensor.t_bed",
+            valve_entities=["switch.v_bed"],
+            hydraulic_weight=2.5,
+            c_slab_mj_k=12.0,
+            c_air_mj_k=4.0,
+            g_sa_wk=260.0,
+            u_out_wk=20.0,
+            target_heat_c=19.8,
+            eco_heat_c=18.9,
+            adaptive_cold_setback=False,
+        ),
+        ZoneConfig(
+            id="pola",
+            name="Pola",
+            temp_entity="sensor.t_pola",
+            valve_entities=["switch.v_pola"],
+            hydraulic_weight=2.4,
+            c_slab_mj_k=15.5,
+            c_air_mj_k=5.2,
+            g_sa_wk=287.0,
+            u_out_wk=19.8,
+            target_heat_c=21.4,
+            eco_heat_c=20.5,
+            adaptive_cold_setback=False,
+        ),
+    ]
+    cfg = SystemConfig(
+        latitude=52.23,
+        longitude=21.01,
+        zones=zones,
+        tuning=TuningConfig(
+            min_active_flow_weight=4.5,
+            deadband_c=0.15,
+            envelope_radiant_coeff=1.0,
+        ),
+    )
+    tz = ZoneInfo("Europe/Warsaw")
+    attrs_sched = {
+        "weekdays": ["daily"],
+        "timeslots": ["00:00:00 - 16:00:00", "16:00:00 - 23:00:00", "23:00:00 - 00:00:00"],
+        "actions": [
+            {"service": "climate.set_preset_mode", "data": {"preset_mode": "eco"}},
+            {"service": "climate.set_preset_mode", "data": {"preset_mode": "comfort"}},
+            {"service": "climate.set_preset_mode", "data": {"preset_mode": "eco"}},
+        ],
+    }
+
+    def _build_sched(t_utc: datetime, preset: str):
+        t_loc = t_utc.astimezone(tz)
+        dts = [
+            t_loc if k == 0 else t_loc + timedelta(minutes=int((k + 0.5) * 30))
+            for k in range(16)
+        ]
+        per_z = [
+            build_zone_schedule_horizon(
+                dts,
+                make_scheduler_card_evaluator([attrs_sched], z.target_heat_c, z.eco_heat_c or z.target_heat_c),
+                z.target_heat_c,
+                z.eco_heat_c or z.target_heat_c,
+                preset,
+            )
+            for z in cfg.zones
+        ]
+        return [[per_z[i][k] for i in range(len(cfg.zones))] for k in range(len(dts))]
+
+    opt = HydronicMPCOptimizer()
+
+    # 1) 18:00 CET (UTC 17:00): 5.0 h before 23:00 Eco -> Bedroom (19.2 vs lo 19.65) and
+    #    Pola (21.05 vs lo 21.25) must heat normally, NOT starve/pre-cool for bedtime Eco.
+    t_ev = datetime(2026, 12, 2, 17, 0, tzinfo=timezone.utc)
+    obs_ev = CoupledThermalObserver(cfg, {"living": 22.3, "bedroom": 19.0, "pola": 20.9})
+    obs_ev.t_slab = [23.0, 20.2, 21.9]
+    obs_ev.t_out_slow = -4.2
+    fc_ev = [ForecastStep(t_ev + timedelta(hours=h), -4.2, 100.0, "cloudy") for h in range(1, 9)]
+    tel_ev = TelemetrySnapshot(
+        timestamp_utc=t_ev,
+        zone_temps={"living": 22.3, "bedroom": 19.0, "pola": 20.9},
+        zone_humidities={},
+        valve_open={"living": True, "bedroom": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=-4.2,
+        cloud_coverage_pct=100.0,
+        weather_condition="cloudy",
+    )
+    dec_ev = opt.decide(
+        cfg,
+        obs_ev,
+        tel_ev,
+        fc_ev,
+        {"living": True, "bedroom": False, "pola": False},
+        {z.id: t_ev.timestamp() - 3600.0 for z in cfg.zones},
+        t_ev.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+        zone_schedule_h=_build_sched(t_ev, "comfort"),
+    )
+    assert dec_ev.recommended_valves["bedroom"] is True
+    assert dec_ev.recommended_valves["pola"] is True
+    assert dec_ev.zone_reasons["bedroom"] == "heating_demand"
+    assert dec_ev.zone_reasons["pola"] == "heating_demand"
+
+    # 2) 23:15 CET (UTC 22:15): now inside Eco (k=0 is Eco, saw_comfort=False) ->
+    #    rooms above Eco targets (19.4 vs 18.9, 21.0 vs 20.5) stay CLOSED and coast down.
+    t_eco = datetime(2026, 12, 2, 22, 15, tzinfo=timezone.utc)
+    obs_eco = CoupledThermalObserver(cfg, {"living": 22.4, "bedroom": 19.4, "pola": 21.0})
+    obs_eco.t_slab = [22.6, 19.6, 21.2]
+    obs_eco.t_out_slow = -4.2
+    fc_eco = [ForecastStep(t_eco + timedelta(hours=h), -4.2, 100.0, "cloudy") for h in range(1, 9)]
+    tel_eco = TelemetrySnapshot(
+        timestamp_utc=t_eco,
+        zone_temps={"living": 22.4, "bedroom": 19.4, "pola": 21.0},
+        zone_humidities={},
+        valve_open={"living": False, "bedroom": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=23.0,
+        flow_out_temp=23.0,
+        outdoor_temp=-4.2,
+        cloud_coverage_pct=100.0,
+        weather_condition="cloudy",
+    )
+    dec_eco = opt.decide(
+        cfg,
+        obs_eco,
+        tel_eco,
+        fc_eco,
+        {"living": False, "bedroom": False, "pola": False},
+        {z.id: t_eco.timestamp() - 3600.0 for z in cfg.zones},
+        t_eco.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+        zone_schedule_h=_build_sched(t_eco, "eco"),
+    )
+    assert dec_eco.recommended_valves["bedroom"] is False
+    assert dec_eco.recommended_valves["pola"] is False
+
+
+
 
 
 

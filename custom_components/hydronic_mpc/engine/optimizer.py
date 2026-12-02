@@ -670,6 +670,7 @@ class HydronicMPCOptimizer:
                 max(0.0, (observer.t_slab[i] - observer.t_air[i]) - eq_slab_delta)
             )
 
+        saw_comfort = [False] * n
         for k in range(n_steps):
             row_low: list[float] = []
             row_high: list[float] = []
@@ -731,6 +732,7 @@ class HydronicMPCOptimizer:
                         and sk.hrs_to_step_down <= 1.0
                     )
                     if sk.mode == "comfort":
+                        saw_comfort[i] = True
                         eff_sb = 0.0
                         low_val = sk.target_c - tuning.deadband_c
                         if down_1h_k:
@@ -762,6 +764,10 @@ class HydronicMPCOptimizer:
                             )
                         elif up_ahead_k and pv_cov_h[0] <= 0.25:
                             high_val = comfort_ref
+                        elif saw_comfort[i]:
+                            # Natural coast-down after a Comfort -> Eco step-down in the horizon:
+                            # never penalize Comfort temperatures hours before bedtime for being above Eco.
+                            high_val = comfort_ref
                         else:
                             high_val = eco_target + tuning.deadband_c
                         row_eco_hold.append((not up_ahead_k) and pv_cov_h[k] <= 0.25)
@@ -791,6 +797,7 @@ class HydronicMPCOptimizer:
                     eff_sb = z.night_setback_c * setback_scale
                     night_target = z.target_heat_c - eff_sb
                     if phase_h[k] == "evening":
+                        saw_comfort[i] = True
                         low_val = z.target_heat_c - tuning.deadband_c
                         high_val = z.target_heat_c + (
                             min(maint_upper_db, 0.08)
@@ -803,7 +810,11 @@ class HydronicMPCOptimizer:
                         row_mode_eco.append(False)
                     elif phase_h[k] == "night":
                         low_val = night_target - forgive
-                        high_val = night_target + tuning.deadband_c
+                        high_val = (
+                            z.target_heat_c
+                            if saw_comfort[i]
+                            else (night_target + tuning.deadband_c)
+                        )
                         row_eco_hold.append(True)
                         row_ramp.append(False)
                         row_down_1h.append(False)
