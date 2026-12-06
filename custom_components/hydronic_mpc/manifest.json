@@ -1,10 +1,12 @@
 {
   "domain": "hydronic_mpc",
   "name": "Hydronic Coupled MPC",
-  "codeowners": [],
+  "codeowners": ["@Bawt818"],
   "config_flow": true,
   "dependencies": [],
+  "documentation": "https://github.com/Bawt818/ha-hydronic-mpc",
   "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/Bawt818/ha-hydronic-mpc/issues",
   "requirements": [],
   "version": "0.1.0"
 }
