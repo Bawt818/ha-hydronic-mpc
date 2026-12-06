@@ -1,0 +1,202 @@
+# Configuration Reference
+
+[← Getting Started](getting-started.md) | [Back to README](../README.md) | [Next: Scheduling & PV →](scheduling-and-pv.md)
+
+After initial setup, open **Settings → Devices & Services → Hydronic Coupled MPC → Configure** to access the Options menu. Changes are staged across menus and applied together when you choose **Save & Finish**.
+
+> [!TIP]
+> **Progressive Configuration:** Only **Hub & Heat Pump Entities** and **Manage Zones** are required. Every other menu (**Windows & Shutters**, **Internal Heat Gains**, **Inter-Room Couplings**, **Schedule & PV**, and **Optimizer & Safety Tuning**) is optional and can be added incrementally as you refine your model.
+
+---
+
+## 1. Hub & Heat Pump Entities
+
+Core telemetry for the heat pump, outdoor weather, and optional curve control.
+
+### Core Fields (Required)
+
+| Field | Key | Description |
+| :--- | :--- | :--- |
+| **Hub Name** | `hub_name` | Friendly name for the central hub device. |
+| **Compressor Binary Sensor** | `compressor_entity` | `binary_sensor.*` indicating whether the compressor is running. |
+| **Heat Pump Status Sensor** | `hp_status_entity` | `sensor.*` reporting mode (`heating`, `hot_water`, `cooling`, `no_request`, etc.). Ensures DHW cycles never count as UFH heat. |
+| **Outdoor Temperature Sensor** | `outdoor_temp_entity` | `sensor.*` for live outdoor temperature (°C). |
+| **Weather Forecast Entity** | `weather_entity` | `weather.*` providing hourly forecasts for the 8-hour MPC horizon. |
+| **Supply Temperature Sensor** | `flow_in_entity` | `sensor.*` for UFH supply water temperature (°C). Used for dew-point guard and diagnostics. |
+| **Return Temperature Sensor** | `flow_out_entity` | `sensor.*` for UFH return water temperature (°C). |
+
+### Optional Heat Pump Sensors
+
+| Field | Key | When to Configure |
+| :--- | :--- | :--- |
+| **Thermal Output Sensor** | `hp_heat_output_entity` | Live thermal power (W or kW). Improves observer accuracy over static `nominal_hp_power_w`. |
+| **Brine / Source Input Temperature** | `brine_in_entity` | Required only if you want **Brine-Drop Long-Cycle Curve Trim** (GSHP). |
+| **Heat Pump Target Return Temperature** | `hp_target_temp_entity` | Current heat pump target return temp (°C) for diagnostics and curve-nudge context. |
+| **Passive Cooling Active Entity** | `cooling_active_entity` | `binary_sensor.*`, `switch.*`, `sensor.*`, or `climate.*` indicating active cooling. Enables cooling mode & per-zone `Comfort Cooling` / `Eco Cooling` number entities. |
+
+### Weather & Solar Overrides (Optional)
+
+| Field | Key | Description |
+| :--- | :--- | :--- |
+| **Cloud Coverage Sensor (%)** | `cloud_coverage_entity` | Overrides the weather entity's current cloud percentage (`0–100%`) for step-0 solar estimation. |
+| **Solar Irradiance Sensor (W/m²)** | `solar_irradiance_entity` | Direct pyranometer / weather-station GHI measurement (`W/m²`) for step-0 solar gain. |
+
+### Heat Pump Curve / Target Offset Control (Optional)
+
+| Field | Key | Description |
+| :--- | :--- | :--- |
+| **Heat Pump Curve / Target Offset Entity** | `luxtronik_correction_entity` | Writable `number.*` entity for parallel heating-curve shift in Kelvin (e.g., Luxtronik return-temp offset or generic HP offset). Only written when **Shadow Mode** is OFF **and** **Allow Bounded Heat Pump Curve Nudge** is ON. |
+
+---
+
+## 2. Manage Zones
+
+Add, edit, or remove controlled UFH zones.
+
+### Core Zone Fields (Required)
+
+| Field | Key | Default | Guidance |
+| :--- | :--- | :--- | :--- |
+| **Zone Name** | `name` | — | Human-readable room name (becomes the zone's device & `climate` entity name). |
+| **Room Temperature Sensor** | `temp_entity` | — | Primary `sensor.*` measuring room air temperature (°C). |
+| **Actuator Relay Switches** | `valve_entities` | — | One or more `switch.*` entities controlling the room's manifold actuators. |
+| **Floor Area (m²)** | `floor_area_m2` | — | Heated floor area (`3–300 m²`). A **rough estimate** is completely fine; used to derive initial thermal priors (see [Architecture](architecture.md#initial-thermal-priors-from-floor-area--finish)). |
+| **Floor Finish** | `floor_type` | `hardwood` | Selects slab-to-air conductance (`g_sa`) and operative-temperature weighting (`operative_alpha`). |
+| **Hydraulic Loop Weight** | `hydraulic_weight` | `2.0` | Relative flow weight on the same scale as `always_on_weight`. If your manifold **rotameters** are readable, sum the flow readings (L/min) of all loops in this room (relative flows stay roughly proportional regardless of how many zones are open). Otherwise use loop count or `loop_length_m / 100` (planned model fitting will also estimate relative weights from data). |
+
+### Thermal & Hydraulic Fine-Tuning (Optional)
+
+| Field | Key | Default | Description |
+| :--- | :--- | :---: | :--- |
+| **Normally Closed Actuators (ON = Open)** | `normally_closed` | `true` | Uncheck if your thermal actuators are Normally Open (`ON` = closed). |
+| **Pass-Through Pipe Weight** | `pass_through_weight` | `0.0` | Effective weight of transit pipes crossing this room toward always-open or distant loops (e.g., `0.3–0.5`). Contributes slab heat even when this zone's valve is closed. Leave at `0.0` if unsure (can be tricky to estimate by hand; planned model fitting will also estimate this). |
+| **Floor Covered by Rugs / Furniture (%)** | `covered_floor_pct` | `0` | `0–90%`. Reduces slab-to-air conductance and shifts operative temperature slightly more toward air temperature. |
+| **Envelope Heat-Loss Multiplier** | `envelope_loss_factor` | `1.0` | `0.5–2.5`. Use `1.0` for typical rooms, `>1.0` (e.g., `1.3`) for attics/corner rooms with large exposed walls, `<1.0` (e.g., `0.8`) for sheltered interior rooms. |
+
+### Schedule, Cooling & PV (Optional)
+
+| Field | Key | Default | Description |
+| :--- | :--- | :---: | :--- |
+| **Room Humidity Sensor** | `humidity_entity` | *(none)* | Enables RH comfort offset in operative temperature and per-zone dew-point condensation guard in cooling mode. |
+| **Zone Schedule Override** | `schedule_entity` | *(none)* | Optional HA `schedule.*` helper for this room. Leave empty to use auto-discovered HACS Scheduler Card or the hub default schedule. |
+| **Cooling Priority Offset (°C)** | `cooling_priority_offset_c` | `0.0` | Biases passive cooling priority toward or away from this zone. |
+| **Max PV Pre-Charge Overheat (°C)** | `pv_precharge_max_c` | `0.35` | Maximum °C above Comfort target allowed when storing daytime PV surplus in this room's slab (`0.0` disables PV pre-charging for this room). |
+| **Reduce Eco Setback in Cold Weather** | `adaptive_cold_setback` | `true` | Shrinks Eco setback during freezing outdoor temperatures for faster recovery. Turn **off** for bedrooms that should always cool fully to Eco. |
+
+---
+
+## 3. Manage Windows & Shutters *(Optional)*
+
+Adding south/east/west glazing lets the observer and 8-hour MPC predict solar heating hours in advance so valves close *before* the sun overheats the slab.
+
+### Core Window Fields
+
+| Field | Key | Default | Guidance |
+| :--- | :--- | :---: | :--- |
+| **Window Name** | `name` | — | Descriptive label (e.g., `Living South Slider`). |
+| **Zone** | `zone_id` | — | Controlled zone containing this window. |
+| **Width (cm)** / **Height (cm)** | `width_cm`, `height_cm` | — | Glazed opening dimensions in centimeters. |
+| **Compass Azimuth (°)** | `azimuth_deg` | — | `0` = North, `90` = East, `180` = South, `270` = West. |
+| **Glass Tilt (°)** | `tilt_deg` | `90.0` | `90` = vertical wall window; `~30–45` = sloped attic roof window. |
+
+### Glazing & Shading (Optional)
+
+| Field | Key | Default | Guidance |
+| :--- | :--- | :---: | :--- |
+| **Glazing Preset** | `glazing_preset` | `triple` | `double` (~0.60), `triple` (~0.50), `solar_control` (~0.35), or `custom`. |
+| **Solar Heat Gain Coefficient (SHGC)** | `shgc` | `0.50` | Exact g-value / SHGC when using `custom`. |
+| **Fixed Shading Factor (0–1)** | `shading_factor` | `1.0` | Permanent attenuation from trees, screens, or deep reveals (`1.0` = unshaded, `0.5` = 50% blocked). |
+| **Overhang Sun Elevation Cutoff (°)** | `overhang_cutoff_deg` | `90.0` | Sun elevation angle above which eaves or a balcony block direct beam radiation (e.g., `55°`; `90°` = no overhang). |
+| **Unobstructed Sun Azimuth Min / Max (°)** | `azimuth_min_deg`, `azimuth_max_deg` | `0.0` / `360.0` | Clockwise azimuth window where direct sun is not blocked by neighboring walls/buildings (`min` must be strictly less than `max`). |
+
+### Shutters & Blinds (Optional)
+
+| Field | Key | Default | Guidance |
+| :--- | :--- | :---: | :--- |
+| **Shutter Cover Entity** | `shutter_entity` | *(none)* | Motorized `cover.*` entity. Closed shutters both attenuate solar gain and reduce cold-window radiant chill by up to 30%. |
+| **Shutter Solar Attenuation (0–1)** | `shutter_attenuation` | `0.88` | Fraction of solar gain blocked when the shutter is fully closed (`0.88` ≈ exterior roller shutter, `0.5–0.7` ≈ interior blind). |
+| **Expected Daytime Closure (0–1)** | `daytime_expected_closure` | `0.0` | Assumed daytime shutter closure when forecasting tomorrow's sun at night (e.g., `0.0` if shutters open every morning). |
+
+---
+
+## 4. Manage Internal Heat Gains *(Optional)*
+
+Model known non-UFH heat sources (gaming PCs, server racks, ovens, dryers, wood stoves) so the EKF does not misattribute sudden temperature spikes to envelope/solar parameters.
+
+| Field | Key | Default | Guidance |
+| :--- | :--- | :---: | :--- |
+| **Heat Source Type** | `gain_type` | `power_sensor` | `power_sensor` (reads live Watts from a `sensor.*`) or `state_step` (injects `fixed_watts` whenever the entity is in `active_states`). |
+| **Gain Name** | `name` | — | Label (e.g., `Office PC`, `Kitchen Oven`). |
+| **Primary Zone** | `zone_id` | — | Zone where the heat is primarily released. |
+| **Source Entity** | `entity_id` | — | Power `sensor.*` (for `power_sensor`) or state entity (for `state_step`). |
+| **Room Heat Fraction** | `efficiency` | `1.0` | Fraction of electrical power that becomes room air heat (e.g., `1.0` for PC/heater, `0.6–0.8` for vented oven/dryer). |
+| **Heat Output When Active (W)** | `fixed_watts` | `0.0` | Used for `state_step` (e.g., `1500` W for an active oven or `2500` W for a fireplace). |
+| **Active States** | `active_states` | `on, run, running, preheating, heating` | Comma-separated states considered active for `state_step`. |
+| **Secondary Bleed Zone / Fraction** | `secondary_zone_id`, `secondary_fraction` | *(none)* / `0.0` | Optional fraction (`0–1`) of heat that spills directly into an adjacent zone (e.g., kitchen oven bleeding `0.3` into an open living room). |
+
+---
+
+## 5. Manage Inter-Room Couplings *(Optional)*
+
+Defines thermal conductance edges $G_{ij}$ (W/K) between adjacent rooms that exchange air/heat.
+
+| Field | Key | Guidance |
+| :--- | :--- | :--- |
+| **Zone A / Zone B** | `zone_a`, `zone_b` | Two distinct controlled zones. |
+| **Thermal Conductance (W/K)** | `conductance_wk` | Typical starting points: `5–15 W/K` for a closed interior wall/door, `25–60 W/K` for an open doorway, archway, or stairwell. |
+
+---
+
+## 6. Schedule & PV Self-Consumption *(Optional)*
+
+| Field | Key | Default | Description |
+| :--- | :--- | :---: | :--- |
+| **Default House Schedule Helper** | `schedule_entity` | *(none)* | Fallback HA `schedule.*` helper for zones without a zone override or HACS Scheduler Card. |
+| **Morning Solar Eco-Floor Forgiveness (°C)** | `solar_morning_forgiveness_c` | `0.25` | Relaxes the morning Eco floor slightly when incoming solar gain is expected to warm the room soon. |
+| **Live PV Production Sensor** | `pv_power_entity` | *(none)* | Current PV generation power sensor (W or kW). |
+| **Net Grid Export Power Sensor** | `grid_export_entity` | *(none)* | Net export power sensor (W or kW) used to detect real-time surplus. |
+| **PV Next-Hour Forecast Sensors** | `pv_forecast_entities` | *(none)* | One or more PV forecast sensors (e.g., Solcast / Forecast.Solar) for upcoming surplus lookahead. |
+| **Installed PV Array Size (kWp)** | `pv_installed_kwp` | `0.0` | Installed peak kW (used for forecast scaling when direct PV forecasts are absent). |
+| **Heat Pump Electrical Draw (W)** | `pv_hp_elec_power_w` | `2000.0` | Typical electrical draw of the heat pump during heating (W). |
+| **Expected House Baseload (W)** | `pv_baseload_w` | `400.0` | Typical non-HP household baseload (W). |
+| **Daytime PV Pre-Charge Bonus Weight** | `pv_self_consumption_bonus` | `0.22` | MPC incentive weight to open eligible valves during PV surplus. |
+
+See [Scheduling & PV Pre-Charging](scheduling-and-pv.md) for full behavioral details.
+
+---
+
+## 7. Optimizer & Safety Tuning *(Optional)*
+
+| Section | Field | Key | Default |
+| :--- | :--- | :--- | :---: |
+| **Core Hydraulics** | Always-On Loops Hydraulic Weight | `always_on_weight` | `6.0` |
+| **Core Hydraulics** | Nominal Heat Pump Output (W) | `nominal_hp_power_w` | `10500.0` |
+| **Core Hydraulics** | Minimum Active Controlled Flow Weight | `min_active_flow_weight` | `4.5` |
+| **Core Hydraulics** | Minimum Valve Dwell Time (minutes) | `min_dwell_minutes` | `25` |
+| **HP Curve Control** | Max Curve Writes per 24h | `max_luxtronik_writes_per_day` | `4` |
+| **HP Curve Control** | Curve Write Cooldown (hours) | `luxtronik_cooldown_hours` | `4.0` |
+| **HP Curve Control** | Overheat Suppress Offset (K) | `luxtronik_suppress_offset_k` | `-0.5` |
+| **HP Curve Control** | Underheat / PV Boost Offset (K) | `luxtronik_boost_offset_k` | `0.5` |
+| **Brine Cycle Trim** | Enable Brine-Drop Long-Cycle Curve Trim | `brine_cycle_trim_enabled` | `false` |
+| **Brine Cycle Trim** | Brine Trim Min Cycle Age (minutes) | `brine_trim_min_minutes` | `75` |
+| **Brine Cycle Trim** | Brine Drop Trigger Threshold (K) | `brine_trim_drop_k` | `2.2` |
+| **Brine Cycle Trim** | Brine Trim Curve Offset (K) | `brine_trim_max_offset_k` | `-2.0` |
+| **Brine Cycle Trim** | Post-Stop Hold Duration (minutes) | `brine_trim_hold_minutes` | `60` |
+| **Post-DHW Alignment** | Enable Post-DHW Alignment Bonus | `post_dhw_bonus_enabled` | `false` |
+| **Post-DHW Alignment** | Alignment Window Start Delay (minutes) | `post_dhw_delay_minutes` | `10` |
+| **Post-DHW Alignment** | Alignment Window End (minutes) | `post_dhw_window_end_minutes` | `40` |
+| **Post-DHW Alignment** | Alignment Bonus Weight | `post_dhw_bonus` | `0.06` |
+| **Cooling Safety** | Enable Emergency Dew-Point Valve Shutoff | `dew_point_guard_enabled` | `false` |
+| **Cooling Safety** | Cooling Dew-Point Safety Margin (°C) | `dew_point_margin_c` | `1.5` |
+| **Expert Weights** | Cold/Cloudy Keep-Open Bonus | `cold_keep_open_bonus` | `0.22` |
+| **Expert Weights** | Minimum Active Flow Penalty | `min_flow_penalty` | `0.20` |
+| **Expert Weights** | Valve Switch Penalty | `switch_penalty` | `0.02` |
+| **Expert Weights** | Mid-Cycle Valve Close Penalty | `mid_cycle_close_penalty` | `0.25` |
+| **Expert Weights** | Mid-Cycle Valve Open Penalty | `mid_cycle_open_penalty` | `0.30` |
+| **Expert Weights** | Cold Wall/Window Radiant Factor | `envelope_radiant_coeff` | `1.0` |
+
+See [Tuning, Advanced Features & Troubleshooting](tuning-and-advanced.md) for what each parameter does and when to adjust it.
+
+---
+
+[← Getting Started](getting-started.md) | [Back to README](../README.md) | [Next: Scheduling & PV →](scheduling-and-pv.md)

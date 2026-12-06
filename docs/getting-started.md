@@ -1,0 +1,155 @@
+# Getting Started
+
+[← Back to README](../README.md) | [Next: Configuration Reference →](configuration.md)
+
+This guide walks you through hardware compatibility, required vs. optional sensors, installation, initial setup, and safely validating the controller in **Shadow Mode** before enabling live valve control.
+
+> [!TIP]
+> **You do not need to configure everything on day one.** Most options in the integration (windows, shutters, internal gains, inter-room couplings, PV telemetry, curve nudging, brine trim, post-DHW alignment, expert weights) are **optional accuracy refinements**. Start with the minimal baseline below, run in Shadow Mode for a few days, and layer in optional features only if you want extra precision.
+
+---
+
+## System Compatibility & Requirements
+
+### 0. Baseline (Required for Every System)
+
+- **Required:**
+  - **Per controlled zone:** room air temperature (`sensor.*`), one or more actuator relay switches (`switch.*`), rough floor area (m²), floor finish (`tile`, `mixed`, `hardwood`, `carpet`), and relative hydraulic weight.
+  - **House / Hub:** outdoor temperature (`sensor.*`), hourly weather forecast (`weather.*`), heat pump compressor running indicator (`binary_sensor.*`), heat pump status sensor (`sensor.*`, to distinguish heating from domestic hot water), and supply/return temperatures (`sensor.*`).
+- **Universal Optional Bonuses:**
+  - Per-zone humidity (`sensor.*`) → relative-humidity comfort adjustment + passive cooling dew-point guard.
+  - Windows + shutter `cover.*` → orientation-aware solar gain prediction + shutter radiant-chill reduction.
+  - Internal heat gain entities (fireplace, oven, server/PC, etc.) → proactive overheat avoidance.
+  - PV power / grid export / PV forecast → daytime PV pre-charging into concrete slabs.
+  - Heat pump curve / target offset (`number.*`) → bounded overheat suppression & PV/underheat boost.
+  - HACS Scheduler Card / Home Assistant `schedule.*` helpers → per-zone Comfort/Eco schedules.
+
+### 1. Heat Source: Ground-Source (GSHP) vs. Air-to-Water (ASHP)
+
+| Heat Source | Status | Required (beyond baseline) | Optional / Bonus Features |
+| :--- | :--- | :--- | :--- |
+| **Ground-Source (GSHP)** | **Supported** *(primary test platform)* | *(None)* | • **Brine inlet temp** → brine-drop long-cycle curve trim<br>• **`cooling_active` + `flow_in_temp`** → passive brine cooling + dew-point guard |
+| **Air-to-Water (ASHP)** | **Basic Support** *(ASHP-specific features planned)* | *(None — outdoor temp & forecast are already in baseline)* | • **Defrost indicator** (`hp_status == "defrost"` or binary sensor) → *(planned)* so the observer treats defrost as `0 W` without resetting cycle timers<br>• **Hourly outdoor temp forecast** → *(planned)* ASHP COP shifting (preferring warmer afternoon hours where COP is 20–35% higher)<br>• **Active cooling status + `flow_in_temp`** → active cooling + dew-point guard (when a cooling status entity is provided) |
+
+### 2. Compressor: Fixed-Speed (On/Off) vs. Inverter (Modulating)
+
+| Compressor Type | Status | Required (beyond baseline) | Optional / Bonus Features |
+| :--- | :--- | :--- | :--- |
+| **Fixed-Speed (On/Off)** | **Supported** | • **`compressor_on`** (`binary_sensor.*`)<br>• **`hp_status`** (to exclude DHW from UFH heat)<br>• **`nominal_hp_power_w`** (static config value works fine if no live meter exists) | • **Live thermal output (`hp_heat_output_w`)** → more accurate as brine/flow temps drift<br>• **`flow_in` / `flow_out` + `hp_target_temp`** → required return temp & curve nudges |
+| **Inverter (Modulating)** | **Planned** *(can be approximated today if `hp_heat_output_w` is provided)* | • **Running state** (`compressor_on`, or `hp_power > threshold`, or `compressor_freq > 0`)<br>• **`hp_status`** (to exclude DHW & defrost)<br>• **`min_hp_power_w` & `nominal_hp_power_w`** *(planned)* so optimizer knows modulation floor<br>• **One live heat-output source:**<br>&nbsp;&nbsp;1. Direct **`hp_heat_output_w`** *(best)*<br>&nbsp;&nbsp;2. `flow_in` + `flow_out` + flow rate *(planned)*<br>&nbsp;&nbsp;3. `hp_elec_power_w` × estimated COP *(planned)*<br>&nbsp;&nbsp;4. `modulation_pct × nominal_hp_power_w` *(planned)* | • **`flow_in` + `flow_out`** → better COP estimation & curve control<br>• Hydraulic penalties (`min_active_flow_weight`, `mid_cycle_*`) can be relaxed or set to `0` since the compressor modulates down instead of short-cycling |
+
+### 3. Hydraulic Topology: No Buffer vs. Series vs. Parallel Buffer
+
+| Topology | Status | Required (beyond baseline) | Optional / Bonus Features |
+| :--- | :--- | :--- | :--- |
+| **No Buffer (Direct)** | **Supported** | • **`always_on_weight`** + **`min_active_flow_weight`** (prevents HP high-pressure trips & short-cycling) | • `mid_cycle_open_penalty` / `mid_cycle_close_penalty` (mainly for fixed-speed) |
+| **Series Buffer** *(on return line)* | **Supported** | • **Identical to No Buffer** — UFH flow still equals HP flow, and heat still enters slabs only when the HP heats | • Optional `buffer_volume_l` *(planned minor inertia tweak; concrete slabs already hold ~50× more energy than a 100–200 L tank)* |
+| **Parallel Buffer / Low-Loss Header** *(decoupled secondary loop)* | **Planned** | Because UFH can draw heat from the tank while the compressor is **off** (and the HP can charge the tank with all valves **closed**), `compressor_on` alone cannot drive `q_ufh`. Planned support will require **one** of:<br>1. Secondary UFH `flow_in` + `flow_out` (+ secondary pump state or flow rate)<br>2. Secondary pump state + `buffer_temp` | • `min_active_flow_weight = 0` & `mid_cycle_* = 0` (valves switch freely without disturbing the HP)<br>• `buffer_temp` + curve offset → pre-charge buffer during PV surplus or warm ASHP hours |
+
+### 4. Important Current Architectural Assumptions
+
+> [!IMPORTANT]
+> Check these two assumptions before running live control:
+>
+> 1. **Always-Open Zones (AOZ):** Hydronic Coupled MPC currently assumes you have always-open/unvalved loops (e.g., bathrooms, hallways, towel warmers) that guarantee safe minimum flow for your circulation pump and heat pump, and that your heat pump's weather-compensated heating curve keeps those always-open rooms adequately heated. Self-managed minimum-flow protection (for installations with **zero** always-open loops) is not yet implemented, though planned.
+> 2. **Full-House Zone Awareness:** The hydraulic power-sharing model needs to know about **all** heating loops—every loop should either be a configured controlled zone or counted inside `always_on_weight`. Rooms controlled independently by a separate thermostat or automation (neither always-open nor controlled by this integration) are not yet natively supported; a selective per-zone Shadow / observer-only mode is planned if needed.
+
+---
+
+## Installation
+
+### Option 1: HACS (Recommended)
+
+[![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=Bawt818&repository=ha-hydronic-mpc&category=integration)
+
+1. Open **HACS → Integrations** in Home Assistant.
+2. Click the **⋮** menu (top right) → **Custom repositories**.
+3. Enter `https://github.com/Bawt818/ha-hydronic-mpc` and choose **Integration**.
+4. Click **Add**, find **Hydronic Coupled MPC**, click **Download**, and restart Home Assistant.
+
+### Option 2: Manual Installation
+
+1. Copy `custom_components/hydronic_mpc` into your Home Assistant `config/custom_components/hydronic_mpc` directory.
+2. Restart Home Assistant.
+
+---
+
+## Initial Setup Wizard
+
+Go to **Settings → Devices & Services → Add Integration** and search for **Hydronic Coupled MPC**.
+
+### Step 1: Hydronic Coupled MPC Hub
+
+Fill in the core hub fields:
+
+- **Hub Name:** Any friendly name (default: `Hydronic Coupled MPC`).
+- **Compressor Binary Sensor:** `binary_sensor.*` that is `on` when the heat pump compressor is running.
+- **Heat Pump Status Sensor:** `sensor.*` reporting operating mode (the observer treats the heat pump as delivering UFH heat only when the compressor is `on` and status normalizes to `heating`—never during domestic hot water).
+- **Outdoor Temperature Sensor:** `sensor.*` for live outdoor temperature (°C).
+- **Weather Forecast Entity:** `weather.*` providing hourly forecasts (used for 8-hour outdoor temp & cloud-cover lookahead).
+- **Supply / Return Temperature Sensors:** `sensor.*` for UFH supply (`flow_in`) and return (`flow_out`) temperatures.
+- **Always-On Loops Hydraulic Weight:** Relative flow weight of all unvalved always-open loops combined. Only the **relative proportions** between this value and each zone's `Hydraulic Loop Weight` matter—if you can read your manifold rotameters (L/min), summing the flow rates of all always-open loops is ideal (otherwise use loop count or `total_length_m / 100`).
+- **Nominal Heat Pump Output (W):** Rated thermal output in watts (e.g., `8000` or `10500`). Used whenever no live thermal output sensor is configured.
+
+> [!NOTE]
+> The collapsible sections (**Optional Heat Pump Sensors**, **Weather & Solar Overrides**, **Heat Pump Curve / Target Offset Control**) can all be left blank during initial setup and added later via **Configure**.
+
+### Step 2: Add Controlled Zones
+
+Add each controlled room one by one (check **Add another zone after saving** until your last room):
+
+- **Zone Name:** Room name (e.g., `Living Room`, `Bedroom`).
+- **Room Temperature Sensor:** `sensor.*` inside the room.
+- **Actuator Relay Switches:** One or more `switch.*` entities controlling the manifold loop(s) for this room.
+- **Floor Area (m²):** Heated floor area of the room—a **rough estimate** is completely fine. Used to estimate initial slab/air thermal mass and heat-loss priors.
+- **Floor Finish:** `Tile / Stone`, `Mixed (Tile & Wood)`, `Hardwood / Laminate`, or `Carpet / Heavy Rugs`.
+- **Hydraulic Loop Weight:** Relative flow weight using the **same unit** as `Always-On Loops Hydraulic Weight`. If you can read your manifold **rotameters**, enter the sum of the flow readings (L/min) for all loops in this room—relative loop flows stay roughly proportional regardless of how many zones are open. If your rotameters are unreadable or absent, use loop count or `total_length_m / 100` as a starting estimate (the planned model fitter will also be able to estimate relative weights automatically).
+
+Expand **Thermal & Hydraulic Fine-Tuning** only if:
+- Your manifold actuators are **Normally Open** (`ON = Closed`) — uncheck **Normally Closed Actuators (ON = Open)**.
+- Significant transit pipes for other rooms cross under this room's floor — set **Pass-Through Pipe Weight** (this can be tricky to guess by hand and is also something the planned model fitter can estimate from data).
+
+Once you finish adding your zones, click **Submit**. Your Hub device and one Device per Zone will appear immediately, with **Shadow Mode (Log Only)** turned **ON** by default.
+
+---
+
+## Shadow Mode Onboarding Checklist (3–7 Days)
+
+> [!WARNING]
+> Leave **Shadow Mode (Log Only)** (`switch.<hub>_shadow_mode_log_only`) **ON** and **Allow Bounded Heat Pump Curve Nudge** **OFF** for at least **3 to 7 days** on a new setup.
+
+In Shadow Mode, the integration runs the full EKF observer and 8-hour MPC optimizer every 5 minutes, updates all diagnostic sensors and `binary_sensor.<zone>_recommended_valve` entities, and logs decisions—**without ever toggling a physical relay or writing to your heat pump**.
+
+During Shadow Mode, verify the following:
+
+1. **Weather Forecast Health**
+   - Check `sensor.<hub>_weather_forecast_status`. It should report an active hourly forecast (not an error or stale fallback).
+2. **Actuator Polarity & Live Telemetry**
+   - Compare each room's physical valve state against `climate.<zone>` and `sensor.<zone>_ufh_power`. When the compressor is heating and a room's valve is physically open, `UFH Power` should be positive; when closed (and `pass_through_weight == 0`), it should be `0 W`.
+   - During a domestic hot water (DHW) cycle, `UFH Power` must drop to `0 W` across all zones.
+3. **Observer Prediction Accuracy (`MAE`)**
+   - Watch `sensor.<hub>_observer_rolling_prediction_mae` and the open-loop horizon sensors (`30m`, `1h`, `2h`, `4h`).
+   - After 2–3 days of online adaptation (`u_out_scale`, `solar_mult`), a healthy model typically settles around `~0.1–0.3 °C` at `1h` and `< 0.5 °C` at `4h`.
+   - If a sunny room consistently drifts warm in the afternoon, add its windows under **Configure → Manage Windows & Shutters**. If a room with a PC/oven spikes, add an entry under **Configure → Manage Internal Heat Gains**.
+4. **Disturbance Bias Sanity (`sensor.<zone>_disturbance_bias`)**
+   - Under normal, quiet conditions, each room's disturbance bias should generally hover within roughly **±150 W**—**unless** an unaccounted heat gain or loss is genuinely expected (such as people/guests in the room, cooking/oven, a fireplace, or an open window).
+   - Persistent bias well outside ±150 W during quiet periods usually points to missing windows, an unmapped internal heat source, or skewed hydraulic weights.
+5. **Recommended Valves & Decision Reasons**
+   - Inspect `binary_sensor.<zone>_recommended_valve` and `sensor.<zone>_decision_reason` against your intuition (see the [Decision Reason Reference](entities-and-dashboards.md#decision-reason-reference)).
+   - Verify `sensor.<hub>_active_hydraulic_flow_fraction` stays healthy and rooms are not constantly stuck in `min_flow_blocked`.
+
+---
+
+## Going Live Safely
+
+Once Shadow Mode predictions and valve recommendations look sensible:
+
+1. **Disable conflicting automations or generic thermostats** that currently write to the same manifold relay `switch.*` entities (otherwise they will fight Hydronic Coupled MPC).
+2. Keep **Allow Bounded Heat Pump Curve Nudge** **OFF** for now so you validate valve control first.
+3. Turn **OFF** `switch.<hub>_shadow_mode_log_only`.
+4. Watch the first 2–3 heating cycles: verify valves open/close cleanly, minimum dwell times are respected, and no rooms overheat or starve.
+5. *(Optional)* After a week of clean live valve control, if you configured a writable heat pump offset entity, you can enable **Allow Bounded Heat Pump Curve Nudge**.
+
+---
+
+[← Back to README](../README.md) | [Next: Configuration Reference →](configuration.md)

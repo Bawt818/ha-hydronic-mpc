@@ -1,0 +1,195 @@
+# Entities & Dashboards
+
+[← Scheduling & PV](scheduling-and-pv.md) | [Back to README](../README.md) | [Next: Tuning & Advanced →](tuning-and-advanced.md)
+
+Hydronic Coupled MPC creates **one central Hub device** and **one Device per controlled zone**. This guide documents every entity, key diagnostic attribute, `decision_reason` code, and provides ready-to-use Lovelace dashboard YAML.
+
+---
+
+## Hub Device Entities
+
+### Controls (`switch` & `select`)
+
+| Platform | Entity Name | Default | Purpose |
+| :--- | :--- | :---: | :--- |
+| `switch` | **Shadow Mode (Log Only)** | `ON` | Read-only mode: computes all estimates & valve recommendations without toggling relays or writing to the heat pump. |
+| `switch` | **Allow Bounded Heat Pump Curve Nudge** | `OFF` | Authorizes bounded writes to `luxtronik_correction_entity` (only active when Shadow Mode is OFF). |
+| `switch` | **Schedule & PV Optimization** | `ON` | Enables schedule lookahead, Eco setbacks, morning solar forgiveness, and daytime PV pre-charging. |
+| `switch` | **Adaptive Cold-Weather Setback** | `ON` | Scales Eco setbacks during cold outdoor weather for zones with `adaptive_cold_setback` enabled. |
+| `select` | **Season Mode** | `auto` | `auto`, `heating`, `cooling`, or `off`. In `auto`, follows `cooling_active_entity` when configured. |
+
+### Diagnostics (`sensor`)
+
+| Entity Name | Unit / State | Key `extra_state_attributes` |
+| :--- | :---: | :--- |
+| **Active Hydraulic Flow Fraction** | `%` | Fraction of total hydraulic weight (`always_on_weight` + all zones) currently open. |
+| **Observer Rolling Prediction MAE** | `°C` | `mae_30m_c`, `mae_1h_c`, `mae_2h_c`, `mae_4h_c`, learned `u_out_scale` per zone, learned `solar_mult` per zone. |
+| **Open-Loop Prediction MAE (`30m`, `1h`, `2h`, `4h`)** | `°C` | `horizon`, `zone_mae_c` (per-zone breakdown at each horizon). |
+| **Required Return Temperature** | `°C` | `brine_in_temp_c`, `brine_drop_k`, `brine_trim_active`, `brine_trim_offset_k`, `hp_target_temp_c`, `recommended_luxtronik_offset_k`, `post_dhw_bonus_active`, `minutes_since_dhw_end`. |
+| **Heat Pump Curve Writes Last 24h** | count | Number of curve offset writes performed in the rolling 24-hour budget window. |
+| **Weather Forecast Status** | string | `weather_entity`, `forecast_type`, `forecast_steps`, `current_condition`, `current_cloud_pct`, `cloud_source`, `current_ghi_wm2`, `outdoor_temp_c`, `outdoor_temp_valid`, `last_error`. |
+| **Schedule & PV Status** | string | Current `schedule_phase` (`comfort`, `eco`, `ramp`, `pv_precharge`, `mixed`, `disabled`, etc.), `zone_schedule_sources`, `zone_next_schedule_change`, `pv_power_w`, `grid_export_w`, `pv_surplus_w`, `pv_forecast_peak_w`. |
+
+---
+
+## Zone Device Entities (Per Controlled Room)
+
+### Thermostat & Setpoints (`climate` & `number`)
+
+| Platform | Entity Name | Details |
+| :--- | :--- | :--- |
+| `climate` | *(Zone Name)* | Current temp = **Operative Temperature** (`°C`). Modes: `heat`, `cool`, `off`. Presets: `comfort`, `eco`. Attributes include `operative_temperature`, `air_temperature`, `estimated_slab_temperature`, `envelope_radiant_offset_c`, `disturbance_bias_w`, `solar_gain_w`, `ufh_power_w`, `internal_gain_w`, `predicted_6h_peak_c`, `coast_6h_peak_c`, `decision_reason`, `recommended_valve`, `shadow_mode`, `dew_point_c`, `dew_point_guard_active`, `sensor_healthy`, `schedule_source`, `next_schedule_change`, `effective_lower_target_c`, `effective_upper_target_c`. |
+| `number` | **Comfort** | Heating Comfort preset target (`15.0–26.0 °C`, step `0.1`). |
+| `number` | **Eco** | Heating Eco preset target (`15.0–26.0 °C`, step `0.1`). |
+| `number` | **Comfort Cooling** *(if cooling configured)* | Cooling Comfort preset target (`18.0–28.0 °C`, step `0.1`). |
+| `number` | **Eco Cooling** *(if cooling configured)* | Cooling Eco preset target (`18.0–28.0 °C`, step `0.1`). |
+
+### Valve & Safety Binary Sensors (`binary_sensor`)
+
+| Entity Name | Device Class | Meaning |
+| :--- | :---: | :--- |
+| **Recommended Valve** | `opening` | `ON` = MPC recommends opening this zone's valve(s), `OFF` = closed. Compare against your physical relay in Shadow Mode. |
+| **Dew Point Guard Active** | `problem` | `ON` = emergency cooling valve shutoff active because supply water temperature is within `dew_point_margin_c` of the room's dew point. |
+
+### Per-Zone Diagnostic Sensors (`sensor`)
+
+| Entity Name | Unit | What It Shows |
+| :--- | :---: | :--- |
+| **Slab Temperature** | `°C` | EKF-estimated concrete slab temperature ($T_{\text{slab}}$). |
+| **Operative Temperature** | `°C` | Feels-like comfort temperature combining air, slab, cold wall/window radiant chill, and optional humidity. |
+| **Solar Gain** | `W` | Estimated instantaneous solar heat entering this zone's windows (after shading & shutter attenuation). |
+| **UFH Power** | `W` | Estimated hydronic heat power currently entering this zone's slab (0 W during DHW or idle). |
+| **Internal Gain** | `W` | Total heat from mapped internal gain entities (plus any secondary bleed into this zone). |
+| **Disturbance Bias** | `W` | Unmeasured heat gain/loss tracked by the EKF (e.g., open windows, guests, cooking, unmapped appliances). |
+| **Decision Reason** | string | Short reason code explaining the current valve recommendation (see table below). Attributes include `recommended_valve`, `effective_lower_c`, `effective_upper_c`, `coast_6h_peak_c`, `schedule_phase`, `schedule_source`, `next_schedule_change`. |
+
+---
+
+## Decision Reason Reference
+
+| `decision_reason` | Valve | Plain-English Meaning |
+| :--- | :---: | :--- |
+| `heating_demand` | Open | Room operative temperature is below its effective lower comfort band and needs heat. |
+| `pv_precharge` | Open | Daytime PV surplus is available and this zone has headroom below its `pv_precharge_max_c` cap. |
+| `ramp_co_open` | Open | Synchronized pre-heat ramp-up ahead of an upcoming Eco → Comfort transition. |
+| `flow_buddy` | Open | Opened alongside another demanding room to satisfy `min_active_flow_weight` without overheating. |
+| `cold_keep_open` | Open | Held open during cold/cloudy conditions (`cold_keep_open_bonus`) to maintain steady hydraulic flow and avoid cycling. |
+| `post_dhw_align` | Open | Gently biased open shortly after a domestic hot water cycle finished (`post_dhw_bonus_enabled`). |
+| `mid_cycle_hold` | Open | Kept open while the heat pump is mid-cycle (`mid_cycle_close_penalty`) to avoid sudden hydraulic pressure jumps before reaching the upper deadband. |
+| `dwell_hold_open` | Open | Recently opened and held open until `min_dwell_minutes` elapses. |
+| `at_target` | Closed | Operative temperature is comfortably at or above target. |
+| `overheat_guard` | Closed | Predicted 6-hour coasting peak (e.g., incoming sun or warm slab) exceeds the upper comfort bound; closed proactively to prevent overheating. |
+| `night_coast_down` | Closed | Coasting smoothly into or holding an Eco/night setback period. |
+| `day_deferral` | Closed | Low daytime demand deferred until PV surplus or the synchronized afternoon ramp-up. |
+| `coast_to_target` | Closed | Slightly below target now, but existing slab inertia / solar gain will coast the room back to target without opening the valve. |
+| `deferred` | Closed | Slightly below target, but the 8-hour optimizer found closing now has lower total cost (e.g., switching/hydraulic penalty outweighs minor deficit). |
+| `min_flow_blocked` | Closed | Room wants heat, but its `hydraulic_weight` alone is below `min_active_flow_weight` and no other room can safely pair with it right now. |
+| `mid_cycle_open_blocked` | Closed | Kept closed while a mature heating cycle is already running (`mid_cycle_open_penalty`) to avoid perturbing the active cycle. |
+| `dwell_hold_closed` | Closed | Recently closed and held closed until `min_dwell_minutes` elapses. |
+| `hvac_off` | Closed | Zone `climate` entity is set to `off` (or season mode does not match zone HVAC mode). |
+| `sensor_unhealthy_hold` | Hold | Room temperature sensor is unavailable/stale; holding last safe valve state. |
+| `sensor_unhealthy_overheat` | Closed | Room temperature sensor is unavailable/stale and estimated temperature exceeds `hard_overheat_c`; closed as a fail-safe. |
+
+---
+
+## Dashboard Examples
+
+Replace `hydronic_coupled_mpc` and `living_room` below with your actual hub and zone entity IDs.
+
+### 1. Hub Control & Diagnostics (Native Home Assistant Cards)
+
+```yaml
+type: vertical-stack
+cards:
+  - type: entities
+    title: Hydronic MPC Hub Controls
+    entities:
+      - entity: switch.hydronic_coupled_mpc_shadow_mode_log_only
+      - entity: switch.hydronic_coupled_mpc_allow_bounded_heat_pump_curve_nudge
+      - entity: switch.hydronic_coupled_mpc_schedule_pv_optimization
+      - entity: switch.hydronic_coupled_mpc_adaptive_cold_weather_setback
+      - entity: select.hydronic_coupled_mpc_season_mode
+
+  - type: entities
+    title: Hub Health & Observer Accuracy
+    entities:
+      - entity: sensor.hydronic_coupled_mpc_active_hydraulic_flow_fraction
+      - entity: sensor.hydronic_coupled_mpc_weather_forecast_status
+      - entity: sensor.hydronic_coupled_mpc_schedule_pv_status
+      - entity: sensor.hydronic_coupled_mpc_required_return_temperature
+      - entity: sensor.hydronic_coupled_mpc_heat_pump_curve_writes_last_24h
+      - entity: sensor.hydronic_coupled_mpc_observer_rolling_prediction_mae
+      - entity: sensor.hydronic_coupled_mpc_open_loop_prediction_mae_1h
+      - entity: sensor.hydronic_coupled_mpc_open_loop_prediction_mae_4h
+```
+
+### 2. Per-Zone Thermostat & Shadow Mode Comparison (Native HA Cards)
+
+```yaml
+type: vertical-stack
+cards:
+  - type: tile
+    entity: climate.living_room
+    features:
+      - type: target-temperature
+      - type: climate-preset-modes
+        style: icons
+        preset_modes:
+          - comfort
+          - eco
+
+  - type: entities
+    title: Living Room — Setpoints & MPC Diagnostics
+    entities:
+      - entity: number.living_room_comfort
+      - entity: number.living_room_eco
+      - entity: binary_sensor.living_room_recommended_valve
+      - entity: switch.living_room_valve  # Your physical manifold relay
+      - entity: sensor.living_room_decision_reason
+      - entity: sensor.living_room_operative_temperature
+      - entity: sensor.living_room_slab_temperature
+      - entity: sensor.living_room_ufh_power
+      - entity: sensor.living_room_solar_gain
+      - entity: sensor.living_room_disturbance_bias
+
+  - type: history-graph
+    title: Living Room — Air vs. Slab vs. Operative (24h)
+    hours_to_show: 24
+    entities:
+      - entity: sensor.living_room_temperature  # Your raw room temp sensor
+        name: Air
+      - entity: sensor.living_room_operative_temperature
+        name: Operative
+      - entity: sensor.living_room_slab_temperature
+        name: Slab
+```
+
+### 3. Optional: HACS Scheduler Card Snippet
+
+If you use the [HACS Scheduler Card](https://github.com/nielsfaber/scheduler-card) + Scheduler Component, schedules that call `climate.set_preset_mode` (`comfort` / `eco`) on your Hydronic Coupled MPC `climate.*` entities are **auto-discovered** for 8-hour predictive lookahead:
+
+```yaml
+type: custom:scheduler-card
+title: Heating Schedules
+include:
+  - climate.living_room
+  - climate.bedroom
+  - climate.office
+customize:
+  climate.living_room:
+    actions:
+      - service: climate.set_preset_mode
+        service_data:
+          preset_mode: comfort
+        name: Comfort
+        icon: mdi:sofa
+      - service: climate.set_preset_mode
+        service_data:
+          preset_mode: eco
+        name: Eco
+        icon: mdi:leaf
+```
+
+---
+
+[← Scheduling & PV](scheduling-and-pv.md) | [Back to README](../README.md) | [Next: Tuning & Advanced →](tuning-and-advanced.md)

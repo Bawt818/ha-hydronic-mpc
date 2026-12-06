@@ -1,0 +1,100 @@
+# Scheduling & PV Pre-Charging
+
+[← Configuration Reference](configuration.md) | [Back to README](../README.md) | [Next: Entities & Dashboards →](entities-and-dashboards.md)
+
+Concrete underfloor heating slabs take hours to warm up and hours to cool down. Traditional on/off schedules that flip a setpoint at 07:00 or 17:00 arrive hours late. **Hydronic Coupled MPC** inspects each zone's upcoming schedule over the full **8-hour MPC horizon** so it can coast down smoothly into Eco periods, pre-heat rooms ahead of Comfort periods, and store daytime PV surplus in the slab.
+
+---
+
+## Comfort & Eco Presets
+
+Each controlled zone exposes:
+- A `climate.<zone>` entity with two presets: **`comfort`** and **`eco`**.
+- Dedicated per-zone `number` entities for each preset temperature:
+  - `number.<zone>_comfort` (`15.0–26.0 °C`)
+  - `number.<zone>_eco` (`15.0–26.0 °C`)
+  - Plus `Comfort Cooling` and `Eco Cooling` (`18.0–28.0 °C`) when a `cooling_active_entity` is configured.
+
+Changing the target temperature directly on `climate.<zone>` updates the currently active preset (`comfort` or `eco`) and persists it across Home Assistant restarts.
+
+---
+
+## Schedule Resolution Priority
+
+To enable predictive schedule & PV optimization, ensure the hub switch **Schedule & PV Optimization** (`switch.<hub>_schedule_pv_optimization`) is **ON**.
+
+For every zone, the coordinator resolves its schedule using the following priority order:
+
+```mermaid
+flowchart TD
+    A["Zone Schedule Lookup"] --> B{"Enabled HACS Scheduler Card<br/>targeting climate.&lt;zone&gt;?"}
+    B -- Yes --> C["Use Scheduler Card timeslots<br/>(preset_mode or set_temperature)"]
+    B -- No --> D{"Per-zone HA schedule.*<br/>override configured?"}
+    D -- Yes --> E["Use Zone Schedule Helper<br/>(ON = Comfort, OFF = Eco)"]
+    D -- No --> F{"Hub Default House<br/>schedule.* configured?"}
+    F -- Yes --> G["Use Hub Default Schedule<br/>(ON = Comfort, OFF = Eco)"]
+    F -- No --> H["Hold Comfort 24/7<br/>(no setback)"]
+```
+
+### Supported Schedule Sources
+
+1. **HACS Scheduler Card (`switch.schedule_*`) — Auto-Discovered**
+   - Any enabled Scheduler Component schedule (`state` is `on` or `triggered`) whose target includes `climate.<zone>` is automatically discovered—no manual entity linking required.
+   - Supported actions:
+     - `climate.set_preset_mode` with `preset_mode: comfort` or `eco` *(recommended — lets you adjust temperatures from the per-zone `Comfort`/`Eco` number entities without editing schedules)*.
+     - `climate.set_temperature` with an explicit `temperature` (automatically classified as `comfort` or `eco` relative to the midpoint between the zone's Comfort and Eco temperatures).
+2. **Home Assistant `schedule.*` Helpers**
+   - Create a standard **Schedule** helper in **Settings → Devices & Services → Helpers**.
+   - Time blocks marked **ON** map to **Comfort**; blocks marked **OFF** map to **Eco**.
+   - Assign it either per zone (**Manage Zones → Edit Zone → Zone Schedule Override**) or house-wide (**Schedule & PV Self-Consumption → Default House Schedule Helper**).
+3. **No Schedule Configured**
+   - The zone holds its **Comfort** setpoint 24/7.
+
+You can inspect which source is active and when the next transition occurs on `sensor.<hub>_schedule_pv_status` or in the `schedule_source` and `next_schedule_change` attributes of each zone's `climate` / `decision_reason` entity.
+
+---
+
+## Predictive Schedule Behaviors
+
+Because the optimizer reads the schedule across the full 8-hour horizon:
+
+- **Predictive Night / Eco Coast-Down (`night_coast_down`):** Stops injecting fresh heat shortly before an upcoming Eco step-down so you do not waste a heating cycle right before bedtime, while avoiding premature cooling hours ahead of the transition.
+- **Synchronized Pre-Heat Ramp-Up (`ramp_co_open`):** Before an upcoming Eco → Comfort step-up, the optimizer begins warming rooms ahead of time so operative temperature arrives on schedule—coordinating rooms together so small rooms don't short-cycle the heat pump alone.
+- **Daytime Deferral (`day_deferral`):** During low-demand daytime periods when evening Comfort is still far away and no PV surplus is present, defers unnecessary heating until either PV surplus arrives or the synchronized afternoon ramp-up begins.
+- **Morning Solar Eco-Floor Forgiveness (`solar_morning_forgiveness_c`, default `0.25 °C`):** If a room is slightly below its Eco floor in the morning but strong solar gain is forecast to warm it naturally, the optimizer forgives up to `solar_morning_forgiveness_c` instead of firing a short morning heat-pump cycle.
+
+---
+
+## Adaptive Cold-Weather Setback
+
+Deep Eco setbacks work great in mild weather (+5 to +15 °C), but during freezing cold snaps a concrete slab that cools by 2 °C can take many hours to recover.
+
+- **Hub Switch:** **Adaptive Cold-Weather Setback** (`switch.<hub>_adaptive_cold_setback`) scales down the effective Eco drop as outdoor temperature drops below freezing, keeping slabs responsive.
+- **Per-Zone Opt-Out:** Under **Manage Zones → Edit Zone → Schedule, Cooling & PV**, uncheck **Reduce Eco Setback in Cold Weather** (`adaptive_cold_setback`) for rooms such as bedrooms that you always want to cool fully to their Eco target even in deep winter.
+
+---
+
+## Daytime PV Pre-Charging
+
+If you have rooftop solar (PV), concrete UFH slabs act as a massive thermal battery. When surplus PV power is available, Hydronic Coupled MPC can gently over-charge eligible slabs up to a per-zone cap so the house coasts further into the evening on free solar heat.
+
+### Recommended Sensors (Configure → Schedule & PV Self-Consumption)
+
+- **Live PV Production Sensor (`pv_power_entity`):** Current inverter generation (W or kW).
+- **Net Grid Export Power Sensor (`grid_export_entity`):** Live export to grid (W or kW).
+- **PV Next-Hour Forecast Sensors (`pv_forecast_entities`):** Optional Solcast / Forecast.Solar next-hour power sensors for proactive pre-charging.
+- **Installed PV Array Size (`pv_installed_kwp`):** Used as a fallback estimator from weather cloud cover when live/forecast PV sensors are not available.
+- **Heat Pump Electrical Draw (`pv_hp_elec_power_w`, default `2000 W`)** and **Expected House Baseload (`pv_baseload_w`, default `400 W`):** Used to estimate what fraction of the heat pump's electrical draw is covered by PV surplus.
+
+### Per-Zone Safety Cap (`pv_precharge_max_c`)
+
+- Default: **`0.35 °C`** above Comfort operative temperature.
+- Increase slightly (e.g., `0.5–0.8 °C`) on high-mass living areas with tile floors if you want more thermal storage.
+- Set to **`0.0 °C`** on bedrooms or already-warm rooms to exclude them from PV pre-charging.
+
+> [!TIP]
+> Check `sensor.<hub>_schedule_pv_status` attributes (`pv_surplus_w`, `pv_forecast_peak_w`) on a sunny day to confirm your PV sensors are reporting in the expected sign/units before increasing `pv_precharge_max_c` or `pv_self_consumption_bonus`.
+
+---
+
+[← Configuration Reference](configuration.md) | [Back to README](../README.md) | [Next: Entities & Dashboards →](entities-and-dashboards.md)

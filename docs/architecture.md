@@ -1,0 +1,136 @@
+# Architecture & Thermal Physics
+
+[← Tuning & Advanced](tuning-and-advanced.md) | [Back to README](../README.md)
+
+Hydronic Coupled MPC is implemented in **pure Python with zero external runtime dependencies** (`requirements: []` in `manifest.json`), keeping Home Assistant installs fast, portable, and free of compiled scientific-package wheels.
+
+---
+
+## 5-Minute Control Loop & Event Triggers
+
+The `HydronicMPCCoordinator` (`coordinator.py`) runs every **5 minutes** (`UPDATE_INTERVAL_MINUTES = 5`) and also subscribes to state-change listeners on `compressor_entity` and `hp_status_entity` for prompt cycle-edge reactions. Persistent state (EKF state vector, covariance, learned `u_out_scale` / `solar_mult`, valve dwell timestamps, brine-trim hold state, preset temperatures, and daily curve-write timestamps) is stored atomically in Home Assistant `.storage/hydronic_mpc_state_*`.
+
+```mermaid
+sequenceDiagram
+    participant HA as Home Assistant State
+    participant Coord as HydronicMPCCoordinator
+    participant Obs as CoupledThermalObserver (3N EKF)
+    participant MPC as CoupledMPCOptimizer (8h Horizon)
+    participant Act as Relays & HP Curve
+
+    HA->>Coord: 5-min tick (or compressor/status change)
+    Coord->>HA: Read TelemetrySnapshot + Hourly Weather + Schedules
+    Coord->>Obs: predict_and_update(dt, telemetry, q_sol, q_int)
+    Obs-->>Coord: ZoneEstimate[] + multi-horizon MAEs + adapted scales
+    Coord->>MPC: decide(config, observer, telemetry, forecast, schedules)
+    MPC-->>Coord: ControlDecision (valves, reasons, curve offset, diagnostics)
+    alt Shadow Mode ON
+        Coord->>HA: Publish recommended_valve & diagnostics only
+    else Shadow Mode OFF
+        Coord->>Act: Apply manifold relay switches (respecting polarity & dwell)
+        opt Curve Nudge Enabled & Within Budget/Cooldown
+            Coord->>Act: Write bounded curve offset to number.*
+        end
+    end
+```
+
+---
+
+## Coupled 2-Node Thermal Model (`engine/thermal.py`)
+
+Each controlled zone $i \in \{1, \dots, N\}$ is modeled with **three states**:
+- $T_{\text{air}, i}$ — room air temperature (°C)
+- $T_{\text{slab}, i}$ — concrete floor slab temperature (°C)
+- $d_{\text{bias}, i}$ — slowly decaying unmeasured heat disturbance (W, time constant $\tau_d = 3\text{ h}$)
+
+### Hydraulic Power Sharing
+
+Total heat pump thermal output $Q_{\text{hp}}$ is strictly `0 W` whenever the compressor is off or `hp_status != "heating"` (so domestic hot water cycles never inject phantom heat into slabs). When heating, power is shared proportionally across always-open loops and currently open controlled loops:
+
+$$
+Q_{\text{ufh}, i} = Q_{\text{hp}} \cdot \frac{w_i \cdot u_i + w_{\text{pass}, i}}{w_{\text{aoz}} + \sum_j w_j \cdot u_j}
+$$
+
+where $u_i \in \{0, 1\}$ is zone $i$'s valve state, $w_i$ is `hydraulic_weight`, $w_{\text{pass}, i}$ is `pass_through_weight`, and $w_{\text{aoz}}$ is `always_on_weight`.
+
+### Energy Balance Equations
+
+Integrated with sub-stepped Euler ($\Delta t_{\text{sub}} \le 300\text{ s}$):
+
+$$
+C_{\text{slab}, i} \frac{dT_{\text{slab}, i}}{dt} = Q_{\text{ufh}, i} + 0.35 \cdot Q_{\text{sol}, i} - G_{sa, i}(T_{\text{slab}, i} - T_{\text{air}, i})
+$$
+
+$$
+C_{\text{air}, i} \frac{dT_{\text{air}, i}}{dt} = G_{sa, i}(T_{\text{slab}, i} - T_{\text{air}, i}) - U_{\text{out}, i}^{\text{eff}}(T_{\text{air}, i} - T_{\text{out}}) + \sum_{j} G_{ij}(T_{\text{air}, j} - T_{\text{air}, i}) + 0.65 \cdot Q_{\text{sol}, i} + Q_{\text{int}, i} + Q_{\text{base}, i} + d_{\text{bias}, i}
+$$
+
+where $35\%$ of window solar gain heats the slab directly (`SOLAR_SLAB_FRACTION = 0.35`) and $65\%$ heats the room air, $G_{ij}$ is the inter-room conductance from **Manage Inter-Room Couplings**, and $U_{\text{out}, i}^{\text{eff}} = U_{\text{out}, i} \cdot s_{u, i}$ (where $s_{u, i}$ is the learned `u_out_scale`).
+
+### Initial Thermal Priors from Floor Area & Finish
+
+When a zone is configured, `compute_zone_thermal_params()` in `const.py` estimates its starting 2-node parameters from its rough floor area $A$ (m²), floor finish, rug/furniture coverage $\text{cov}$ (`covered_floor_pct`, %), and envelope multiplier $f_{\text{env}}$ (`envelope_loss_factor`):
+
+| Floor Finish | $g_{sa}$ per m² (W/(K·m²)) | Base Operative $\alpha_{\text{base}}$ | Derived Priors |
+| :--- | :---: | :---: | :--- |
+| **Tile / Stone** (`tile`) | `10.5` | `0.70` | $C_{\text{slab}} = 0.42 \cdot A$ MJ/K, $C_{\text{air}} = 0.14 \cdot A$ MJ/K |
+| **Mixed (Tile & Wood)** (`mixed`) | `9.0` | `0.72` | $G_{sa} = A \cdot g_{sa} \cdot (1 - 0.5 \cdot \text{cov}/100)$ W/K |
+| **Hardwood / Laminate** (`hardwood`) | `8.0` | `0.74` | $U_{\text{out}} = (4.0 + 0.32 \cdot A) \cdot f_{\text{env}}$ W/K |
+| **Carpet / Heavy Rugs** (`carpet`) | `5.5` | `0.80` | $\alpha_{\text{op}} = \text{clamp}(\alpha_{\text{base}} + 0.08 \cdot \text{cov}/100,\ 0.65,\ 0.85)$ |
+
+---
+
+## Operative Temperature & Radiant Chill (`engine/comfort.py`)
+
+Rather than controlling raw air temperature alone, the optimizer regulates **operative (feels-like) temperature**:
+
+$$
+T_{\text{op}, i} = \alpha_i T_{\text{air}, i} + (1 - \alpha_i) T_{\text{slab}, i} + \Delta T_{\text{env}, i} + c_{\text{rh}} \cdot \text{clamp}(\text{RH}_i - 45,\ -20,\ 25)
+$$
+
+- **Slab Radiant Weight ($1 - \alpha_i$):** Derived from floor finish (`tile` = `0.30`, `mixed` = `0.28`, `hardwood` = `0.26`, `carpet` = `0.20`, adjusted for `covered_floor_pct`).
+- **Cold Exterior Wall & Window Radiant Offset ($\Delta T_{\text{env}, i}$):** Controlled by `envelope_radiant_coeff` (default `1.0`). Estimates radiant chill from cold exterior walls (tracked with a slow outdoor temperature filter) and glazing (tracked with live outdoor temperature), accounting for a `30%` window-conductance reduction when motorized shutters are closed. Clamped to `[-1.0, +0.5] °C`.
+- **Humidity Adjustment ($c_{\text{rh}} = 0.01\text{ °C}/\%$):** Mild comfort shift when a zone humidity sensor is configured.
+
+---
+
+## 3N Extended Kalman Filter & Online Adaptation (`engine/observer.py`)
+
+The observer maintains a $3N$-dimensional state vector $[T_{\text{air}, 1..N},\ T_{\text{slab}, 1..N},\ d_{\text{bias}, 1..N}]$ and full $3N \times 3N$ covariance matrix $P$ using pure-Python matrix linear algebra (`engine/linalg.py`):
+
+- **Predict:** Advances states through `step_thermal_model` and propagates covariance via the discrete-time $3N \times 3N$ Jacobian $F$ and process noise $Q$.
+- **Measurement Update:** Assimilates healthy room air temperature measurements, automatically flagging missing/stale sensors (`sensor_healthy = false`) so the model coasts cleanly without corrupting covariance.
+- **Open-Loop Horizon Verification:** Stores historical state snapshots and scores pure open-loop predictions at **30m, 1h, 2h, and 4h** horizons (`mae_30m`, `mae_1h`, `mae_2h`, `mae_4h`).
+- **Bounded Online Adaptation:** Gently nudges per-zone `u_out_scale` and `solar_mult` within safe physical bounds to absorb unmodeled insulation or glazing differences while preventing runaway drift.
+
+---
+
+## 8-Hour Horizon MPC Optimizer & Solar Geometry (`engine/optimizer.py`, `engine/solar.py`)
+
+- **Solar Geometry (`solar.py`):** Computes sun elevation and azimuth from Home Assistant's configured latitude/longitude, decomposes clear-sky/cloud-attenuated GHI into direct beam and diffuse components, and projects irradiance onto each configured window's azimuth, tilt, SHGC, overhang elevation cutoff, side-wall azimuth bounds, fixed shading factor, and live/expected shutter closure.
+- **Horizon Rollout (`optimizer.py`):** Evaluates candidate valve combinations over an **8-hour horizon** (`horizon_hours = 8`, `step_minutes = 30`, i.e., 16 steps) against each zone's resolved schedule (`engine/schedule.py`), outdoor temperature forecast, solar forecast, and PV surplus forecast.
+- **Objective & Constraints:** Minimizes asymmetric comfort error (`overheat_weight = 4.0` vs `underheat_weight = 1.0`, `deadband_c = 0.15 °C`) combined with hydraulic flow penalties, valve dwell locks, mid-cycle stability penalties, cold-cloudy keep-open bonus, PV pre-charging bonus, and optional post-DHW alignment bonus.
+- **Curve-Offset Layer:** Separately computes `required_return_temp_c` and bounded curve offset recommendations (mild-weather overheat suppression, underheat/PV boost, and brine-drop long-cycle trim) gated by write budgets and cooldowns.
+
+---
+
+## Planned: Offline System Identification & Bootstrap Learning
+
+While floor-area/finish priors plus online adaptation (`u_out_scale`, `solar_mult`) provide a solid starting point, fitting the full set of coupled thermal parameters ($w_i, w_{\text{pass}}, C_{\text{slab}}, C_{\text{air}}, G_{sa}, U_{\text{out}}, G_{ij}$, solar & baseline gains) directly to recorded house telemetry can significantly sharpen multi-hour forecast accuracy.
+
+- **Offline Model Fitting (Planned):** Integrating a regularized open-loop parameter fitter (prototyped externally in `fit_model.py`) so users don't need deep building-physics knowledge to tune their installation.
+- **Cold-Start / Bootstrap Challenge:** Full offline identification requires several days of clean, varied historical data (heating cycles, coast-downs, sunny & cloudy periods) and cannot run on a brand-new install. A lightweight bootstrap / data-gathering learning mode to bridge day-1 startup to full fitting is also under consideration.
+
+---
+
+## Testing
+
+Run the unit and mocked Home Assistant integration test suite locally:
+
+```bash
+PYTHONPATH=. pytest -v tests
+```
+
+---
+
+[← Tuning & Advanced](tuning-and-advanced.md) | [Back to README](../README.md)

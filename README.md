@@ -1,70 +1,121 @@
 # Hydronic Coupled MPC
 
+[![HACS Custom](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://github.com/hacs/integration)
+[![Version](https://img.shields.io/badge/version-v0.1.0-blue.svg)](https://github.com/Bawt818/ha-hydronic-mpc)
+[![License](https://img.shields.io/badge/License-Apache_2.0-green.svg)](LICENSE)
+
 > [!WARNING]
-> **Early Development (`v0.1.0`):** This integration is under active development and has not yet been thoroughly field-tested across diverse installations. It has primarily been developed and validated on a single ground-source heat pump (Luxtronik) and hydronic underfloor heating setup. Configuration options, entity schemas, and controller behavior may still change. Always start in **Shadow Mode** (enabled by default) before allowing live valve or heat-pump control.
+> **Early Development (`v0.1.0`):** This integration is under active development and has not yet been thoroughly field-tested across diverse installations. It has primarily been developed and validated on a single fixed-speed ground-source heat pump (Luxtronik) with hydronic underfloor heating and always-open bathroom/hallway loops. Configuration options, entity schemas, and controller behavior may still change. Always start in **Shadow Mode** (enabled by default) before allowing live valve or heat-pump control.
 
 Centralized **Model Predictive Control (MPC)** custom integration for Home Assistant, designed for hydronic underfloor heating (UFH) and optional passive brine cooling.
 
-Instead of letting each room thermostat toggle actuators blindly, **Hydronic Coupled MPC** models the coupled thermal physics of all zones together, looks ahead over an 8-hour weather, solar, and PV horizon, and coordinates manifold valves—and optionally your heat pump's target curve offset—every 5 minutes.
+Instead of letting each room thermostat toggle manifold actuators blindly, **Hydronic Coupled MPC** models the coupled thermal physics of all zones together, looks ahead over an 8-hour weather, solar, and PV horizon, and coordinates manifold valves—and optionally your heat pump's target curve offset—every 5 minutes.
 
----
-
-## Who It's For
-
-This integration is built for Home Assistant users with:
-
-* **Hydronic underfloor heating (UFH)** connected to a heat pump (especially weather-compensated ground-source heat pumps such as **Luxtronik / Alpha Innotec**, though generic heat pumps work too).
-* **Multiple motorized manifold loops** (with or without always-on / unvalved loops such as bathrooms).
-* **Per-zone room temperature sensors** (plus optional humidity sensors, window shutters, internal power meters, and PV/grid telemetry).
-
-It is especially helpful if you deal with concrete slab thermal lag, solar overheating through large windows, short-cycling caused by single small rooms opening alone, or wanting to pre-charge slabs with daytime PV surplus.
+> [!TIP]
+> **Start Minimal, Refine Later:** The configuration menu has many options, which can look intimidating at first—but **most of them are completely optional**. To get started, you only need your core heat pump sensors, an outdoor temperature & weather forecast entity, and each room's temperature sensor, valve switch, floor area, floor finish, and relative loop weight. Windows, shutters, internal heat gains, inter-room couplings, PV telemetry, and curve nudging can all be added gradually later to improve accuracy.
 
 ---
 
 ## How It Works
 
-Every 5 minutes (plus event-driven refreshes on compressor/status changes), the integration runs a two-stage pipeline implemented in pure Python with zero external runtime dependencies:
+Every 5 minutes (plus event-driven refreshes on compressor/status changes), the integration runs a two-stage pipeline in pure Python with zero external runtime dependencies:
+
+```mermaid
+flowchart LR
+    A["HA Telemetry & Forecasts<br/>(Temps, Valves, HP, Weather, PV)"] --> B["Coupled 3N EKF Observer<br/>(T_air, T_slab, d_bias + online adaptation)"]
+    B --> C["8-Hour Horizon MPC Optimizer<br/>(30-min steps, solar & schedule lookahead)"]
+    C --> D["Shadow Mode (Default)<br/>Recommended Valves & Diagnostics"]
+    C -. "When Shadow Mode OFF" .-> E["Live Control<br/>Manifold Relays & Optional HP Curve Nudge"]
+```
 
 1. **Coupled 2-Node Extended Kalman Filter (EKF) Observer**
-   * Tracks air temperature ($T_{\text{air}}$), slab temperature ($T_{\text{slab}}$), and unmeasured heat disturbance bias ($d_{\text{bias}}$) for every zone.
-   * Models inter-room thermal conductance, orientation-aware solar heat gain through windows (azimuth, tilt, overhangs, side-wall shading, and motorized shutter attenuation), and mapped internal gains (both sustained loads and short high-power spikes).
-   * Online adaptation learns each zone's effective envelope heat-loss factor and solar multiplier while logging multi-horizon open-loop prediction MAEs (`30m`, `1h`, `2h`, `4h`).
+   - Tracks air temperature ($T_{\text{air}}$), concrete slab temperature ($T_{\text{slab}}$), and unmeasured heat disturbance bias ($d_{\text{bias}}$) for every zone.
+   - Models inter-room thermal conductance, orientation-aware solar heat gain through windows (azimuth, tilt, overhangs, side-wall shading, and motorized shutter attenuation), and mapped internal gains.
+   - Online adaptation learns each zone's effective envelope heat-loss factor (`u_out_scale`) and solar multiplier (`solar_mult`) while tracking multi-horizon open-loop prediction MAEs (`30m`, `1h`, `2h`, `4h`).
 
 2. **8-Hour Horizon MPC Optimizer**
-   * Evaluates feasible valve combinations over an 8-hour forecast (30-minute steps) using **operative temperature** (a comfort blend of air temperature, slab temperature, and optional humidity).
-   * Enforces minimum active hydraulic flow, minimum valve dwell times, and mid-cycle switching stability to protect compressor longevity and hydraulic balance.
+   - Evaluates feasible valve combinations over an 8-hour forecast (30-minute steps) using **operative temperature** (a comfort blend of air temperature, slab temperature, cold-wall/window radiant chill, and optional humidity).
+   - Enforces minimum active hydraulic flow, minimum valve dwell times, and mid-cycle switching stability to protect compressor longevity and hydraulic balance.
 
 ---
 
 ## Key Features
 
-* **Shadow Mode First:** Starts in read-only Shadow Mode, publishing recommended valves (`binary_sensor`), zone climates (`climate`), and full diagnostics without toggling any physical relays or heat-pump settings.
-* **Night Setback & Daytime Deferral:** Weather-scaled cold-weather setback floors, morning solar/PV forgiveness, predictive night coast-down, and largest-room synchronized afternoon ramp-up.
-* **Daytime PV Pre-Charging:** Stores surplus PV energy in the concrete slab within configurable per-zone temperature caps.
-* **Optional Heat-Pump Curve Nudging:** Bounded adjustment of the heat pump's target curve offset for mild-weather overheat suppression, PV pre-charge boost, and brine-drop long-cycle trimming—protected by daily write budgets, cooldowns, and hysteresis.
-* **Passive Cooling & Dew-Point Guard:** Supports passive cooling prioritization with optional dew-point condensation lockout per zone.
-* **Post-DHW Alignment (Opt-In):** Gentle optional opening bias after domestic hot water cycles finish to reduce future DHW interruptions.
-* **Diagnostics:** Per-zone slab temp, operative temp, solar/UFH/internal gains, disturbance bias, 6 h predicted peak, required return temperature, active hydraulic flow fraction, and observer prediction MAEs.
+- **Shadow Mode First:** Starts in read-only Shadow Mode, publishing recommended valves (`binary_sensor`), zone climates (`climate`), and full diagnostics without toggling any physical relays or heat-pump settings.
+- **Unified Scheduling & Presets:** Auto-discovers enabled **HACS Scheduler Card** schedules targeting zone climates, supports native Home Assistant `schedule.*` helpers, and exposes per-zone `Comfort` / `Eco` temperature `number` entities.
+- **Adaptive Cold-Weather Setback & Morning Solar Forgiveness:** Scales night/Eco setbacks in freezing weather (configurable per zone) and avoids unnecessary morning heating when solar gain is about to warm the room.
+- **Daytime PV Pre-Charging:** Stores surplus PV energy in the concrete slab within configurable per-zone temperature caps.
+- **Optional Heat-Pump Curve Nudging:** Bounded adjustment of the heat pump's target curve offset for mild-weather overheat suppression, PV pre-charge boost, and brine-drop long-cycle trimming—protected by daily write budgets, cooldowns, and hysteresis.
+- **Passive Cooling & Dew-Point Guard:** Supports passive cooling prioritization with optional per-zone dew-point condensation lockout.
+- **Post-DHW Alignment (Opt-In):** Gentle optional opening bias right after a domestic hot water cycle finishes—when another DHW cycle is least likely to start soon—to reduce the chance of DHW interrupting an active heating cycle.
+
+---
+
+## Current Status, Limitations & Roadmap
+
+### What Works Today (`v0.1.0`)
+
+- **Fixed-speed (On/Off) heat pumps** (GSHP and ASHP) in **no-buffer (direct)** or **series return-buffer** hydraulic layouts.
+- **Installations with Always-Open Zones (AOZ)** (e.g., bathrooms, hallways, towel warmers) that guarantee safe minimum circulation flow.
+- **Full-house zone control** where every manifold loop is either controlled by Hydronic Coupled MPC or accounted for in `always_on_weight`.
+- Initial thermal parameter estimation from floor area and finish, combined with bounded online adaptation (`u_out_scale`, `solar_mult`).
+- Full UI config & options flows, Shadow Mode, scheduling, PV pre-charging, optional curve nudging, brine-drop trim, post-DHW alignment, and passive cooling + dew-point guard.
+
+### Known Limitations & Planned Before Stable Release
+
+> [!IMPORTANT]
+> Please review these current architectural assumptions before deploying live control:
+
+- **Automatic Model Tuning / System Identification (Planned):** Currently, zone thermal parameters ($C_{\text{slab}}, C_{\text{air}}, G_{sa}, U_{\text{out}}$) are estimated from room area and floor finish, with bounded online learning only for `u_out_scale` and `solar_mult`. Full multi-parameter offline fitting (system identification from historical telemetry) is **not yet integrated**. Because offline fitting requires several days of rich historical data and cannot run on a brand-new install, a simpler bootstrap / warm-start learning phase is also under consideration.
+- **Always-Open Zones (AOZ) Assumption (Planned Self-Managed Flow):** The controller currently assumes your system has unvalved always-open loops (`always_on_weight`) that maintain safe minimum circulation-pump flow and that your heat pump's heating curve keeps those rooms adequately heated. Self-managed minimum-flow protection (automatically opening a safe bypass subset when *no* always-open zones exist) is planned.
+- **Externally Controlled / Mixed-Control Zones (Planned):** The hydraulic power-sharing model needs awareness of all loops. Zones that are neither always-open nor controlled by this integration (e.g., driven by a separate thermostat or simple automation) are not yet supported; a selective per-zone Shadow / observer-only mode is planned if needed.
+- **Additional Heat Pump & Buffer Topologies (Planned):** Native support for **inverter (modulating) compressors** (modulation floor & indirect heat-output estimation), **ASHP defrost exclusion & afternoon COP shifting**, and **parallel buffers / low-loss headers** (decoupled secondary-loop heat estimation) is planned—see [System Compatibility & Requirements](docs/getting-started.md#system-compatibility--requirements) for the full breakdown.
 
 ---
 
 ## Installation
 
+### Option 1: HACS (Recommended)
+
+[![Open your Home Assistant instance and open a repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=Bawt818&repository=ha-hydronic-mpc&category=integration)
+
+1. Open **HACS → Integrations** in Home Assistant.
+2. Click the **⋮** menu (top right) → **Custom repositories**.
+3. Add `https://github.com/Bawt818/ha-hydronic-mpc` with category **Integration**.
+4. Search for **Hydronic Coupled MPC**, click **Download**, and restart Home Assistant.
+5. Go to **Settings → Devices & Services → Add Integration** and search for **Hydronic Coupled MPC**.
+
+### Option 2: Manual Installation
+
 1. Copy `custom_components/hydronic_mpc` into your Home Assistant `config/custom_components/hydronic_mpc` directory.
 2. Restart Home Assistant.
 3. Go to **Settings → Devices & Services → Add Integration** and search for **Hydronic Coupled MPC**.
 
-To run the unit and mocked HA integration test suite locally:
-
-```bash
-PYTHONPATH=. pytest -v tests
-```
+> [!NOTE]
+> Requires **Home Assistant 2024.10.0** or newer. After installation, follow the [Getting Started & Shadow Mode Checklist](docs/getting-started.md) before disabling Shadow Mode.
 
 ---
 
 ## Documentation
 
-Detailed configuration guides and tuning references are planned under [`docs/`](docs/) *(coming soon as the configuration schema stabilizes)*.
+| Guide | What It Covers |
+| :--- | :--- |
+| [**Getting Started**](docs/getting-started.md) | Hardware/topology compatibility matrix, minimal vs. optional sensors, initial setup wizard, and the 3–7 day Shadow Mode onboarding checklist. |
+| [**Configuration Reference**](docs/configuration.md) | Complete UI reference for all 7 Options menus (Hub, Zones, Windows & Shutters, Internal Gains, Inter-Room Couplings, Schedule & PV, Optimizer & Safety Tuning). |
+| [**Scheduling & PV Pre-Charging**](docs/scheduling-and-pv.md) | Comfort/Eco presets, HACS Scheduler Card auto-discovery vs. HA `schedule.*` helpers, adaptive cold-weather setback, morning solar forgiveness, and daytime PV pre-charging. |
+| [**Entities & Dashboards**](docs/entities-and-dashboards.md) | Complete catalog of Hub & Zone entities, attributes, all `decision_reason` codes, and copy-pasteable native HA + optional Scheduler Card dashboard YAML. |
+| [**Tuning, Advanced Features & Troubleshooting**](docs/tuning-and-advanced.md) | Hydraulic protection, bounded HP curve nudging, brine-drop trim, post-DHW alignment, passive cooling & dew-point guard, expert weights, and FAQ. |
+| [**Architecture & Thermal Physics**](docs/architecture.md) | Deep dive into the 5-minute control loop, coupled 2-node thermal model, operative temperature & radiant chill, 3N EKF observer, 8-hour MPC optimizer, and planned auto-tuning. |
+
+---
+
+## Development & Testing
+
+To run the unit and mocked Home Assistant integration test suite locally:
+
+```bash
+PYTHONPATH=. pytest -v tests
+```
 
 ---
 
