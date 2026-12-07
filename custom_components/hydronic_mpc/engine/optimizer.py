@@ -444,6 +444,7 @@ class HydronicMPCOptimizer:
         peak_6h: dict[str, float] = {}
         cool_eligible: list[bool] = []
         cool_deficit_map: dict[str, float] = {}
+        has_cool_demand: dict[str, bool] = {}
         k_3h = min(len(q_sol_h), max(1, 180 // max(10, tuning.step_minutes)))
         t_out_wall_0 = (
             observer.t_out_slow
@@ -511,6 +512,7 @@ class HydronicMPCOptimizer:
                 else z.target_cool_c
             )
             cool_deficit_map[z.id] = t_eff - cool_target
+            has_cool_demand[z.id] = t_eff >= cool_target
             desired = cur
             if t_eff >= cool_target:
                 desired = True
@@ -535,13 +537,12 @@ class HydronicMPCOptimizer:
         )
         eff_cool_safe_w = min(need_ctrl_safe_w, max_cool_elig_w)
         is_cooling_now = telemetry.cooling_active or (telemetry.hp_status.lower() == "cooling")
+        force_cool_safe_always = (eff_cool_safe_w > 1e-6) and (
+            tuning.min_safe_flow_mode == "always" or is_cooling_now
+        )
 
         safe_hold_ids: set[str] = set()
-        if eff_cool_safe_w > 1e-6 and (
-            tuning.min_safe_flow_mode == "always"
-            or is_cooling_now
-            or any(rec.values())
-        ):
+        if eff_cool_safe_w > 1e-6 and (force_cool_safe_always or any(rec.values())):
             open_cool_w = sum(z.hydraulic_weight for z in config.zones if rec.get(z.id, False))
             if open_cool_w + 1e-6 < eff_cool_safe_w:
                 cands_pad = [
@@ -568,10 +569,20 @@ class HydronicMPCOptimizer:
                 cool_reasons[z.id] = "hvac_off"
             elif dp_locked.get(z.id, False):
                 cool_reasons[z.id] = "dew_point_locked"
-            elif z.id in safe_hold_ids:
-                cool_reasons[z.id] = "min_safe_flow_hold"
             elif rec.get(z.id, False):
-                cool_reasons[z.id] = "cooling_demand"
+                rem_cool_w = open_w - z.hydraulic_weight
+                needed_for_cool_safe = (
+                    eff_cool_safe_w > 1e-6
+                    and (force_cool_safe_always or rem_cool_w > 1e-6)
+                    and (rem_cool_w + 1e-6) < eff_cool_safe_w
+                )
+                if z.id in safe_hold_ids or (
+                    needed_for_cool_safe and not has_cool_demand.get(z.id, False)
+                ):
+                    safe_hold_ids.add(z.id)
+                    cool_reasons[z.id] = "min_safe_flow_hold"
+                else:
+                    cool_reasons[z.id] = "cooling_demand"
             else:
                 cool_reasons[z.id] = "at_target"
         thermal_demand = any(
@@ -1548,9 +1559,11 @@ class HydronicMPCOptimizer:
                 and (now_ts - last_change_ts.get(z.id, 0.0)) < dwell_s
             )
             if is_open:
+                rem_heat_w = open_heat_w - z.hydraulic_weight
                 needed_for_safe_flow = (
                     eff_ctrl_safe_w > 1e-6
-                    and (open_heat_w - z.hydraulic_weight) + 1e-6 < eff_ctrl_safe_w
+                    and (force_safe_always or rem_heat_w > 1e-6)
+                    and (rem_heat_w + 1e-6) < eff_ctrl_safe_w
                 )
                 mid_close_ceil_i = (
                     high_h[0][i]

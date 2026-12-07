@@ -2263,8 +2263,8 @@ def test_no_aoz_config_flow_uncontrolled_zones_and_hub_thermal_demand():
         }
         assert td.is_on is False
 
-        # Unavailable uncontrolled entity retains last known state
-        states_map["climate.guest_trv"] = ("heat", {"hvac_action": "heating"})
+        # Climate hvac_action == "preheating" is treated as open; unavailable retains last known state
+        states_map["climate.guest_trv"] = ("heat", {"hvac_action": "preheating"})
         await coord.async_request_refresh()
         assert coord.data.telemetry.uncontrolled_valve_open["guest"] is True
         states_map["climate.guest_trv"] = ("unavailable", {})

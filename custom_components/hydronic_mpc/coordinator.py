@@ -492,8 +492,8 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             attrs = getattr(state, "attributes", None) or {}
             action = attrs.get("hvac_action")
             if action is not None and str(action).strip().lower() not in _UNAVAILABLE:
-                return str(action).strip().lower() in {"heating", "cooling"}
-            return str(state.state).strip().lower() in {"heating", "cooling", "on"}
+                return str(action).strip().lower() in {"heating", "preheating", "cooling"}
+            return str(state.state).strip().lower() in {"heating", "preheating", "cooling", "on"}
         raw_on = str(state.state).strip().lower() == "on"
         return raw_on if normally_closed else (not raw_on)
 

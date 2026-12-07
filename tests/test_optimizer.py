@@ -4561,6 +4561,45 @@ def test_no_aoz_min_safe_flow_when_active_mode():
         assert dec_o.recommended_valves["office"] is True
         assert dec_o.thermal_demand is True
 
+    # 4) Solo open zone (living w=8.0 >= 4.0) held open by dwell while idle in when_active ->
+    #    must be classified as dwell_hold_open, NOT min_safe_flow_hold (all-closed is legal when idle)
+    t_night = datetime(2026, 12, 5, 20, 0, tzinfo=timezone.utc)
+    fc_night = [ForecastStep(t_night + timedelta(hours=h), 8.0, 100.0, "cloudy") for h in range(1, 9)]
+    mild_warm = {"living": 22.05, "office": 22.2, "pola": 22.3}
+    obs_dwell = CoupledThermalObserver(cfg, mild_warm)
+    obs_dwell.t_slab = [22.15, 22.4, 22.5]
+    tel_dwell = TelemetrySnapshot(
+        timestamp_utc=t_night,
+        zone_temps=mild_warm,
+        zone_humidities={},
+        valve_open={"living": True, "office": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=8.0,
+        cloud_coverage_pct=100.0,
+        weather_condition="cloudy",
+    )
+    dec_dwell = opt.decide(
+        cfg,
+        obs_dwell,
+        tel_dwell,
+        fc_night,
+        {"living": True, "office": False, "pola": False},
+        {
+            "living": t_night.timestamp() - 300.0,
+            "office": t_night.timestamp() - 3600.0,
+            "pola": t_night.timestamp() - 3600.0,
+        },
+        t_night.timestamp(),
+        season_mode="heating",
+    )
+    assert dec_dwell.recommended_valves["living"] is True
+    assert dec_dwell.zone_reasons["living"] == "dwell_hold_open"
+    assert dec_dwell.min_safe_flow_active is False
+
 
 def test_no_aoz_cooling_min_safe_flow_respects_dew_point_lockout():
     cfg = _build_test_cfg()
@@ -4613,6 +4652,45 @@ def test_no_aoz_cooling_min_safe_flow_respects_dew_point_lockout():
     assert dec.min_safe_flow_active is True
     assert dec.thermal_demand is False
     assert dec.zone_reasons["pola"] == "min_safe_flow_hold"
+
+    # Tick 2 (5 minutes later, inside min_dwell_minutes, with tick-1 valves now physically open):
+    # Must remain min_safe_flow_hold with thermal_demand=False (both below target-0.30 and in hysteresis band)
+    t1 = t0 + timedelta(minutes=5)
+    dec2 = opt.decide(
+        cfg,
+        obs,
+        tel,
+        [],
+        dict(dec.recommended_valves),
+        {z.id: t0.timestamp() for z in cfg.zones},
+        t1.timestamp(),
+        season_mode="cooling",
+    )
+    assert dec2.recommended_valves["pola"] is True
+    assert dec2.recommended_valves["office"] is True
+    assert dec2.zone_reasons["pola"] == "min_safe_flow_hold"
+    assert dec2.zone_reasons["office"] == "min_safe_flow_hold"
+    assert dec2.min_safe_flow_active is True
+    assert dec2.thermal_demand is False
+
+    # Also verify hysteresis band (cool_target - 0.30 < t_eff < cool_target) stays min_safe_flow_hold
+    # (pola has cooling_priority_offset_c=0.4 -> 23.45 + 0.4 = 23.85 < 24.0)
+    obs_hyst = CoupledThermalObserver(cfg, {"living": 23.0, "office": 23.85, "pola": 23.45})
+    obs_hyst.t_slab = [23.0, 23.85, 23.45]
+    dec3 = opt.decide(
+        cfg,
+        obs_hyst,
+        tel,
+        [],
+        dict(dec.recommended_valves),
+        {z.id: t0.timestamp() - 3600.0 for z in cfg.zones},
+        t1.timestamp(),
+        season_mode="cooling",
+    )
+    assert dec3.recommended_valves["pola"] is True
+    assert dec3.zone_reasons["pola"] == "min_safe_flow_hold"
+    assert dec3.zone_reasons["office"] == "min_safe_flow_hold"
+    assert dec3.thermal_demand is False
 
 
 def test_min_safe_flow_enforced_with_more_than_7_zones():
