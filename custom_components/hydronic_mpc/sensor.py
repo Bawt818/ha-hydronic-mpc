@@ -215,6 +215,29 @@ class HubDiagnosticSensor(CoordinatorEntity[HydronicMPCCoordinator], SensorEntit
         data = self.coordinator.data
         if not data:
             return {}
+        if self._metric == "active_flow_fraction":
+            cfg = self.coordinator.system_config
+            tuning = cfg.tuning
+            dec = data.decision
+            tel = data.telemetry
+            total_w = (
+                max(0.0, tuning.always_on_weight)
+                + sum(z.hydraulic_weight for z in cfg.zones)
+                + sum(u.hydraulic_weight for u in cfg.uncontrolled_zones)
+            )
+            return {
+                "always_on_weight": round(max(0.0, tuning.always_on_weight), 2),
+                "open_controlled_weight": round(dec.open_controlled_weight, 2),
+                "open_uncontrolled_weight": round(dec.open_uncontrolled_weight, 2),
+                "total_hydraulic_weight": round(total_w, 2),
+                "min_safe_flow_weight": round(max(0.0, tuning.min_safe_flow_weight), 2),
+                "min_safe_flow_mode": tuning.min_safe_flow_mode,
+                "min_safe_flow_active": dec.min_safe_flow_active,
+                "uncontrolled_zones_open": {
+                    u.id: bool(tel.uncontrolled_valve_open.get(u.id, False))
+                    for u in cfg.uncontrolled_zones
+                },
+            }
         if self._metric == "rolling_mae":
             obs = self.coordinator.observer
             return {

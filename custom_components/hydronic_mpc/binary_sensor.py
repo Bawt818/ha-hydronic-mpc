@@ -1,5 +1,7 @@
-"""Binary sensors exposing recommended valve state and dew-point lockouts."""
+"""Binary sensors exposing recommended valve state, dew-point lockouts, and hub thermal demand."""
 from __future__ import annotations
+
+from typing import Any
 
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
@@ -19,13 +21,80 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Set up binary sensors per zone."""
+    """Set up hub and per-zone binary sensors."""
     coordinator: HydronicMPCCoordinator = entry.runtime_data
-    entities: list[BinarySensorEntity] = []
+    entities: list[BinarySensorEntity] = [
+        HubThermalDemandBinarySensor(coordinator, entry),
+    ]
     for z in coordinator.system_config.zones:
         entities.append(ZoneValveBinarySensor(coordinator, entry, z, "recommended_valve"))
         entities.append(ZoneValveBinarySensor(coordinator, entry, z, "dew_point_guard"))
     async_add_entities(entities)
+
+
+class HubThermalDemandBinarySensor(
+    CoordinatorEntity[HydronicMPCCoordinator], BinarySensorEntity
+):
+    """Indicates whether any controlled or uncontrolled zone currently has active thermal demand."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Thermal Demand"
+    _attr_device_class = BinarySensorDeviceClass.RUNNING
+
+    def __init__(
+        self,
+        coordinator: HydronicMPCCoordinator,
+        entry: ConfigEntry,
+    ) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{entry.entry_id}_hub_thermal_demand"
+        self._attr_device_info = coordinator.hub_device_info()
+
+    @property
+    def is_on(self) -> bool | None:
+        data = self.coordinator.data
+        if not data:
+            return None
+        return bool(data.decision.thermal_demand)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        data = self.coordinator.data
+        if not data:
+            return {}
+        cfg = self.coordinator.system_config
+        tuning = cfg.tuning
+        dec = data.decision
+        tel = data.telemetry
+        demand_zones = [
+            z.id
+            for z in cfg.zones
+            if dec.recommended_valves.get(z.id, False)
+            and dec.zone_reasons.get(z.id) != "min_safe_flow_hold"
+        ]
+        safe_hold_zones = [
+            z.id
+            for z in cfg.zones
+            if dec.recommended_valves.get(z.id, False)
+            and dec.zone_reasons.get(z.id) == "min_safe_flow_hold"
+        ]
+        open_unctrl = [
+            u.id
+            for u in cfg.uncontrolled_zones
+            if tel.uncontrolled_valve_open.get(u.id, False)
+        ]
+        return {
+            "season_mode": dec.season_mode,
+            "min_safe_flow_active": dec.min_safe_flow_active,
+            "min_safe_flow_weight": tuning.min_safe_flow_weight,
+            "min_safe_flow_mode": tuning.min_safe_flow_mode,
+            "always_on_weight": tuning.always_on_weight,
+            "open_controlled_weight": round(dec.open_controlled_weight, 2),
+            "open_uncontrolled_weight": round(dec.open_uncontrolled_weight, 2),
+            "controlled_demand_zones": demand_zones,
+            "safe_flow_hold_zones": safe_hold_zones,
+            "open_uncontrolled_zones": open_unctrl,
+        }
 
 
 class ZoneValveBinarySensor(CoordinatorEntity[HydronicMPCCoordinator], BinarySensorEntity):

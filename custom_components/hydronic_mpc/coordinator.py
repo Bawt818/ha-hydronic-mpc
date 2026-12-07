@@ -38,13 +38,16 @@ from .const import (
     CONF_SCHEDULE_ENTITY,
     CONF_SOLAR_IRRADIANCE_ENTITY,
     CONF_TUNING,
+    CONF_UNCONTROLLED_ZONES,
     CONF_WEATHER_ENTITY,
     CONF_WINDOWS,
     CONF_ZONES,
     DEFAULT_ALWAYS_ON_WEIGHT,
     DEFAULT_HUB_NAME,
+    DEFAULT_MIN_SAFE_FLOW,
     DEFAULT_NOMINAL_HP_POWER_W,
     DOMAIN,
+    MIN_SAFE_FLOW_ALWAYS,
     PRESET_COMFORT,
     PRESET_ECO,
     PRESET_MODES,
@@ -175,6 +178,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._brine_trim_offset_k: float | None = None
         self._brine_trim_open_w: float | None = None
         self._last_known_valves: dict[str, bool] = {}
+        self._last_known_uncontrolled_valves: dict[str, bool] = {}
         self._last_comp_on: bool = False
         self._last_hp_status: str = "no_request"
         self._last_cooling_active: bool = False
@@ -232,10 +236,19 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             "nominal_hp_power_w",
             self._hub_val("nominal_hp_power_w", DEFAULT_NOMINAL_HP_POWER_W),
         )
+        tuning.setdefault(
+            "min_safe_flow_weight",
+            self._hub_val("min_safe_flow_weight", DEFAULT_MIN_SAFE_FLOW),
+        )
+        tuning.setdefault(
+            "min_safe_flow_mode",
+            self._hub_val("min_safe_flow_mode", MIN_SAFE_FLOW_ALWAYS),
+        )
         raw_cfg = {
             "latitude": getattr(self.hass.config, "latitude", 52.23),
             "longitude": getattr(self.hass.config, "longitude", 21.01),
             "zones": self._merged_section(CONF_ZONES, []),
+            "uncontrolled_zones": self._merged_section(CONF_UNCONTROLLED_ZONES, []),
             "windows": self._merged_section(CONF_WINDOWS, []),
             "gains": self._merged_section(CONF_GAINS, []),
             "couplings": self._merged_section(CONF_COUPLINGS, []),
@@ -465,6 +478,24 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             return True
         val = str(state.state).strip().lower()
         return val in {"on", "true", "cool", "cooling", "active"}
+
+    def _read_uncontrolled_entity_open(
+        self, entity_id: str | None, normally_closed: bool = True
+    ) -> bool | None:
+        """Read whether an uncontrolled zone entity (switch, binary_sensor, or climate) is open."""
+        if not entity_id:
+            return None
+        state = self.hass.states.get(entity_id)
+        if state is None or str(state.state).lower() in _UNAVAILABLE:
+            return None
+        if entity_id.startswith("climate."):
+            attrs = getattr(state, "attributes", None) or {}
+            action = attrs.get("hvac_action")
+            if action is not None and str(action).strip().lower() not in _UNAVAILABLE:
+                return str(action).strip().lower() in {"heating", "cooling"}
+            return str(state.state).strip().lower() in {"heating", "cooling", "on"}
+        raw_on = str(state.state).strip().lower() == "on"
+        return raw_on if normally_closed else (not raw_on)
 
     def _resolve_zone_climate_entity_ids(self) -> dict[str, str]:
         """Map each zone id to its HA climate entity_id for Scheduler Card auto-discovery."""
@@ -842,6 +873,25 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 valve_open[z.id] = val
                 self._last_known_valves[z.id] = val
 
+        uncontrolled_valve_open: dict[str, bool] = {}
+        for uz in self.system_config.uncontrolled_zones:
+            if not uz.state_entities:
+                uncontrolled_valve_open[uz.id] = False
+                continue
+            raw_vals = [
+                self._read_uncontrolled_entity_open(eid, normally_closed=uz.normally_closed)
+                for eid in uz.state_entities
+            ]
+            known = [v for v in raw_vals if v is not None]
+            if not known:
+                uncontrolled_valve_open[uz.id] = self._last_known_uncontrolled_valves.get(
+                    uz.id, False
+                )
+            else:
+                val = any(known)
+                uncontrolled_valve_open[uz.id] = val
+                self._last_known_uncontrolled_valves[uz.id] = val
+
         comp_ent = self._hub_val(CONF_COMPRESSOR_ENTITY)
         comp_raw = self._read_bool_opt(comp_ent)
         if comp_raw is not None:
@@ -983,6 +1033,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             hp_target_temp=hp_target_temp_c,
             hp_target_temp_unavailable=hp_target_temp_unavail,
             seconds_since_dhw_end=seconds_since_dhw_end,
+            uncontrolled_valve_open=uncontrolled_valve_open,
         )
 
         cur_el, _ = solar_position(

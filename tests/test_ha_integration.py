@@ -293,7 +293,9 @@ def _install_ha_mocks(monkeypatch_states: dict[str, tuple[str, dict]]):
     ha_comp_sensor.SensorEntity = type("SensorEntity", (), {})
     ha_comp_sensor.SensorStateClass = types.SimpleNamespace(MEASUREMENT="measurement")
 
-    ha_comp_binary.BinarySensorDeviceClass = types.SimpleNamespace(OPENING="opening", PROBLEM="problem")
+    ha_comp_binary.BinarySensorDeviceClass = types.SimpleNamespace(
+        OPENING="opening", PROBLEM="problem", RUNNING="running"
+    )
     ha_comp_binary.BinarySensorEntity = type("BinarySensorEntity", (), {})
 
     ha_comp_switch.SwitchEntity = type("SwitchEntity", (), {})
