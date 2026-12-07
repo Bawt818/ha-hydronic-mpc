@@ -826,38 +826,18 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         }
         return steps, cur_cloud, cur_cond, meta
 
-    async def _async_update_data(self) -> CoordinatorData:
-        self._apply_runtime_zone_overrides()
-        now_utc = datetime.now(timezone.utc)
-        now_ts = now_utc.timestamp()
-        dt_s = (
-            max(10.0, min(1800.0, now_ts - self._last_tick_ts))
-            if self._last_tick_ts is not None
-            else float(UPDATE_INTERVAL_MINUTES * 60)
-        )
-        self._last_tick_ts = now_ts
-
-        # Read Luxtronik & sensor telemetry
+    def _read_outdoor_temp(self) -> tuple[float, bool]:
+        """Read outdoor temperature with fallback to last valid reading or 5.0°C."""
         t_out_raw = self._read_float(self._hub_val(CONF_OUTDOOR_TEMP_ENTITY))
-        outdoor_temp_valid = t_out_raw is not None
         if t_out_raw is not None:
             self._last_valid_outdoor_temp = t_out_raw
-            t_out = t_out_raw
-        elif self._last_valid_outdoor_temp is not None:
-            t_out = self._last_valid_outdoor_temp
-        else:
-            t_out = 5.0
+            return t_out_raw, True
+        if self._last_valid_outdoor_temp is not None:
+            return self._last_valid_outdoor_temp, False
+        return 5.0, False
 
-        weather_ent = self._hub_val(CONF_WEATHER_ENTITY)
-        cloud_ent = self._hub_val(CONF_CLOUD_COVERAGE_ENTITY)
-        forecast_steps, cur_cloud, cur_cond, weather_meta = await self._fetch_weather_forecast(
-            weather_ent, cloud_ent, t_out
-        )
-
-        zone_temps = {z.id: self._read_float(z.temp_entity) for z in self.system_config.zones}
-        zone_hums = {
-            z.id: self._read_float(z.humidity_entity) for z in self.system_config.zones
-        }
+    def _read_controlled_valves(self) -> dict[str, bool]:
+        """Read live controlled manifold valve states with last-known fallback."""
         valve_open: dict[str, bool] = {}
         for z in self.system_config.zones:
             if not z.valve_entities:
@@ -872,7 +852,10 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 val = raw_on if z.normally_closed else (not raw_on)
                 valve_open[z.id] = val
                 self._last_known_valves[z.id] = val
+        return valve_open
 
+    def _read_uncontrolled_valves(self) -> dict[str, bool]:
+        """Read live uncontrolled zone valve/climate states with last-known fallback."""
         uncontrolled_valve_open: dict[str, bool] = {}
         for uz in self.system_config.uncontrolled_zones:
             if not uz.state_entities:
@@ -891,41 +874,17 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 val = any(known)
                 uncontrolled_valve_open[uz.id] = val
                 self._last_known_uncontrolled_valves[uz.id] = val
+        return uncontrolled_valve_open
 
-        comp_ent = self._hub_val(CONF_COMPRESSOR_ENTITY)
-        comp_raw = self._read_bool_opt(comp_ent)
-        if comp_raw is not None:
-            self._last_comp_on = comp_raw
-            comp_on = comp_raw
-        elif comp_ent:
-            comp_on = self._last_comp_on
-        else:
-            comp_on = False
-
-        status_ent = self._hub_val(CONF_HP_STATUS_ENTITY)
-        status_raw = self._read_str_opt(status_ent)
-        if status_raw is not None:
-            self._last_hp_status = status_raw
-            hp_status = status_raw
-        elif status_ent:
-            hp_status = self._last_hp_status
-        else:
-            hp_status = "no_request"
-
-        hp_heat_raw = self._read_float(self._hub_val(CONF_HP_HEAT_OUTPUT_ENTITY))
-        # Handle either kW or W sensor automatically
-        hp_heat_w = (
-            hp_heat_raw * 1000.0
-            if (hp_heat_raw is not None and 0.1 < hp_heat_raw < 50.0)
-            else hp_heat_raw
-        )
-
+    def _update_hp_cycle_state(
+        self,
+        now_ts: float,
+        comp_on: bool,
+        hp_status: str,
+        brine_in_c: float | None,
+    ) -> tuple[float | None, float | None, float | None, float | None, bool]:
+        """Track heating/compressor cycle ages, post-DHW window, and brine drop baseline."""
         is_heating_now = comp_on and hp_status.lower() == "heating"
-        brine_in_c = self._read_float(self._hub_val(CONF_BRINE_IN_ENTITY))
-        hp_target_ent = self._hub_val(CONF_HP_TARGET_TEMP_ENTITY)
-        hp_target_temp_c = self._read_float(hp_target_ent)
-        hp_target_temp_unavail = bool(hp_target_ent) and (hp_target_temp_c is None)
-
         if is_heating_now:
             if self._heating_started_ts is None:
                 self._heating_started_ts = now_ts
@@ -985,6 +944,71 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             compressor_cycle_age_s = None
             brine_drop_k = None
 
+        return (
+            heating_cycle_age_s,
+            compressor_cycle_age_s,
+            seconds_since_dhw_end,
+            brine_drop_k,
+            brine_baseline_latched,
+        )
+
+    def _build_telemetry_snapshot(
+        self,
+        now_utc: datetime,
+        now_ts: float,
+        t_out: float,
+        cur_cloud: float | None,
+        cur_cond: str | None,
+    ) -> tuple[TelemetrySnapshot, bool]:
+        """Collect all HA sensor states into a TelemetrySnapshot and update cycle timers."""
+        zone_temps = {z.id: self._read_float(z.temp_entity) for z in self.system_config.zones}
+        zone_hums = {
+            z.id: self._read_float(z.humidity_entity) for z in self.system_config.zones
+        }
+        valve_open = self._read_controlled_valves()
+        uncontrolled_valve_open = self._read_uncontrolled_valves()
+
+        comp_ent = self._hub_val(CONF_COMPRESSOR_ENTITY)
+        comp_raw = self._read_bool_opt(comp_ent)
+        if comp_raw is not None:
+            self._last_comp_on = comp_raw
+            comp_on = comp_raw
+        elif comp_ent:
+            comp_on = self._last_comp_on
+        else:
+            comp_on = False
+
+        status_ent = self._hub_val(CONF_HP_STATUS_ENTITY)
+        status_raw = self._read_str_opt(status_ent)
+        if status_raw is not None:
+            self._last_hp_status = status_raw
+            hp_status = status_raw
+        elif status_ent:
+            hp_status = self._last_hp_status
+        else:
+            hp_status = "no_request"
+
+        hp_heat_raw = self._read_float(self._hub_val(CONF_HP_HEAT_OUTPUT_ENTITY))
+        # Handle either kW or W sensor automatically
+        hp_heat_w = (
+            hp_heat_raw * 1000.0
+            if (hp_heat_raw is not None and 0.1 < hp_heat_raw < 50.0)
+            else hp_heat_raw
+        )
+
+        brine_in_c = self._read_float(self._hub_val(CONF_BRINE_IN_ENTITY))
+        hp_target_ent = self._hub_val(CONF_HP_TARGET_TEMP_ENTITY)
+        hp_target_temp_c = self._read_float(hp_target_ent)
+        hp_target_temp_unavail = bool(hp_target_ent) and (hp_target_temp_c is None)
+
+        (
+            heating_cycle_age_s,
+            compressor_cycle_age_s,
+            seconds_since_dhw_end,
+            brine_drop_k,
+            brine_baseline_latched,
+        ) = self._update_hp_cycle_state(now_ts, comp_on, hp_status, brine_in_c)
+
         pv_power_w = self._read_power_w(self._hub_val(CONF_PV_POWER_ENTITY))
         grid_export_w = self._read_power_w(self._hub_val(CONF_GRID_EXPORT_ENTITY))
         pv_fc_ents = self._hub_val(CONF_PV_FORECAST_ENTITIES) or []
@@ -1035,7 +1059,16 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             seconds_since_dhw_end=seconds_since_dhw_end,
             uncontrolled_valve_open=uncontrolled_valve_open,
         )
+        return telemetry, brine_baseline_latched
 
+    def _compute_live_solar_gains(
+        self,
+        now_utc: datetime,
+        cur_cloud: float | None,
+        cur_cond: str | None,
+        shutter_closures: dict[str, float],
+    ) -> tuple[dict[str, float], float, str | None, float | None]:
+        """Compute live per-zone solar gains (W) with optional pyranometer override scaling."""
         cur_el, _ = solar_position(
             now_utc, self.system_config.latitude, self.system_config.longitude
         )
@@ -1044,7 +1077,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             now_utc,
             cur_cloud,
             cur_cond,
-            telemetry.shutter_closures,
+            shutter_closures,
             is_future_forecast=False,
             current_sun_elevation_deg=cur_el,
             solar_multipliers=self.observer.solar_mult,
@@ -1057,7 +1090,65 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             if cur_el > 5.0 and ghi_now > 20.0:
                 scale = max(0.1, min(1.5, solar_override_wm2 / ghi_now))
                 q_sol_now = {zid: val * scale for zid, val in q_sol_now.items()}
+        return q_sol_now, effective_ghi_wm2, solar_override_entity, solar_override_wm2
 
+    def _prepare_optimizer_valves(
+        self, valve_open: dict[str, bool]
+    ) -> tuple[dict[str, bool], dict[str, float]]:
+        """Select real or shadow-tracked valve states and dwell timestamps for the optimizer."""
+        if self.shadow_mode:
+            if self._shadow_valves is None:
+                self._shadow_valves = dict(valve_open)
+            else:
+                for z in self.system_config.zones:
+                    self._shadow_valves.setdefault(z.id, valve_open.get(z.id, False))
+            return self._shadow_valves, self._shadow_last_change_ts
+        self._shadow_valves = None
+        return valve_open, self.last_valve_change_ts
+
+    def _update_shadow_valves(
+        self,
+        decision: ControlDecision,
+        opt_valves: dict[str, bool],
+        now_ts: float,
+    ) -> None:
+        """Advance virtual valve state and dwell timestamps when running in shadow mode."""
+        if not self.shadow_mode:
+            return
+        for z in self.system_config.zones:
+            new_v = bool(decision.recommended_valves.get(z.id, False))
+            old_v = bool(opt_valves.get(z.id, False))
+            if new_v != old_v:
+                self._shadow_last_change_ts[z.id] = now_ts
+        self._shadow_valves = dict(decision.recommended_valves)
+
+    async def _async_update_data(self) -> CoordinatorData:
+        self._apply_runtime_zone_overrides()
+        now_utc = datetime.now(timezone.utc)
+        now_ts = now_utc.timestamp()
+        dt_s = (
+            max(10.0, min(1800.0, now_ts - self._last_tick_ts))
+            if self._last_tick_ts is not None
+            else float(UPDATE_INTERVAL_MINUTES * 60)
+        )
+        self._last_tick_ts = now_ts
+
+        t_out, outdoor_temp_valid = self._read_outdoor_temp()
+
+        weather_ent = self._hub_val(CONF_WEATHER_ENTITY)
+        cloud_ent = self._hub_val(CONF_CLOUD_COVERAGE_ENTITY)
+        forecast_steps, cur_cloud, cur_cond, weather_meta = await self._fetch_weather_forecast(
+            weather_ent, cloud_ent, t_out
+        )
+
+        telemetry, brine_baseline_latched = self._build_telemetry_snapshot(
+            now_utc, now_ts, t_out, cur_cloud, cur_cond
+        )
+        q_sol_now, effective_ghi_wm2, solar_override_entity, solar_override_wm2 = (
+            self._compute_live_solar_gains(
+                now_utc, cur_cloud, cur_cond, telemetry.shutter_closures
+            )
+        )
         q_int_now, q_int_burst_now = self._read_internal_gains_split()
 
         estimates_list = self.observer.predict_and_update(
@@ -1065,18 +1156,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         )
         estimates = {e.zone_id: e for e in estimates_list}
 
-        if self.shadow_mode:
-            if self._shadow_valves is None:
-                self._shadow_valves = dict(valve_open)
-            else:
-                for z in self.system_config.zones:
-                    self._shadow_valves.setdefault(z.id, valve_open.get(z.id, False))
-            opt_valves = self._shadow_valves
-            opt_last_change = self._shadow_last_change_ts
-        else:
-            self._shadow_valves = None
-            opt_valves = valve_open
-            opt_last_change = self.last_valve_change_ts
+        opt_valves, opt_last_change = self._prepare_optimizer_valves(telemetry.valve_open)
 
         zone_schedule_h = await self._build_zone_schedule_horizon(now_utc)
         decision = self.optimizer.decide(
@@ -1103,14 +1183,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             zone_presets=self.zone_preset_modes,
         )
 
-        if self.shadow_mode:
-            for z in self.system_config.zones:
-                new_v = bool(decision.recommended_valves.get(z.id, False))
-                old_v = bool(opt_valves.get(z.id, False))
-                if new_v != old_v:
-                    self._shadow_last_change_ts[z.id] = now_ts
-            self._shadow_valves = dict(decision.recommended_valves)
-
+        self._update_shadow_valves(decision, opt_valves, now_ts)
         await self._apply_decision(decision, telemetry, now_ts)
 
         self._tick_count += 1
