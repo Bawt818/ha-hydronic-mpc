@@ -185,6 +185,33 @@ class ZoneConfig:
 
 
 @dataclass
+class UncontrolledZoneConfig:
+    """Externally managed UFH zone (not AOZ, not actuated by MPC) tracked for hydraulics."""
+
+    id: str
+    name: str
+    state_entities: list[str]
+    hydraulic_weight: float = 2.0
+    normally_closed: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> UncontrolledZoneConfig:
+        entities = data.get("state_entities", [])
+        if isinstance(entities, str):
+            entities = [e.strip() for e in entities.split(",") if e.strip()]
+        return cls(
+            id=str(data["id"]),
+            name=str(data["name"]),
+            state_entities=[str(e) for e in entities if str(e).strip()],
+            hydraulic_weight=max(0.05, float(data.get("hydraulic_weight", 2.0))),
+            normally_closed=bool(data.get("normally_closed", True)),
+        )
+
+
+@dataclass
 class TuningConfig:
     """MPC cost weights, safety bounds, and hydraulic limits."""
 
@@ -200,6 +227,8 @@ class TuningConfig:
     low_solar_thresh_wm2: float = 120.0
     min_active_flow_weight: float = 4.5
     min_flow_penalty: float = 0.20
+    min_safe_flow_weight: float = 0.0
+    min_safe_flow_mode: str = "always"  # "always" | "when_active"
     min_dwell_minutes: int = 25
     switch_penalty: float = 0.02
     mid_cycle_close_penalty: float = 0.25
@@ -247,8 +276,14 @@ class TuningConfig:
                 kwargs[field_name] = bool(raw)
             elif isinstance(default_val, int):
                 kwargs[field_name] = int(raw)
+            elif isinstance(default_val, str):
+                kwargs[field_name] = str(raw) if raw is not None else default_val
             else:
                 kwargs[field_name] = float(raw)
+        kwargs["always_on_weight"] = max(0.0, float(kwargs["always_on_weight"]))
+        kwargs["min_safe_flow_weight"] = max(0.0, float(kwargs["min_safe_flow_weight"]))
+        if kwargs["min_safe_flow_mode"] not in ("always", "when_active"):
+            kwargs["min_safe_flow_mode"] = "always"
         return cls(**kwargs)
 
 
@@ -259,6 +294,7 @@ class SystemConfig:
     latitude: float
     longitude: float
     zones: list[ZoneConfig]
+    uncontrolled_zones: list[UncontrolledZoneConfig] = field(default_factory=list)
     windows: list[WindowConfig] = field(default_factory=list)
     gains: list[GainConfig] = field(default_factory=list)
     couplings: list[CouplingConfig] = field(default_factory=list)
@@ -272,6 +308,7 @@ class SystemConfig:
             "latitude": self.latitude,
             "longitude": self.longitude,
             "zones": [z.to_dict() for z in self.zones],
+            "uncontrolled_zones": [u.to_dict() for u in self.uncontrolled_zones],
             "windows": [w.to_dict() for w in self.windows],
             "gains": [g.to_dict() for g in self.gains],
             "couplings": [c.to_dict() for c in self.couplings],
@@ -284,6 +321,10 @@ class SystemConfig:
             latitude=float(data.get("latitude", 52.23)),
             longitude=float(data.get("longitude", 21.01)),
             zones=[ZoneConfig.from_dict(z) for z in data.get("zones", [])],
+            uncontrolled_zones=[
+                UncontrolledZoneConfig.from_dict(u)
+                for u in data.get("uncontrolled_zones", [])
+            ],
             windows=[WindowConfig.from_dict(w) for w in data.get("windows", [])],
             gains=[GainConfig.from_dict(g) for g in data.get("gains", [])],
             couplings=[CouplingConfig.from_dict(c) for c in data.get("couplings", [])],
@@ -320,6 +361,7 @@ class TelemetrySnapshot:
     hp_target_temp: float | None = None
     hp_target_temp_unavailable: bool = False
     seconds_since_dhw_end: float | None = None
+    uncontrolled_valve_open: dict[str, bool] = field(default_factory=dict)
 
 
 @dataclass
@@ -374,3 +416,7 @@ class ControlDecision:
     post_dhw_bonus_active: bool = False
     coast_6h_peak_c: dict[str, float] = field(default_factory=dict)
     zone_reasons: dict[str, str] = field(default_factory=dict)
+    thermal_demand: bool = False
+    min_safe_flow_active: bool = False
+    open_controlled_weight: float = 0.0
+    open_uncontrolled_weight: float = 0.0

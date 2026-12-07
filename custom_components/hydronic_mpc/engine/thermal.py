@@ -12,20 +12,29 @@ def compute_ufh_power_w(
     config: SystemConfig,
     valve_open: list[bool],
     hp_heat_w: float,
+    open_uncontrolled_weight: float = 0.0,
 ) -> list[float]:
-    """Distribute heat pump thermal power across always-on + open controlled zones."""
+    """Distribute heat pump thermal power across always-on + uncontrolled + open controlled zones."""
     n = len(config.zones)
     if n == 0 or hp_heat_w <= 0.0:
         return [0.0] * n
 
+    ao_w = max(0.0, config.tuning.always_on_weight)
+    unctrl_w = max(0.0, float(open_uncontrolled_weight))
     open_weight = sum(
         z.hydraulic_weight for z, is_open in zip(config.zones, valve_open) if is_open
     )
-    denom = max(0.1, config.tuning.always_on_weight + open_weight)
+    total_open = ao_w + unctrl_w + open_weight
+    if total_open <= 1e-6:
+        return [0.0] * n
+
     out = [0.0] * n
     for i, (z, is_open) in enumerate(zip(config.zones, valve_open)):
-        eff_w = (z.hydraulic_weight if is_open else 0.0) + z.pass_through_weight
-        out[i] = hp_heat_w * (eff_w / denom)
+        own_w = z.hydraulic_weight if is_open else 0.0
+        other_flow = total_open - own_w
+        pass_w = z.pass_through_weight if other_flow > 1e-6 else 0.0
+        eff_w = own_w + pass_w
+        out[i] = hp_heat_w * min(1.0, eff_w / total_open)
     return out
 
 
