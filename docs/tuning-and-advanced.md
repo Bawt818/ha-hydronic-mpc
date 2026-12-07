@@ -12,15 +12,23 @@ Fixed-speed heat pumps connected directly to UFH manifolds (or via a series retu
 
 | Parameter | Default | Role |
 | :--- | :---: | :--- |
-| `always_on_weight` | `6.0` | Total hydraulic weight of unvalved, always-open loops (bathrooms, hallways, towel warmers). |
-| `min_active_flow_weight` | `4.5` | Minimum combined `hydraulic_weight` of *controlled* zones that should be open together when heating. Prevents a single small room (e.g., weight `1.0`) from calling for heat alone; instead, the MPC pairs it with a `flow_buddy` or waits (`min_flow_blocked`). |
+| `always_on_weight` | `6.0` | Total hydraulic weight of unvalved, always-open loops (bathrooms, hallways, towel warmers). Set to `0.0` only if your system has no always-open loops. |
+| `min_safe_flow_weight` | `0.0` | **Hard physical safety floor** on guaranteed total open flow (`always_on_weight + open_controlled_weight`). Uncontrolled zones are intentionally excluded for safety. Leave at `0.0` when always-open loops or a parallel buffer already guarantee safe flow. |
+| `min_safe_flow_mode` | `always` | Enforcement policy when `min_safe_flow_weight > always_on_weight`: `always` maintains guaranteed flow `>= min_safe_flow_weight` even while idle (for direct-to-manifold HPs with autonomous pump kicks); `when_active` allows all valves closed while idle and enforces the floor whenever any controlled valve opens or the HP is running. |
+| `min_active_flow_weight` | `4.5` | **Soft small-zone batching threshold** on active non-AOZ flow (`open_controlled_weight + open_uncontrolled_weight`). Discourages a single small room (e.g., weight `1.0`) from calling for heat alone on minor dips; instead, the MPC pairs it with a `flow_buddy`, piggybacks on an open uncontrolled zone, or waits (`min_flow_blocked`) until it falls significantly below setpoint. |
 | `min_dwell_minutes` | `25` | Minimum time a valve must stay open or closed after switching (persisted across HA restarts), preventing relay chatter and slow thermal-actuator thrashing. |
 | `mid_cycle_close_penalty` | `0.25` | Discourages closing a valve while a heating cycle is actively running (released automatically if the room reaches its upper deadband / overheat ceiling). |
 | `mid_cycle_open_penalty` | `0.30` | Discourages opening new valves into an already-mature heating cycle unless needed. |
 | `cold_keep_open_bonus` | `0.22` | Gentle incentive to keep valves open in cold/cloudy weather (`T_out < 8 °C`, low solar) so the heat pump runs long, steady cycles. |
 
-> [!IMPORTANT]
-> **Always-Open Zones (AOZ) Assumption:** Hydronic Coupled MPC currently relies on your physical always-open loops (`always_on_weight`) to guarantee safe minimum circulation-pump flow and assumes your heat pump's weather-compensated heating curve keeps those always-open rooms comfortable. Self-managed minimum-flow bypass (for houses with **zero** always-open loops) is planned for a future release.
+> [!CAUTION]
+> **Running With Zero Always-Open Loops (`always_on_weight = 0`) Is Not Recommended Without a Physical Safeguard:**
+> Home Assistant software is **not** a safety-rated hydraulic interlock. Even in `always` mode, a power outage, HA restart, relay module fault, or bug can cause **Normally Closed (NC)** actuators to fail closed while your heat pump or circulation pump runs (and wax actuators take 2–4 minutes to re-open). `when_active` mode is even stricter—only use it if closing all valves while idle is physically safe (e.g., an external demand relay wired to `binary_sensor.<hub>_thermal_demand` stops the HP/pump, or a parallel buffer / calibrated mechanical bypass valve protects the pump). Whenever possible, pair `always_on_weight = 0` with **Normally Open (NO)** actuators on minimum-flow loops, a mechanical differential bypass valve, or a parallel buffer tank.
+
+### Hard Safe Flow vs. Soft Small-Zone Batching
+
+- **Hard Safe Flow (`min_safe_flow_weight`)** is a strict feasibility constraint evaluated only on **guaranteed** flow (`always_on_weight + controlled`). Uncontrolled zones are excluded because an external thermostat could close mid-cycle before MPC can react. When all rooms are satisfied in `always` mode, MPC picks the lowest-cost eligible fallback zone(s) (respecting `hvac_mode == off`, unhealthy sensors, and cooling dew-point lockouts), tags them `min_safe_flow_hold`, keeps Hub `Thermal Demand` `OFF`, and skips the soft `min_active_flow_weight` penalty so extra satisfied rooms aren't dragged open unnecessarily.
+- **Soft Small-Zone Batching (`min_active_flow_weight` + `min_flow_penalty`)** is a preference on active non-AOZ flow (`controlled + open uncontrolled`). In an AOZ house (`always_on_weight = 6.0`, `min_safe_flow_weight = 0.0`), it lets small rooms like an Office wait rather than solo-heat on minor dips, while still allowing them to open solo if genuinely cold or piggyback freely whenever an uncontrolled zone is already open.
 
 ---
 
@@ -35,8 +43,8 @@ If you configure a writable `number.*` entity under **Hub & Heat Pump Entities �
 - **Daily Write Budget (`max_luxtronik_writes_per_day`, default `4`):** Hard cap on writes per rolling 24-hour window (tracked by `sensor.<hub>_heat_pump_curve_writes_last_24h`), protecting heat-pump EEPROM/flash longevity.
 - **Write Cooldown (`luxtronik_cooldown_hours`, default `4.0`):** Minimum interval between routine nudges.
 - **Bounded Offsets:**
-  - `luxtronik_suppress_offset_k` (default `-0.5 K`): Applied during mild weather / overheat suppression when rooms are coasting warm.
-  - `luxtronik_boost_offset_k` (default `+0.5 K`): Applied for sustained underheat or daytime PV pre-charging.
+  - `luxtronik_suppress_offset_k` (default `-0.5 K`): Applied during mild weather / overheat suppression when rooms are coasting warm (and in 0-AOZ systems whenever no controlled or uncontrolled zone demands heat, including pure `min_safe_flow_hold`).
+  - `luxtronik_boost_offset_k` (default `+0.5 K`): Applied for daytime PV pre-charging, legacy underheat fallback, and—when `always_on_weight == 0` with `hp_target_temp_entity` linked—bounded bidirectional curve tracking of `required_return_temp_c` (since there are no unvalved AOZ rooms at risk of overheating; AOZ systems remain suppress-only on `required_return_temp_c`).
 
 ---
 

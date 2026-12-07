@@ -46,13 +46,17 @@ This guide walks you through hardware compatibility, required vs. optional senso
 | **Series Buffer** *(on return line)* | **Supported** | • **Identical to No Buffer** — UFH flow still equals HP flow, and heat still enters slabs only when the HP heats | • Optional `buffer_volume_l` *(planned minor inertia tweak; concrete slabs already hold ~50× more energy than a 100–200 L tank)* |
 | **Parallel Buffer / Low-Loss Header** *(decoupled secondary loop)* | **Planned** | Because UFH can draw heat from the tank while the compressor is **off** (and the HP can charge the tank with all valves **closed**), `compressor_on` alone cannot drive `q_ufh`. Planned support will require **one** of:<br>1. Secondary UFH `flow_in` + `flow_out` (+ secondary pump state or flow rate)<br>2. Secondary pump state + `buffer_temp` | • `min_active_flow_weight = 0` & `mid_cycle_* = 0` (valves switch freely without disturbing the HP)<br>• `buffer_temp` + curve offset → pre-charge buffer during PV surplus or warm ASHP hours |
 
-### 4. Important Current Architectural Assumptions
+### 4. Hydraulic Safety & Mixed-Control Notes
 
-> [!IMPORTANT]
-> Check these two assumptions before running live control:
->
-> 1. **Always-Open Zones (AOZ):** Hydronic Coupled MPC currently assumes you have always-open/unvalved loops (e.g., bathrooms, hallways, towel warmers) that guarantee safe minimum flow for your circulation pump and heat pump, and that your heat pump's weather-compensated heating curve keeps those always-open rooms adequately heated. Self-managed minimum-flow protection (for installations with **zero** always-open loops) is not yet implemented, though planned.
-> 2. **Full-House Zone Awareness:** The hydraulic power-sharing model needs to know about **all** heating loops—every loop should either be a configured controlled zone or counted inside `always_on_weight`. Rooms controlled independently by a separate thermostat or automation (neither always-open nor controlled by this integration) are not yet natively supported; a selective per-zone Shadow / observer-only mode is planned if needed.
+> [!CAUTION]
+> **0 Always-Open Zones (AOZ) Warning:** While `always_on_weight = 0` is supported alongside a software **Hard Minimum Safe Flow** floor (`min_safe_flow_weight`), running with **zero unvalved always-open loops—especially with Normally Closed (NC) actuators and no parallel buffer or mechanical differential bypass valve—is strongly discouraged**. Software in Home Assistant cannot guarantee physical hydraulic safety during power loss, HA restarts, network/relay dropouts, or bugs (and thermal wax actuators take 2–4 minutes to reopen). Prefer at least one physical safeguard:
+> - Leaving 1–2 loops unvalved (**Always-Open Zones**, e.g. bathrooms/hallways),
+> - Using **Normally Open (NO)** actuators on minimum-flow loops (fail-safe open on power loss),
+> - A properly calibrated mechanical **differential pressure bypass valve**, or
+> - A **parallel buffer / low-loss header** (full secondary-loop support planned).
+
+> [!NOTE]
+> **Uncontrolled (Externally Managed) Zones:** Rooms controlled by a separate wall thermostat or TRV can be registered under **Configure → Manage Zones → Manage Uncontrolled Zones** using their `switch`, `binary_sensor`, or `climate` entity so the hydraulic power-sharing model accounts for their live loop weight. If a room has a completely unmonitored dumb thermostat with no Home Assistant entity, approximate its average flow inside `always_on_weight`.
 
 ---
 
@@ -88,11 +92,11 @@ Fill in the core hub fields:
 - **Outdoor Temperature Sensor:** `sensor.*` for live outdoor temperature (°C).
 - **Weather Forecast Entity:** `weather.*` providing hourly forecasts (used for 8-hour outdoor temp & cloud-cover lookahead).
 - **Supply / Return Temperature Sensors:** `sensor.*` for UFH supply (`flow_in`) and return (`flow_out`) temperatures.
-- **Always-On Loops Hydraulic Weight:** Relative flow weight of all unvalved always-open loops combined. Only the **relative proportions** between this value and each zone's `Hydraulic Loop Weight` matter—if you can read your manifold rotameters (L/min), summing the flow rates of all always-open loops is ideal (otherwise use loop count or `total_length_m / 100`).
+- **Always-On Loops Hydraulic Weight:** Relative flow weight of all unvalved always-open loops combined. Only the **relative proportions** between this value and each zone's `Hydraulic Loop Weight` matter—if you can read your manifold rotameters (L/min), summing the flow rates of all always-open loops is ideal (otherwise use loop count or `total_length_m / 100`). Set to `0` only if your installation has no always-open loops (see the caution above and expand **Minimum Flow Safety** if needed).
 - **Nominal Heat Pump Output (W):** Rated thermal output in watts (e.g., `8000` or `10500`). Used whenever no live thermal output sensor is configured.
 
 > [!NOTE]
-> The collapsible sections (**Optional Heat Pump Sensors**, **Weather & Solar Overrides**, **Heat Pump Curve / Target Offset Control**) can all be left blank during initial setup and added later via **Configure**.
+> The collapsible sections (**Minimum Flow Safety**, **Optional Heat Pump Sensors**, **Weather & Solar Overrides**, **Heat Pump Curve / Target Offset Control**) can all be left at defaults or blank during initial setup and adjusted later via **Configure**.
 
 ### Step 2: Add Controlled Zones
 

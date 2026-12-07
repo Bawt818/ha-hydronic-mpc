@@ -51,9 +51,9 @@ Core telemetry for the heat pump, outdoor weather, and optional curve control.
 
 ## 2. Manage Zones
 
-Add, edit, or remove controlled UFH zones.
+Add, edit, or remove controlled UFH zones, or open **Manage Uncontrolled Zones** to register externally controlled loops.
 
-### Core Zone Fields (Required)
+### Core Controlled Zone Fields (Required)
 
 | Field | Key | Default | Guidance |
 | :--- | :--- | :--- | :--- |
@@ -82,6 +82,17 @@ Add, edit, or remove controlled UFH zones.
 | **Cooling Priority Offset (°C)** | `cooling_priority_offset_c` | `0.0` | Biases passive cooling priority toward or away from this zone. |
 | **Max PV Pre-Charge Overheat (°C)** | `pv_precharge_max_c` | `0.35` | Maximum °C above Comfort target allowed when storing daytime PV surplus in this room's slab (`0.0` disables PV pre-charging for this room). |
 | **Reduce Eco Setback in Cold Weather** | `adaptive_cold_setback` | `true` | Shrinks Eco setback during freezing outdoor temperatures for faster recovery. Turn **off** for bedrooms that should always cool fully to Eco. |
+
+### Manage Uncontrolled Zones *(Optional)*
+
+Register UFH loops that are **neither always-open nor controlled by Hydronic Coupled MPC** (e.g., a basement, garage, or bathroom managed by an external wall thermostat or TRV). Uncontrolled zones create no HA devices or `climate` entities—their live state is exposed in Hub diagnostic attributes and used for hydraulic power sharing, soft small-zone flow batching, `Thermal Demand`, and curve protection. For safety, uncontrolled zones are **never** counted toward the hard `min_safe_flow_weight` floor.
+
+| Field | Key | Default | Description |
+| :--- | :--- | :---: | :--- |
+| **Zone Name** | `name` | — | Friendly label for the externally managed zone. |
+| **Valve / Thermostat State Entities** | `state_entities` | *(required)* | One or more `switch.*`, `binary_sensor.*`, or `climate.*` entities indicating when this zone's loops are open (`climate` entities inspect `hvac_action`). At least one entity is required; unmonitored dumb thermostats should instead be approximated inside `always_on_weight`. |
+| **Hydraulic Loop Weight** | `hydraulic_weight` | `2.0` | Relative flow weight on the same scale as controlled zones and `always_on_weight`. |
+| **Normally Closed Actuators (ON = Open)** | `normally_closed` | `true` | Polarity for `switch` / `binary_sensor` entities (ignored for `climate` entities). |
 
 ---
 
@@ -171,7 +182,9 @@ See [Scheduling & PV Pre-Charging](scheduling-and-pv.md) for full behavioral det
 | :--- | :--- | :--- | :---: |
 | **Core Hydraulics** | Always-On Loops Hydraulic Weight | `always_on_weight` | `6.0` |
 | **Core Hydraulics** | Nominal Heat Pump Output (W) | `nominal_hp_power_w` | `10500.0` |
-| **Core Hydraulics** | Minimum Active Controlled Flow Weight | `min_active_flow_weight` | `4.5` |
+| **Core Hydraulics** | Hard Minimum Safe Flow Weight | `min_safe_flow_weight` | `0.0` |
+| **Core Hydraulics** | Minimum Safe Flow Enforcement Mode | `min_safe_flow_mode` | `always` |
+| **Core Hydraulics** | Soft Minimum Active Flow Weight (Small-Zone Batching) | `min_active_flow_weight` | `4.5` |
 | **Core Hydraulics** | Minimum Valve Dwell Time (minutes) | `min_dwell_minutes` | `25` |
 | **HP Curve Control** | Max Curve Writes per 24h | `max_luxtronik_writes_per_day` | `4` |
 | **HP Curve Control** | Curve Write Cooldown (hours) | `luxtronik_cooldown_hours` | `4.0` |

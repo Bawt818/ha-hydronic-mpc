@@ -56,20 +56,22 @@ flowchart LR
 ### What Works Today (`v0.1.0`)
 
 - **Fixed-speed (On/Off) heat pumps** (GSHP and ASHP) in **no-buffer (direct)** or **series return-buffer** hydraulic layouts.
-- **Installations with Always-Open Zones (AOZ)** (e.g., bathrooms, hallways, towel warmers) that guarantee safe minimum circulation flow.
-- **Full-house zone control** where every manifold loop is either controlled by Hydronic Coupled MPC or accounted for in `always_on_weight`.
+- **Systems with Always-Open Zones (AOZ)** (recommended) as well as **0-AOZ installations** using software minimum-flow protection (`min_safe_flow_weight`, `always` / `when_active` modes), a Hub **`Thermal Demand`** binary sensor, and bounded bidirectional curve-offset tracking when `always_on_weight = 0`.
+- **Mixed-control installations** via **Uncontrolled Zones**—externally managed rooms (wall thermostat / TRV with a `switch`, `binary_sensor`, or `climate` entity) whose live open/closed hydraulic weights are tracked for accurate EKF power sharing and soft small-zone batching without MPC actuating them.
 - Initial thermal parameter estimation from floor area and finish, combined with bounded online adaptation (`u_out_scale`, `solar_mult`).
 - Full UI config & options flows, Shadow Mode, scheduling, PV pre-charging, optional curve nudging, brine-drop trim, post-DHW alignment, and passive cooling + dew-point guard.
 
 ### Known Limitations & Planned Before Stable Release
 
+> [!CAUTION]
+> **0-AOZ Physical Safety Warning:** Running with zero always-open loops (`always_on_weight = 0`)—**especially with Normally Closed (NC) manifold actuators** and no parallel buffer or mechanical differential bypass valve—is **strongly discouraged**. Software in Home Assistant cannot act as a safety-rated hydraulic interlock during a power outage, HA restart, or relay fault. Always maintain a physical hydraulic safeguard (unvalved AOZ loops, Normally Open actuators on bypass loops, a calibrated differential bypass valve, or a parallel buffer).
+
 > [!IMPORTANT]
-> Please review these current architectural assumptions before deploying live control:
+> Please review these remaining roadmap items before deploying live control:
 
 - **Automatic Model Tuning / System Identification (Planned):** Currently, zone thermal parameters ($C_{\text{slab}}, C_{\text{air}}, G_{sa}, U_{\text{out}}$) are estimated from room area and floor finish, with bounded online learning only for `u_out_scale` and `solar_mult`. Full multi-parameter offline fitting (system identification from historical telemetry) is **not yet integrated**. Because offline fitting requires several days of rich historical data and cannot run on a brand-new install, a simpler bootstrap / warm-start learning phase is also under consideration.
-- **Always-Open Zones (AOZ) Assumption (Planned Self-Managed Flow):** The controller currently assumes your system has unvalved always-open loops (`always_on_weight`) that maintain safe minimum circulation-pump flow and that your heat pump's heating curve keeps those rooms adequately heated. Self-managed minimum-flow protection (automatically opening a safe bypass subset when *no* always-open zones exist) is planned.
-- **Externally Controlled / Mixed-Control Zones (Planned):** The hydraulic power-sharing model needs awareness of all loops. Zones that are neither always-open nor controlled by this integration (e.g., driven by a separate thermostat or simple automation) are not yet supported; a selective per-zone Shadow / observer-only mode is planned if needed.
-- **Additional Heat Pump & Buffer Topologies (Planned):** Native support for **inverter (modulating) compressors** (modulation floor & indirect heat-output estimation), **ASHP defrost exclusion & afternoon COP shifting**, and **parallel buffers / low-loss headers** (decoupled secondary-loop heat estimation) is planned—see [System Compatibility & Requirements](docs/getting-started.md#system-compatibility--requirements) for the full breakdown.
+- **Unmonitored Externally Controlled Loops:** Uncontrolled Zones require at least one HA state entity (`switch`, `binary_sensor`, or `climate`) so Hydronic MPC knows when those loops are open. Loops driven by completely unmonitored dumb wall thermostats should be approximated inside `always_on_weight`.
+- **Additional Heat Pump & Buffer Topologies (Planned):** Native support for **inverter (modulating) compressors** (modulation floor & indirect heat-output estimation), **ASHP defrost exclusion & afternoon COP shifting**, **joint supply-temp-first MPC**, and **parallel buffers / low-loss headers** (decoupled secondary-loop heat estimation) is planned—see [System Compatibility & Requirements](docs/getting-started.md#system-compatibility--requirements) for the full breakdown.
 
 ---
 

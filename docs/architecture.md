@@ -45,13 +45,13 @@ Each controlled zone $i \in \{1, \dots, N\}$ is modeled with **three states**:
 
 ### Hydraulic Power Sharing
 
-Total heat pump thermal output $Q_{\text{hp}}$ is strictly `0 W` whenever the compressor is off or `hp_status != "heating"` (so domestic hot water cycles never inject phantom heat into slabs). When heating, power is shared proportionally across always-open loops and currently open controlled loops:
+Total heat pump thermal output $Q_{\text{hp}}$ is strictly `0 W` whenever the compressor is off or `hp_status != "heating"` (so domestic hot water cycles never inject phantom heat into slabs), and `0 W` if total open flow weight is `0`. When heating with positive open flow, power is shared proportionally across always-open loops, currently open uncontrolled loops, and currently open controlled loops:
 
 $$
-Q_{\text{ufh}, i} = Q_{\text{hp}} \cdot \frac{w_i \cdot u_i + w_{\text{pass}, i}}{w_{\text{aoz}} + \sum_j w_j \cdot u_j}
+Q_{\text{ufh}, i} = Q_{\text{hp}} \cdot \min\!\left(1,\ \frac{w_i \cdot u_i + w_{\text{pass}, i}^{\text{eff}}}{w_{\text{aoz}} + w_{\text{unctrl,open}} + \sum_j w_j \cdot u_j}\right)
 $$
 
-where $u_i \in \{0, 1\}$ is zone $i$'s valve state, $w_i$ is `hydraulic_weight`, $w_{\text{pass}, i}$ is `pass_through_weight`, and $w_{\text{aoz}}$ is `always_on_weight`.
+where $u_i \in \{0, 1\}$ is zone $i$'s valve state, $w_i$ is `hydraulic_weight`, $w_{\text{pass}, i}^{\text{eff}}$ is `pass_through_weight` (credited only when downstream loops other than zone $i$ are flowing), $w_{\text{aoz}}$ is `always_on_weight` ($\ge 0$), and $w_{\text{unctrl,open}}$ is the sum of live open `uncontrolled_zones` weights.
 
 ### Energy Balance Equations
 
@@ -109,8 +109,8 @@ The observer maintains a $3N$-dimensional state vector $[T_{\text{air}, 1..N},\ 
 
 - **Solar Geometry (`solar.py`):** Computes sun elevation and azimuth from Home Assistant's configured latitude/longitude, decomposes clear-sky/cloud-attenuated GHI into direct beam and diffuse components, and projects irradiance onto each configured window's azimuth, tilt, SHGC, overhang elevation cutoff, side-wall azimuth bounds, fixed shading factor, and live/expected shutter closure.
 - **Horizon Rollout (`optimizer.py`):** Evaluates candidate valve combinations over an **8-hour horizon** (`horizon_hours = 8`, `step_minutes = 30`, i.e., 16 steps) against each zone's resolved schedule (`engine/schedule.py`), outdoor temperature forecast, solar forecast, and PV surplus forecast.
-- **Objective & Constraints:** Minimizes asymmetric comfort error (`overheat_weight = 4.0` vs `underheat_weight = 1.0`, `deadband_c = 0.15 °C`) combined with hydraulic flow penalties, valve dwell locks, mid-cycle stability penalties, cold-cloudy keep-open bonus, PV pre-charging bonus, and optional post-DHW alignment bonus.
-- **Curve-Offset Layer:** Separately computes `required_return_temp_c` and bounded curve offset recommendations (mild-weather overheat suppression, underheat/PV boost, and brine-drop long-cycle trim) gated by write budgets and cooldowns.
+- **Objective & Constraints:** Minimizes asymmetric comfort error (`overheat_weight = 4.0` vs `underheat_weight = 1.0`, `deadband_c = 0.15 °C`) subject to an optional **hard minimum safe flow** constraint (`min_safe_flow_weight`, `always` vs `when_active`, evaluated on guaranteed `always_on_weight + open_controlled_weight` excluding uncontrolled zones), combined with soft small-zone flow batching (`min_active_flow_weight` on controlled + open uncontrolled weight), valve dwell locks, mid-cycle stability penalties, cold-cloudy keep-open bonus, PV pre-charging bonus, and optional post-DHW alignment bonus.
+- **Curve-Offset Layer:** Separately computes `required_return_temp_c` and bounded curve offset recommendations (suppress-only on AOZ systems; bounded bidirectional tracking + zero-demand suppression when `always_on_weight == 0`, plus PV boost and brine-drop long-cycle trim) gated by write budgets and cooldowns.
 
 ---
 
