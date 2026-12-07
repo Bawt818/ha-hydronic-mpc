@@ -15,6 +15,7 @@ from engine.models import (  # noqa: E402
     SystemConfig,
     TelemetrySnapshot,
     TuningConfig,
+    UncontrolledZoneConfig,
     WindowConfig,
     ZoneConfig,
 )
@@ -658,6 +659,55 @@ def test_observer_t_out_slow_lag_shutters_and_serialization():
         0.0, tel_ss_closed, {"living": 0.0, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0}
     )[0]
     assert est_ss_closed.env_radiant_offset_c > est_ss_open.env_radiant_offset_c + 0.015
+
+
+def test_zero_aoz_closed_valves_and_uncontrolled_power_sharing():
+    cfg = _two_zone_cfg()
+    cfg.tuning.always_on_weight = 0.0
+    cfg.zones[0].pass_through_weight = 0.5
+    cfg.zones[1].pass_through_weight = 0.5
+    cfg.uncontrolled_zones = [
+        UncontrolledZoneConfig(
+            id="garage",
+            name="Garage",
+            state_entities=["switch.garage_valve"],
+            hydraulic_weight=4.0,
+        )
+    ]
+
+    # 1) Zero AOZ + all controlled & uncontrolled closed -> strictly 0 W (no pass-through amplification)
+    q_zero = compute_ufh_power_w(cfg, [False, False], 10000.0, open_uncontrolled_weight=0.0)
+    assert q_zero == [0.0, 0.0]
+
+    # 2) Zero AOZ + only living open (w=8.0, no other open loops) -> living capped at 100%, bedroom gets pass-through
+    q_solo = compute_ufh_power_w(cfg, [True, False], 10000.0, open_uncontrolled_weight=0.0)
+    assert abs(q_solo[0] - 10000.0) < 1e-3
+    assert abs(q_solo[1] - (10000.0 * 0.5 / 8.0)) < 1.0
+
+    # 3) Uncontrolled zone open (w=4.0) shares heat with open living (w=8.0) -> denom=12.0
+    q_shared = compute_ufh_power_w(cfg, [True, False], 12000.0, open_uncontrolled_weight=4.0)
+    assert abs(q_shared[0] - 8500.0) < 1e-3  # (8.0 + 0.5) / 12.0 * 12000
+    assert abs(q_shared[1] - 500.0) < 1e-3   # 0.5 / 12.0 * 12000
+
+    # 4) Observer uses telemetry.uncontrolled_valve_open when computing zone UFH power
+    obs = CoupledThermalObserver(cfg, {"living": 21.0, "bedroom": 20.0})
+    tel = TelemetrySnapshot(
+        timestamp_utc=datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc),
+        zone_temps={"living": 21.0, "bedroom": 20.0},
+        zone_humidities={},
+        valve_open={"living": True, "bedroom": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=12000.0,
+        flow_in_temp=31.0,
+        flow_out_temp=27.0,
+        outdoor_temp=2.0,
+        uncontrolled_valve_open={"garage": True},
+    )
+    ests = obs.predict_and_update(300.0, tel, {"living": 0.0, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0})
+    assert abs(ests[0].ufh_power_w - 8500.0) < 1.0
+    assert abs(ests[1].ufh_power_w - 500.0) < 1.0
+
 
 
 

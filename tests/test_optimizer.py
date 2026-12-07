@@ -14,6 +14,7 @@ from engine.models import (  # noqa: E402
     SystemConfig,
     TelemetrySnapshot,
     TuningConfig,
+    UncontrolledZoneConfig,
     WindowConfig,
     ZoneConfig,
 )
@@ -4369,6 +4370,557 @@ def test_evening_comfort_not_starved_by_future_deep_eco_setback():
     )
     assert dec_eco.recommended_valves["bedroom"] is False
     assert dec_eco.recommended_valves["pola"] is False
+
+
+def test_no_aoz_min_safe_flow_always_mode_selects_fallback_and_keeps_demand_false():
+    cfg = _build_test_cfg()
+    # living=8.0 (target 22.0), office=1.0 (target 21.5), pola=3.0 (target 21.5)
+    cfg.tuning = TuningConfig(
+        always_on_weight=0.0,
+        min_safe_flow_weight=4.0,
+        min_safe_flow_mode="always",
+        min_active_flow_weight=6.0,
+        min_flow_penalty=0.25,
+        envelope_radiant_coeff=0.0,
+    )
+    # All rooms warm above target; living is warmest (+0.8 C), office/pola less warm (+0.2 C)
+    temps = {"living": 22.8, "office": 21.7, "pola": 21.7}
+    obs = CoupledThermalObserver(cfg, temps)
+    obs.t_slab = [23.0, 21.9, 21.9]
+    t0 = datetime(2026, 12, 5, 10, 0, tzinfo=timezone.utc)
+    fc = [ForecastStep(t0 + timedelta(hours=h), 10.0, 50.0, "partlycloudy") for h in range(1, 9)]
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps=temps,
+        zone_humidities={},
+        valve_open={z.id: False for z in cfg.zones},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=10.0,
+        cloud_coverage_pct=50.0,
+        weather_condition="partlycloudy",
+    )
+    opt = HydronicMPCOptimizer()
+    dec = opt.decide(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {z.id: False for z in cfg.zones},
+        {z.id: t0.timestamp() - 3600.0 for z in cfg.zones},
+        t0.timestamp(),
+        season_mode="heating",
+    )
+    open_w = sum(z.hydraulic_weight for z in cfg.zones if dec.recommended_valves[z.id])
+    assert open_w >= 4.0
+    assert dec.min_safe_flow_active is True
+    assert dec.thermal_demand is False
+    assert any(r == "min_safe_flow_hold" for r in dec.zone_reasons.values())
+    assert dec.coast_6h_peak_c["living"] > 21.0
+    # Must NOT draft living (w=8.0, very warm) just to satisfy soft min_active_flow_weight=6.0
+    assert dec.recommended_valves["living"] is False
+    assert dec.recommended_valves["office"] is True
+    assert dec.recommended_valves["pola"] is True
+
+    # Respects hvac_mode="off" (never drafts off zones) and season_mode="off" (all closed)
+    cfg.zones[2].hvac_mode = "off"  # pola off -> must fall back to living (8.0 >= 4.0)
+    dec_off_z = opt.decide(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {z.id: False for z in cfg.zones},
+        {z.id: t0.timestamp() - 3600.0 for z in cfg.zones},
+        t0.timestamp(),
+        season_mode="heating",
+    )
+    assert dec_off_z.recommended_valves["pola"] is False
+    open_w2 = sum(z.hydraulic_weight for z in cfg.zones if dec_off_z.recommended_valves[z.id])
+    assert open_w2 >= 4.0
+
+    dec_season_off = opt.decide(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {z.id: True for z in cfg.zones},
+        {z.id: t0.timestamp() - 3600.0 for z in cfg.zones},
+        t0.timestamp(),
+        season_mode="off",
+    )
+    assert all(not v for v in dec_season_off.recommended_valves.values())
+    assert dec_season_off.thermal_demand is False
+    assert dec_season_off.min_safe_flow_active is False
+
+
+def test_no_aoz_min_safe_flow_when_active_mode():
+    cfg = _build_test_cfg()
+    cfg.tuning = TuningConfig(
+        always_on_weight=0.0,
+        min_safe_flow_weight=4.0,
+        min_safe_flow_mode="when_active",
+        min_active_flow_weight=4.5,
+        envelope_radiant_coeff=0.0,
+    )
+    t0 = datetime(2026, 12, 5, 10, 0, tzinfo=timezone.utc)
+    fc = [ForecastStep(t0 + timedelta(hours=h), 8.0, 60.0, "cloudy") for h in range(1, 9)]
+    opt = HydronicMPCOptimizer()
+
+    # 1) All rooms warm + compressor off -> all valves closed
+    warm = {"living": 22.8, "office": 22.2, "pola": 22.3}
+    obs_w = CoupledThermalObserver(cfg, warm)
+    obs_w.t_slab = [23.0, 22.4, 22.5]
+    tel_idle = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps=warm,
+        zone_humidities={},
+        valve_open={z.id: False for z in cfg.zones},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=8.0,
+    )
+    dec_idle = opt.decide(
+        cfg,
+        obs_w,
+        tel_idle,
+        fc,
+        {z.id: False for z in cfg.zones},
+        {z.id: t0.timestamp() - 3600.0 for z in cfg.zones},
+        t0.timestamp(),
+        season_mode="heating",
+    )
+    assert all(not v for v in dec_idle.recommended_valves.values())
+    assert dec_idle.thermal_demand is False
+    assert dec_idle.min_safe_flow_active is False
+
+    # 2) Compressor actively heating even while rooms warm -> enforces >= 4.0
+    tel_run = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps=warm,
+        zone_humidities={},
+        valve_open={z.id: False for z in cfg.zones},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=10000.0,
+        flow_in_temp=31.0,
+        flow_out_temp=27.0,
+        outdoor_temp=8.0,
+    )
+    dec_run = opt.decide(
+        cfg,
+        obs_w,
+        tel_run,
+        fc,
+        {z.id: False for z in cfg.zones},
+        {z.id: t0.timestamp() - 3600.0 for z in cfg.zones},
+        t0.timestamp(),
+        season_mode="heating",
+    )
+    open_w_run = sum(z.hydraulic_weight for z in cfg.zones if dec_run.recommended_valves[z.id])
+    assert open_w_run >= 4.0
+    assert dec_run.min_safe_flow_active is True
+
+    # 3) Solo small room (office w=1.0) cold + compressor off -> never opens solo (< 4.0);
+    #    either stays closed (min_flow_blocked) or pairs with buddy to reach >= 4.0
+    cold_office = {"living": 22.8, "office": 19.5, "pola": 22.3}
+    obs_o = CoupledThermalObserver(cfg, cold_office)
+    obs_o.t_slab = [23.0, 19.7, 22.5]
+    tel_o = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps=cold_office,
+        zone_humidities={},
+        valve_open={z.id: False for z in cfg.zones},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=8.0,
+    )
+    dec_o = opt.decide(
+        cfg,
+        obs_o,
+        tel_o,
+        fc,
+        {z.id: False for z in cfg.zones},
+        {z.id: t0.timestamp() - 3600.0 for z in cfg.zones},
+        t0.timestamp(),
+        season_mode="heating",
+    )
+    open_w_o = sum(z.hydraulic_weight for z in cfg.zones if dec_o.recommended_valves[z.id])
+    assert open_w_o == 0.0 or open_w_o >= 4.0
+    if open_w_o == 0.0:
+        assert dec_o.zone_reasons["office"] == "min_flow_blocked"
+    else:
+        assert dec_o.recommended_valves["office"] is True
+        assert dec_o.thermal_demand is True
+
+
+def test_no_aoz_cooling_min_safe_flow_respects_dew_point_lockout():
+    cfg = _build_test_cfg()
+    for z in cfg.zones:
+        z.hvac_mode = "cool"
+        z.target_cool_c = 24.0
+    cfg.tuning = TuningConfig(
+        always_on_weight=0.0,
+        min_safe_flow_weight=4.0,
+        min_safe_flow_mode="always",
+        dew_point_guard_enabled=True,
+        dew_point_margin_c=1.5,
+        envelope_radiant_coeff=0.0,
+    )
+    # Living is humid (dew point ~ 20.2 C > flow_in 18.0 C) -> MUST stay locked closed!
+    temps = {"living": 23.0, "office": 22.5, "pola": 22.8}
+    obs = CoupledThermalObserver(cfg, temps)
+    obs.t_slab = [23.0, 22.5, 22.8]
+    t0 = datetime(2026, 7, 15, 12, 0, tzinfo=timezone.utc)
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps=temps,
+        zone_humidities={"living": 85.0, "office": 45.0, "pola": 45.0},
+        valve_open={z.id: False for z in cfg.zones},
+        compressor_on=False,
+        hp_status="cooling",
+        hp_heat_output_w=0.0,
+        flow_in_temp=18.0,
+        flow_out_temp=20.0,
+        outdoor_temp=28.0,
+        cooling_active=True,
+    )
+    opt = HydronicMPCOptimizer()
+    dec = opt.decide(
+        cfg,
+        obs,
+        tel,
+        [],
+        {z.id: False for z in cfg.zones},
+        {z.id: t0.timestamp() - 3600.0 for z in cfg.zones},
+        t0.timestamp(),
+        season_mode="cooling",
+    )
+    assert dec.dew_point_locked["living"] is True
+    assert dec.recommended_valves["living"] is False
+    assert dec.zone_reasons["living"] == "dew_point_locked"
+    # Remaining safe zones (pola=3.0, office=1.0 -> 4.0) padded in warmest-first order >= 4.0
+    open_w = sum(z.hydraulic_weight for z in cfg.zones if dec.recommended_valves[z.id])
+    assert open_w >= 4.0
+    assert dec.min_safe_flow_active is True
+    assert dec.thermal_demand is False
+    assert dec.zone_reasons["pola"] == "min_safe_flow_hold"
+
+
+def test_min_safe_flow_enforced_with_more_than_7_zones():
+    zones = [
+        ZoneConfig(
+            id=f"z{i}",
+            name=f"Zone {i}",
+            temp_entity=f"sensor.t{i}",
+            valve_entities=[f"switch.v{i}"],
+            hydraulic_weight=1.5,
+            target_heat_c=21.0,
+        )
+        for i in range(8)
+    ]
+    cfg = SystemConfig(
+        latitude=52.23,
+        longitude=21.01,
+        zones=zones,
+        tuning=TuningConfig(
+            always_on_weight=0.0,
+            min_safe_flow_weight=5.0,
+            min_safe_flow_mode="always",
+            envelope_radiant_coeff=0.0,
+        ),
+    )
+    temps = {z.id: 22.0 for z in zones}
+    obs = CoupledThermalObserver(cfg, temps)
+    obs.t_slab = [22.2] * 8
+    t0 = datetime(2026, 12, 5, 10, 0, tzinfo=timezone.utc)
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps=temps,
+        zone_humidities={},
+        valve_open={z.id: False for z in zones},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=5.0,
+    )
+    opt = HydronicMPCOptimizer()
+    dec = opt.decide(
+        cfg,
+        obs,
+        tel,
+        [],
+        {z.id: False for z in zones},
+        {z.id: t0.timestamp() - 3600.0 for z in zones},
+        t0.timestamp(),
+        season_mode="heating",
+    )
+    open_w = sum(z.hydraulic_weight for z in zones if dec.recommended_valves[z.id])
+    assert open_w >= 5.0
+    assert dec.min_safe_flow_active is True
+    assert dec.thermal_demand is False
+
+
+def test_uncontrolled_zones_soft_vs_hard_flow_and_demand():
+    t0 = datetime(2026, 12, 5, 10, 0, tzinfo=timezone.utc)
+    fc = [ForecastStep(t0 + timedelta(hours=h), 10.0, 50.0, "partlycloudy") for h in range(1, 9)]
+    opt = HydronicMPCOptimizer()
+
+    # A) Hard floor safety: open uncontrolled zone (w=5.0) must NOT satisfy min_safe_flow_weight=4.0
+    cfg_hard = _build_test_cfg()
+    cfg_hard.uncontrolled_zones = [
+        UncontrolledZoneConfig("basement", "Basement", ["switch.base"], hydraulic_weight=5.0)
+    ]
+    cfg_hard.tuning = TuningConfig(
+        always_on_weight=0.0,
+        min_safe_flow_weight=4.0,
+        min_safe_flow_mode="always",
+        envelope_radiant_coeff=0.0,
+    )
+    warm = {"living": 22.8, "office": 22.2, "pola": 22.3}
+    obs_h = CoupledThermalObserver(cfg_hard, warm)
+    obs_h.t_slab = [23.0, 22.4, 22.5]
+    tel_h = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps=warm,
+        zone_humidities={},
+        valve_open={z.id: False for z in cfg_hard.zones},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=10.0,
+        uncontrolled_valve_open={"basement": True},
+    )
+    dec_h = opt.decide(
+        cfg_hard,
+        obs_h,
+        tel_h,
+        fc,
+        {z.id: False for z in cfg_hard.zones},
+        {z.id: t0.timestamp() - 3600.0 for z in cfg_hard.zones},
+        t0.timestamp(),
+        season_mode="heating",
+    )
+    open_ctrl_w = sum(z.hydraulic_weight for z in cfg_hard.zones if dec_h.recommended_valves[z.id])
+    assert open_ctrl_w >= 4.0
+    assert dec_h.min_safe_flow_active is True
+    assert dec_h.open_uncontrolled_weight == 5.0
+    # Uncontrolled zone IS open -> house thermal_demand is True
+    assert dec_h.thermal_demand is True
+
+    # B) Soft batching piggyback: AOZ=6.0, office (w=1.0, target 21.5, low 21.35) mildly cold at 21.3;
+    #    closed uncontrolled -> office stays min_flow_blocked; open uncontrolled (w=5.0) -> office opens!
+    cfg_soft = _build_test_cfg()
+    cfg_soft.uncontrolled_zones = [
+        UncontrolledZoneConfig("basement", "Basement", ["switch.base"], hydraulic_weight=5.0)
+    ]
+    cfg_soft.tuning = TuningConfig(
+        always_on_weight=6.0,
+        min_safe_flow_weight=0.0,
+        min_active_flow_weight=4.5,
+        min_flow_penalty=0.50,
+        envelope_radiant_coeff=0.0,
+    )
+    temps_s = {"living": 23.2, "office": 21.3, "pola": 22.8}
+    obs_s = CoupledThermalObserver(cfg_soft, temps_s)
+    obs_s.t_slab = [23.4, 21.3, 23.0]
+    tel_closed = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps=temps_s,
+        zone_humidities={},
+        valve_open={z.id: False for z in cfg_soft.zones},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=10.0,
+        cloud_coverage_pct=50.0,
+        weather_condition="partlycloudy",
+        uncontrolled_valve_open={"basement": False},
+    )
+    dec_closed = opt.decide(
+        cfg_soft,
+        obs_s,
+        tel_closed,
+        fc,
+        {z.id: False for z in cfg_soft.zones},
+        {z.id: t0.timestamp() - 3600.0 for z in cfg_soft.zones},
+        t0.timestamp(),
+        season_mode="heating",
+    )
+    assert dec_closed.recommended_valves["office"] is False
+    assert dec_closed.zone_reasons["office"] == "min_flow_blocked"
+
+    tel_open = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps=temps_s,
+        zone_humidities={},
+        valve_open={z.id: False for z in cfg_soft.zones},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=10.0,
+        cloud_coverage_pct=50.0,
+        weather_condition="partlycloudy",
+        uncontrolled_valve_open={"basement": True},
+    )
+    dec_open = opt.decide(
+        cfg_soft,
+        obs_s,
+        tel_open,
+        fc,
+        {z.id: False for z in cfg_soft.zones},
+        {z.id: t0.timestamp() - 3600.0 for z in cfg_soft.zones},
+        t0.timestamp(),
+        season_mode="heating",
+    )
+    assert dec_open.recommended_valves["office"] is True
+    assert dec_open.recommended_valves["living"] is False
+    assert dec_open.zone_reasons["office"] == "heating_demand"
+
+
+def test_no_aoz_bidirectional_curve_tracking_and_zero_demand_suppression():
+    cfg = _build_test_cfg()
+    cfg.uncontrolled_zones = [
+        UncontrolledZoneConfig("basement", "Basement", ["switch.base"], hydraulic_weight=4.0)
+    ]
+    cfg.tuning = TuningConfig(
+        always_on_weight=0.0,
+        min_safe_flow_weight=4.0,
+        min_safe_flow_mode="always",
+        luxtronik_suppress_offset_k=-1.0,
+        luxtronik_boost_offset_k=1.0,
+        envelope_radiant_coeff=0.0,
+    )
+    t0 = datetime(2026, 12, 5, 10, 0, tzinfo=timezone.utc)
+    fc = [ForecastStep(t0 + timedelta(hours=h), 2.0, 90.0, "cloudy") for h in range(1, 9)]
+    opt = HydronicMPCOptimizer()
+
+    # 1) All rooms warm (held open purely for min_safe_flow_hold), no uncontrolled open -> suppress to -1.0 K
+    warm = {"living": 23.0, "office": 22.5, "pola": 22.6}
+    obs_w = CoupledThermalObserver(cfg, warm)
+    obs_w.t_slab = [23.2, 22.7, 22.8]
+    tel_w = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps=warm,
+        zone_humidities={},
+        valve_open={z.id: False for z in cfg.zones},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=2.0,
+        luxtronik_offset_k=0.0,
+        hp_target_temp=28.0,
+        uncontrolled_valve_open={"basement": False},
+    )
+    dec_sup = opt.decide(
+        cfg,
+        obs_w,
+        tel_w,
+        fc,
+        {z.id: False for z in cfg.zones},
+        {z.id: t0.timestamp() - 3600.0 for z in cfg.zones},
+        t0.timestamp(),
+        season_mode="heating",
+    )
+    assert dec_sup.thermal_demand is False
+    assert dec_sup.required_return_temp_c is None
+    assert dec_sup.recommended_luxtronik_offset_k == -1.0
+
+    # 2) Same warm controlled rooms, but uncontrolled zone IS open -> restores to 0.0 (do not starve it)
+    tel_unctrl = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps=warm,
+        zone_humidities={},
+        valve_open={z.id: False for z in cfg.zones},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=2.0,
+        luxtronik_offset_k=-1.0,
+        hp_target_temp=27.0,
+        uncontrolled_valve_open={"basement": True},
+    )
+    dec_u = opt.decide(
+        cfg,
+        obs_w,
+        tel_unctrl,
+        fc,
+        {z.id: False for z in cfg.zones},
+        {z.id: t0.timestamp() - 3600.0 for z in cfg.zones},
+        t0.timestamp(),
+        season_mode="heating",
+    )
+    assert dec_u.thermal_demand is True
+    assert dec_u.required_return_temp_c is not None
+    assert dec_u.recommended_luxtronik_offset_k == 0.0
+
+    # 3) Cold demanding rooms with HP curve target too low -> bidirectional boost up to +1.0 K when AOZ==0
+    cold = {"living": 20.5, "office": 20.0, "pola": 20.0}
+    obs_c = CoupledThermalObserver(cfg, cold)
+    obs_c.t_slab = [20.7, 20.2, 20.2]
+    tel_c = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps=cold,
+        zone_humidities={},
+        valve_open={z.id: True for z in cfg.zones},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=-5.0,
+        luxtronik_offset_k=0.0,
+        hp_target_temp=25.0,
+        uncontrolled_valve_open={"basement": False},
+    )
+    dec_boost = opt.decide(
+        cfg,
+        obs_c,
+        tel_c,
+        [ForecastStep(t0 + timedelta(hours=h), -5.0, 90.0, "cloudy") for h in range(1, 9)],
+        {z.id: True for z in cfg.zones},
+        {z.id: t0.timestamp() - 3600.0 for z in cfg.zones},
+        t0.timestamp(),
+        season_mode="heating",
+    )
+    assert dec_boost.required_return_temp_c is not None
+    assert dec_boost.required_return_temp_c > 26.0
+    assert dec_boost.recommended_luxtronik_offset_k == 1.0
+
+    # Contrast: with AOZ > 0, tracking stays suppress-only (no positive boost from required_return_temp)
+    cfg.tuning.always_on_weight = 6.0
+    dec_aoz = opt.decide(
+        cfg,
+        obs_c,
+        tel_c,
+        [ForecastStep(t0 + timedelta(hours=h), -5.0, 90.0, "cloudy") for h in range(1, 9)],
+        {z.id: True for z in cfg.zones},
+        {z.id: t0.timestamp() - 3600.0 for z in cfg.zones},
+        t0.timestamp(),
+        season_mode="heating",
+    )
+    assert dec_aoz.recommended_luxtronik_offset_k is None
+
 
 
 

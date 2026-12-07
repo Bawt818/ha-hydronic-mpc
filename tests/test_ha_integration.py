@@ -32,6 +32,11 @@ def test_json_manifests_and_syntax():
         "zone_edit",
         "zone_edit_form",
         "zone_remove",
+        "manage_uncontrolled_zones",
+        "uncontrolled_zone_add",
+        "uncontrolled_zone_edit",
+        "uncontrolled_zone_edit_form",
+        "uncontrolled_zone_remove",
         "manage_windows",
         "window_add",
         "window_edit",
@@ -68,7 +73,14 @@ def test_json_manifests_and_syntax():
     assert "floor_type" in strings["selector"]
     assert "gain_type" in strings["selector"]
     assert "glazing_preset" in strings["selector"]
-    for err_key in ("invalid_dhw_window", "invalid_azimuth_range", "same_coupling_zones"):
+    assert "min_safe_flow_mode" in strings["selector"]
+    assert "min_flow_safety" in strings["config"]["step"]["user"]["sections"]
+    for err_key in (
+        "invalid_dhw_window",
+        "invalid_azimuth_range",
+        "same_coupling_zones",
+        "missing_state_entities",
+    ):
         assert err_key in strings["options"]["error"]
     assert "data_description" in strings["config"]["step"]["user"]
     assert "luxtronik" not in (COMP_DIR / "strings.json").read_text().lower().replace("luxtronik_", "")
@@ -2044,6 +2056,230 @@ def test_envelope_radiant_climate_attr_and_tuning_default():
         assert attrs["operative_temperature"] < attrs["air_temperature"]
 
     asyncio.run(_run())
+
+
+def test_no_aoz_config_flow_uncontrolled_zones_and_hub_thermal_demand():
+    states_map = {
+        "binary_sensor.comp": ("off", {}),
+        "sensor.hp_status": ("no_request", {}),
+        "sensor.t_out": ("4.0", {}),
+        "sensor.t_liv": ("22.6", {}),
+        "sensor.t_bed": ("21.8", {}),
+        "switch.liv_1": ("off", {}),
+        "switch.bed_1": ("off", {}),
+        "switch.bath_no": ("off", {}),  # Normally Open -> OFF means OPEN!
+        "binary_sensor.garage_valve": ("off", {}),
+        "climate.guest_trv": ("heat", {"hvac_action": "heating"}),
+    }
+
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        cf_mod = importlib.import_module("custom_components.hydronic_mpc.config_flow")
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        climate_mod = importlib.import_module("custom_components.hydronic_mpc.climate")
+        sensor_mod = importlib.import_module("custom_components.hydronic_mpc.sensor")
+        binary_mod = importlib.import_module("custom_components.hydronic_mpc.binary_sensor")
+
+        hass = HomeAssistant(states_map)
+
+        # 1. Initial Config Flow supports always_on_weight = 0.0 + min_flow_safety section
+        cf = cf_mod.HydronicMPCConfigFlow()
+        cf.async_show_form = lambda **kw: {"type": "form", **kw}
+        cf.async_create_entry = lambda **kw: {"type": "create_entry", **kw}
+        step1 = await cf.async_step_user()
+        assert "min_flow_safety" in step1["data_schema"]
+        step2 = await cf.async_step_user(
+            {
+                "hub_name": "No-AOZ Hub",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "outdoor_temp_entity": "sensor.t_out",
+                "always_on_weight": 0.0,
+                "nominal_hp_power_w": 9000.0,
+                "min_flow_safety": {
+                    "min_safe_flow_weight": 4.0,
+                    "min_safe_flow_mode": "always",
+                },
+                "optional_hp_sensors": {},
+                "weather_overrides": {},
+                "hp_curve_control": {},
+            }
+        )
+        assert step2["step_id"] == "add_zone"
+        created = await cf.async_step_add_zone(
+            {
+                "name": "Living",
+                "temp_entity": "sensor.t_liv",
+                "valve_entities": ["switch.liv_1"],
+                "floor_area_m2": 45.0,
+                "floor_type": "hardwood",
+                "hydraulic_weight": 5.0,
+                "thermal_hydraulic": {},
+                "schedule_cooling_pv": {},
+                "add_another": False,
+            }
+        )
+        assert created["type"] == "create_entry"
+        assert created["data"]["tuning"]["always_on_weight"] == 0.0
+        assert created["data"]["tuning"]["min_safe_flow_weight"] == 4.0
+        assert created["data"]["tuning"]["min_safe_flow_mode"] == "always"
+        assert created["data"]["uncontrolled_zones"] == []
+
+        # 2. Options Flow CRUD for Uncontrolled Zones + validation + Tuning update
+        entry = ConfigEntry("entry_no_aoz", created["data"])
+
+        def _make_opt():
+            opt = cf_mod.HydronicMPCOptionsFlow()
+            opt.config_entry = entry
+            opt.hass = hass
+            opt.async_show_form = lambda **kw: {"type": "form", **kw}
+            opt.async_show_menu = lambda **kw: {"type": "menu", **kw}
+            opt.async_create_entry = lambda **kw: {"type": "create_entry", **kw}
+            return opt
+
+        opt = _make_opt()
+        z_menu = await opt.async_step_manage_zones()
+        assert "manage_uncontrolled_zones" in z_menu["menu_options"]
+
+        # Reject empty state_entities
+        uz_err = await opt.async_step_uncontrolled_zone_add(
+            {
+                "name": "Bath",
+                "state_entities": [],
+                "hydraulic_weight": 2.0,
+                "normally_closed": False,
+            }
+        )
+        assert uz_err["errors"] == {"base": "missing_state_entities"}
+
+        # Add 3 uncontrolled zones: NO switch, NC binary_sensor, and climate TRV
+        m1 = await opt.async_step_uncontrolled_zone_add(
+            {
+                "name": "Bath",
+                "state_entities": ["switch.bath_no"],
+                "hydraulic_weight": 2.0,
+                "normally_closed": False,
+            }
+        )
+        assert m1["type"] == "menu" and m1["step_id"] == "manage_uncontrolled_zones"
+        await opt.async_step_uncontrolled_zone_add(
+            {
+                "name": "Garage",
+                "state_entities": ["binary_sensor.garage_valve"],
+                "hydraulic_weight": 3.0,
+                "normally_closed": True,
+            }
+        )
+        await opt.async_step_uncontrolled_zone_add(
+            {
+                "name": "Guest",
+                "state_entities": ["climate.guest_trv"],
+                "hydraulic_weight": 1.5,
+                "normally_closed": True,
+            }
+        )
+        # Edit Garage weight -> 2.5
+        opt._selected_id = "garage"
+        m_edit = await opt.async_step_uncontrolled_zone_edit_form(
+            {
+                "name": "Garage",
+                "state_entities": ["binary_sensor.garage_valve"],
+                "hydraulic_weight": 2.5,
+                "normally_closed": True,
+            }
+        )
+        assert m_edit["type"] == "menu" and m_edit["step_id"] == "manage_uncontrolled_zones"
+
+        # Update tuning to when_active and verify persistence
+        t_res = await opt.async_step_tuning(
+            {
+                "always_on_weight": 0.0,
+                "nominal_hp_power_w": 9000.0,
+                "min_safe_flow_weight": 4.0,
+                "min_safe_flow_mode": "when_active",
+                "min_active_flow_weight": 4.5,
+                "min_dwell_minutes": 25,
+                "post_dhw": {
+                    "post_dhw_bonus_enabled": False,
+                    "post_dhw_delay_minutes": 10,
+                    "post_dhw_window_end_minutes": 40,
+                    "post_dhw_bonus": 0.06,
+                },
+            }
+        )
+        assert t_res["type"] == "menu" and t_res["step_id"] == "init"
+        saved = await opt.async_step_finish()
+        entry.options = saved["data"]
+        assert len(entry.options["uncontrolled_zones"]) == 3
+        assert entry.options["uncontrolled_zones"][1]["hydraulic_weight"] == 2.5
+        assert entry.options["tuning"]["min_safe_flow_mode"] == "when_active"
+
+        # 3. Coordinator reads switch (NO), binary_sensor (NC), climate (hvac_action) & unavailable fallback
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        await coord.async_config_entry_first_refresh()
+        entry.runtime_data = coord
+
+        assert coord.data.telemetry.uncontrolled_valve_open == {
+            "bath": True,    # NO switch off -> open
+            "garage": False, # NC binary_sensor off -> closed
+            "guest": True,   # climate hvac_action == heating -> open
+        }
+        assert coord.data.decision.open_uncontrolled_weight == 3.5
+
+        # No climate entities created for uncontrolled zones; Hub Thermal Demand binary sensor exists
+        climates = []
+        sensors = []
+        binaries = []
+        await climate_mod.async_setup_entry(hass, entry, climates.extend)
+        await sensor_mod.async_setup_entry(hass, entry, sensors.extend)
+        await binary_mod.async_setup_entry(hass, entry, binaries.extend)
+        assert len(climates) == 1
+
+        by_uid = {e._attr_unique_id: e for e in binaries + sensors}
+        td = by_uid["entry_no_aoz_hub_thermal_demand"]
+        assert td.is_on is True
+        td_attrs = td.extra_state_attributes
+        assert td_attrs["open_uncontrolled_zones"] == ["bath", "guest"]
+        assert td_attrs["open_uncontrolled_weight"] == 3.5
+
+        aff = by_uid["entry_no_aoz_hub_active_flow_fraction"]
+        aff_attrs = aff.extra_state_attributes
+        assert aff_attrs["always_on_weight"] == 0.0
+        assert aff_attrs["open_uncontrolled_weight"] == 3.5
+        assert aff_attrs["uncontrolled_zones_open"] == {
+            "bath": True,
+            "garage": False,
+            "guest": True,
+        }
+
+        # Close all uncontrolled zones (climate idle, NO switch on) -> thermal_demand becomes False
+        states_map["switch.bath_no"] = ("on", {})
+        states_map["climate.guest_trv"] = ("heat", {"hvac_action": "idle"})
+        await coord.async_request_refresh()
+        assert coord.data.telemetry.uncontrolled_valve_open == {
+            "bath": False,
+            "garage": False,
+            "guest": False,
+        }
+        assert td.is_on is False
+
+        # Unavailable uncontrolled entity retains last known state
+        states_map["climate.guest_trv"] = ("heat", {"hvac_action": "heating"})
+        await coord.async_request_refresh()
+        assert coord.data.telemetry.uncontrolled_valve_open["guest"] is True
+        states_map["climate.guest_trv"] = ("unavailable", {})
+        await coord.async_request_refresh()
+        assert coord.data.telemetry.uncontrolled_valve_open["guest"] is True
+
+        # Remove an uncontrolled zone via Options Flow
+        opt_rm = _make_opt()
+        rm_res = await opt_rm.async_step_uncontrolled_zone_remove({"target_id": "garage"})
+        assert rm_res["type"] == "menu" and rm_res["step_id"] == "manage_uncontrolled_zones"
+        saved_rm = await opt_rm.async_step_finish()
+        assert [u["id"] for u in saved_rm["data"]["uncontrolled_zones"]] == ["bath", "guest"]
+
+    asyncio.run(_run())
+
 
 
 
