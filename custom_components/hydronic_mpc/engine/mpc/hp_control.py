@@ -284,9 +284,7 @@ def compute_curve_offset_nudge(
     cooldown_ok = (not recent) or (
         (now_ts - max(recent)) >= tuning.luxtronik_cooldown_hours * 3600.0
     )
-    cur_offset = (
-        telemetry.luxtronik_offset_k if telemetry.luxtronik_offset_k is not None else 0.0
-    )
+    cur_offset = telemetry.luxtronik_offset_k
 
     # Priority 1: Optional Brine-Drop Long-Cycle Trim
     early_return, bypass_cooldown, bypass_budget = _evaluate_brine_trim(

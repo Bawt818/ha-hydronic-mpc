@@ -64,6 +64,7 @@ from .engine.models import (
     ZoneConfig,
     ZoneEstimate,
 )
+from .engine.mpc.horizon import DHW_STATUSES as _DHW_STATUSES
 from .engine.observer import CoupledThermalObserver
 from .engine.optimizer import HydronicMPCOptimizer
 from .engine.schedule import (
@@ -76,7 +77,6 @@ from .engine.solar import compute_zone_solar_watts, solar_position
 
 _LOGGER = logging.getLogger(__name__)
 _UNAVAILABLE = {"unavailable", "unknown", "none", ""}
-_DHW_STATUSES = {"hot_water", "domestic_water", "dhw", "domestic_hot_water"}
 
 
 @dataclass

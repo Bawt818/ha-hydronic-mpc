@@ -16,7 +16,6 @@ class RolloutResult:
     best_cost: float
     best_vec: list[bool]
     best_peaks: list[float]
-    best_end_op: list[float]
     best_overheats: list[bool]
     coast_peaks: list[float] | None
     coast_overheats: list[bool] | None
@@ -424,7 +423,6 @@ def evaluate_candidates(
     best_cost = float("inf")
     best_vec = cands[0][:] if cands else [v and e for v, e in zip(ctx.cur_vec, ctx.eligible)]
     best_peaks = [ctx.observer.t_air[i] for i in range(n)]
-    best_end_op = [ctx.observer.t_air[i] for i in range(n)]
     coast_peaks: list[float] | None = None
     best_overheats = [ctx.cur_ops[i] > bounds.high_h[0][i] for i in range(n)]
     coast_overheats: list[bool] | None = None
@@ -437,7 +435,6 @@ def evaluate_candidates(
 
         cost = 0.0
         peaks = ctx.cur_ops[:]
-        end_op = ctx.cur_ops[:]
         overheats_6h = [ctx.cur_ops[i] > bounds.high_h[0][i] for i in range(n)]
 
         for k in range(ctx.n_steps):
@@ -468,8 +465,6 @@ def evaluate_candidates(
                     peaks[i] = t_op
                 if k < ctx.steps_6h and t_op > bounds.high_h[k][i]:
                     overheats_6h[i] = True
-                if k == ctx.n_steps - 1:
-                    end_op[i] = t_op
 
                 if t_op > bounds.high_h[k][i]:
                     cost += (
@@ -534,14 +529,12 @@ def evaluate_candidates(
             best_cost = cost
             best_vec = cand
             best_peaks = peaks
-            best_end_op = end_op
             best_overheats = overheats_6h
 
     return RolloutResult(
         best_cost=best_cost,
         best_vec=best_vec,
         best_peaks=best_peaks,
-        best_end_op=best_end_op,
         best_overheats=best_overheats,
         coast_peaks=coast_peaks,
         coast_overheats=coast_overheats,
