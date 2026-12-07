@@ -1,15 +1,12 @@
 """Centralized horizon MPC optimizer for heating & passive brine cooling."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import math
 import time
-from zoneinfo import ZoneInfo
 
 from .comfort import (
     clamp,
     envelope_radiant_offset_c,
-    is_dew_point_safe,
     operative_temperature,
     zone_window_u_pair,
 )
@@ -18,91 +15,22 @@ from .models import (
     ForecastStep,
     SystemConfig,
     TelemetrySnapshot,
-    TuningConfig,
 )
+from .mpc.cooling import decide_cooling
+from .mpc.horizon import (
+    DHW_STATUSES as _DHW_STATUSES,
+    build_horizon_inputs,
+    compute_pv_surplus_now as _compute_pv_surplus_now,
+    generate_candidate_vectors,
+    in_hour_range as _in_hour_range,
+    pad_to_safe_flow as _pad_to_safe_flow,
+    resolve_local_tz as _resolve_local_tz,
+    schedule_phase as _schedule_phase,
+)
+from .mpc.hp_control import compute_curve_offset_nudge, compute_required_return_temp
 from .observer import CoupledThermalObserver
 from .schedule import ZoneScheduleStep
-from .solar import compute_zone_solar_watts, estimate_pv_watts, solar_position
 from .thermal import compute_ufh_power_w, step_thermal_model
-
-_DHW_STATUSES = {"hot_water", "domestic_water", "dhw", "domestic_hot_water"}
-
-
-def _in_hour_range(h: float, start: float, end: float) -> bool:
-    """Return True if local hour h in [0, 24) falls in modular interval [start, end)."""
-    h_mod = h % 24.0
-    s_mod = start % 24.0
-    e_mod = end % 24.0
-    if abs(s_mod - e_mod) < 1e-6:
-        return False
-    if s_mod < e_mod:
-        return s_mod <= h_mod < e_mod
-    return h_mod >= s_mod or h_mod < e_mod
-
-
-def _schedule_phase(
-    h_local: float, evening_start: float, night_start: float, morning_end: float
-) -> str:
-    """Classify local hour into 'evening', 'night', or 'day'."""
-    if _in_hour_range(h_local, evening_start, night_start):
-        return "evening"
-    if _in_hour_range(h_local, night_start, morning_end):
-        return "night"
-    return "day"
-
-
-def _compute_pv_surplus_now(
-    telemetry: TelemetrySnapshot, tuning: TuningConfig
-) -> float:
-    """Estimate current available PV surplus for the heat pump (W)."""
-    if telemetry.grid_export_w is not None:
-        raw = telemetry.grid_export_w + (
-            tuning.pv_hp_elec_power_w if telemetry.compressor_on else 0.0
-        )
-        if telemetry.pv_power_w is not None:
-            raw = min(raw, max(0.0, telemetry.pv_power_w))
-        return max(0.0, raw)
-    if telemetry.pv_power_w is not None:
-        return max(0.0, telemetry.pv_power_w - tuning.pv_baseload_w)
-    if telemetry.pv_forecast_next_hour_w is not None:
-        return max(0.0, telemetry.pv_forecast_next_hour_w - tuning.pv_baseload_w)
-    return 0.0
-
-
-def _resolve_local_tz(local_tz_name: str | None) -> timezone | ZoneInfo:
-    if local_tz_name:
-        try:
-            return ZoneInfo(local_tz_name)
-        except Exception:
-            pass
-    return timezone.utc
-
-
-def _pad_to_safe_flow(
-    vec: list[bool],
-    config: SystemConfig,
-    eligible: list[bool],
-    min_ctrl_w: float,
-    priorities: list[float],
-) -> list[bool]:
-    """Greedily open eligible closed zones in descending priority order until ctrl_w >= min_ctrl_w."""
-    out = vec[:]
-    if min_ctrl_w <= 1e-6:
-        return out
-    cur_w = sum(z.hydraulic_weight for z, u in zip(config.zones, out) if u)
-    if cur_w + 1e-6 >= min_ctrl_w:
-        return out
-    closed_elig = [i for i in range(len(out)) if eligible[i] and not out[i]]
-    closed_elig.sort(
-        key=lambda idx: (priorities[idx], config.zones[idx].hydraulic_weight),
-        reverse=True,
-    )
-    for idx in closed_elig:
-        out[idx] = True
-        cur_w += config.zones[idx].hydraulic_weight
-        if cur_w + 1e-6 >= min_ctrl_w:
-            break
-    return out
 
 
 class HydronicMPCOptimizer:
@@ -137,119 +65,15 @@ class HydronicMPCOptimizer:
         list[float],
     ]:
         """Precompute T_out[k], q_sol[k][i], q_int[k][i], mean_ghi, local_hours, and pv_surplus_w."""
-        tuning = config.tuning
-        step_min = max(10, tuning.step_minutes)
-        n_steps = max(2, int((tuning.horizon_hours * 60) // step_min))
-        dt_s = step_min * 60.0
-        local_tz = _resolve_local_tz(local_tz_name)
-
-        cur_el, _ = solar_position(telemetry.timestamp_utc, config.latitude, config.longitude)
-        t_out_h: list[float] = []
-        q_sol_h: list[list[float]] = []
-        q_int_h: list[list[float]] = []
-        ghi_vals: list[float] = []
-        step_local_hours: list[float] = []
-        pv_phys_h: list[float] = []
-
-        q_int_vec = [float(q_int_now.get(z.id, 0.0)) for z in config.zones]
-        q_burst_map = q_int_burst_now or {}
-        q_burst_vec = [
-            min(max(0.0, q_int_vec[i]), max(0.0, float(q_burst_map.get(z.id, 0.0))))
-            for i, z in enumerate(config.zones)
-        ]
-        q_sust_vec = [q_int_vec[i] - q_burst_vec[i] for i in range(len(config.zones))]
-        base_tz = telemetry.timestamp_utc.tzinfo or timezone.utc
-
-        for k in range(n_steps):
-            step_ts_epoch = telemetry.timestamp_utc.timestamp() + (k + 0.5) * dt_s
-            step_dt = datetime.fromtimestamp(step_ts_epoch, tz=base_tz)
-            phase_dt_local = (telemetry.timestamp_utc if k == 0 else step_dt).astimezone(
-                local_tz
-            )
-            h_local = (
-                phase_dt_local.hour
-                + phase_dt_local.minute / 60.0
-                + phase_dt_local.second / 3600.0
-            )
-            step_local_hours.append(h_local)
-
-            # Match closest forecast step
-            t_out = telemetry.outdoor_temp
-            cloud = telemetry.cloud_coverage_pct
-            cond = telemetry.weather_condition
-            if forecast_steps:
-                best = min(
-                    forecast_steps,
-                    key=lambda fs: abs(fs.timestamp_utc.timestamp() - step_ts_epoch),
-                )
-                t_out = best.outdoor_temp
-                cloud = best.cloud_coverage_pct
-                cond = best.weather_condition
-
-            q_sol_dict, ghi = compute_zone_solar_watts(
-                config,
-                step_dt,
-                cloud,
-                cond,
-                telemetry.shutter_closures,
-                is_future_forecast=(k > 0),
-                current_sun_elevation_deg=cur_el,
-                solar_multipliers=observer.solar_mult,
-            )
-            t_out_h.append(t_out)
-            q_sol_h.append([q_sol_dict.get(z.id, 0.0) for z in config.zones])
-            ghi_vals.append(ghi)
-            pv_phys_h.append(
-                estimate_pv_watts(
-                    step_dt,
-                    config.latitude,
-                    config.longitude,
-                    cloud,
-                    cond,
-                    tuning.pv_installed_kwp,
-                )
-            )
-            # Decay sustained loads slowly (tau ~ 2h) and >600W appliance bursts fast (tau ~ 15m)
-            t_mid_s = (k + 0.5) * dt_s
-            sust_decay = math.exp(-t_mid_s / 7200.0)
-            burst_decay = math.exp(-t_mid_s / 900.0)
-            q_int_h.append(
-                [
-                    q_sust_vec[i] * sust_decay + q_burst_vec[i] * burst_decay
-                    for i in range(len(config.zones))
-                ]
-            )
-
-        pv_surplus_h: list[float] = []
-        has_live_pv = (telemetry.grid_export_w is not None) or (telemetry.pv_power_w is not None)
-        fc_next = telemetry.pv_forecast_next_hour_w
-        if tuning.pv_installed_kwp > 0.0 and pv_phys_h[1] > 150.0 and fc_next is not None:
-            pv_scale = clamp(fc_next / pv_phys_h[1], 0.35, 1.8)
-        else:
-            pv_scale = 1.0
-
-        for k in range(n_steps):
-            if k == 0:
-                if has_live_pv:
-                    surplus_k = _compute_pv_surplus_now(telemetry, tuning)
-                elif fc_next is not None:
-                    surplus_k = max(0.0, fc_next - tuning.pv_baseload_w)
-                else:
-                    surplus_k = max(0.0, pv_phys_h[0] - tuning.pv_baseload_w)
-            elif k <= 2:
-                if fc_next is not None:
-                    surplus_k = max(0.0, fc_next - tuning.pv_baseload_w)
-                else:
-                    surplus_k = max(0.0, pv_phys_h[k] - tuning.pv_baseload_w)
-            else:
-                if tuning.pv_installed_kwp > 0.0:
-                    surplus_k = max(0.0, pv_phys_h[k] * pv_scale - tuning.pv_baseload_w)
-                else:
-                    surplus_k = 0.0
-            pv_surplus_h.append(surplus_k)
-
-        mean_ghi = sum(ghi_vals) / len(ghi_vals) if ghi_vals else 0.0
-        return t_out_h, q_sol_h, q_int_h, mean_ghi, step_local_hours, pv_surplus_h
+        return build_horizon_inputs(
+            config,
+            observer,
+            telemetry,
+            forecast_steps,
+            q_int_now,
+            q_int_burst_now=q_int_burst_now,
+            local_tz_name=local_tz_name,
+        )
 
     def _candidate_vectors(
         self,
@@ -260,65 +84,14 @@ class HydronicMPCOptimizer:
         require_safe_always: bool = False,
         pad_priorities: list[float] | None = None,
     ) -> list[list[bool]]:
-        n = len(config.zones)
-        if n == 0:
-            return []
-
-        def _is_feasible(vec: list[bool]) -> bool:
-            if not all((not vec[i]) or eligible[i] for i in range(n)):
-                return False
-            if eff_ctrl_safe_w <= 1e-6:
-                return True
-            w = sum(z.hydraulic_weight for z, u in zip(config.zones, vec) if u)
-            if require_safe_always:
-                return (w + 1e-6) >= eff_ctrl_safe_w
-            return (not any(vec)) or ((w + 1e-6) >= eff_ctrl_safe_w)
-
-        prios = pad_priorities if pad_priorities is not None else [0.0] * n
-        if n <= 7:
-            cands: list[list[bool]] = []
-            for mask in range(1 << n):
-                vec = [bool((mask >> i) & 1) for i in range(n)]
-                if _is_feasible(vec):
-                    cands.append(vec)
-            if cands:
-                return cands
-            fb = [v and e for v, e in zip(fallback_vec, eligible)]
-            if eff_ctrl_safe_w > 1e-6 and (require_safe_always or any(fb)):
-                fb = _pad_to_safe_flow(fb, config, eligible, eff_ctrl_safe_w, prios)
-            return [fb]
-
-        # Fallback for >7 zones: baseline + all eligible + all closed + single-bit toggles (+ safe-flow padded)
-        base = [v and e for v, e in zip(fallback_vec, eligible)]
-        raw: list[list[bool]] = [
-            base,
-            [False] * n,
-            [e for e in eligible],
-        ]
-        for i in range(n):
-            if not eligible[i]:
-                continue
-            v = base[:]
-            v[i] = not v[i]
-            raw.append(v)
-        if eff_ctrl_safe_w > 1e-6:
-            padded_extra = [
-                _pad_to_safe_flow(v, config, eligible, eff_ctrl_safe_w, prios)
-                for v in raw
-            ]
-            raw.extend(padded_extra)
-
-        seen: set[tuple[bool, ...]] = set()
-        cands = []
-        for v in raw:
-            tv = tuple(v)
-            if tv not in seen and _is_feasible(v):
-                seen.add(tv)
-                cands.append(v)
-        if not cands:
-            fb = _pad_to_safe_flow(base, config, eligible, eff_ctrl_safe_w, prios)
-            cands.append(fb)
-        return cands
+        return generate_candidate_vectors(
+            config,
+            eligible,
+            fallback_vec,
+            eff_ctrl_safe_w=eff_ctrl_safe_w,
+            require_safe_always=require_safe_always,
+            pad_priorities=pad_priorities,
+        )
 
     def decide(
         self,
@@ -437,172 +210,17 @@ class HydronicMPCOptimizer:
         zone_eco_cool: dict[str, float] | None = None,
         zone_presets: dict[str, str] | None = None,
     ) -> ControlDecision:
-        tuning = config.tuning
-        dwell_s = tuning.min_dwell_minutes * 60.0
-        rec: dict[str, bool] = {}
-        dp_locked: dict[str, bool] = {}
-        peak_6h: dict[str, float] = {}
-        cool_eligible: list[bool] = []
-        cool_deficit_map: dict[str, float] = {}
-        has_cool_demand: dict[str, bool] = {}
-        k_3h = min(len(q_sol_h), max(1, 180 // max(10, tuning.step_minutes)))
-        t_out_wall_0 = (
-            observer.t_out_slow
-            if observer.t_out_slow is not None
-            else telemetry.outdoor_temp
-        )
-
-        for i, z in enumerate(config.zones):
-            t_air = observer.t_air[i]
-            rh = telemetry.zone_humidities.get(z.id)
-            if tuning.dew_point_guard_enabled:
-                safe, _ = is_dew_point_safe(
-                    t_air, rh, telemetry.flow_in_temp, margin_c=tuning.dew_point_margin_c
-                )
-            else:
-                safe = True
-            dp_locked[z.id] = not safe
-
-            win_base_u, win_eff_u = zone_window_u_pair(
-                config.windows, z.id, telemetry.shutter_closures
-            )
-            u_eff_i = z.u_out_wk * observer.u_out_scale.get(z.id, 1.0)
-            env_off = envelope_radiant_offset_c(
-                t_air,
-                telemetry.outdoor_temp,
-                t_out_wall_0,
-                u_eff_i,
-                z.c_slab_mj_k,
-                window_eff_u_wk=win_eff_u,
-                coeff=tuning.envelope_radiant_coeff,
-                window_base_u_wk=win_base_u,
-            )
-            t_op = operative_temperature(
-                t_air,
-                observer.t_slab[i],
-                z.operative_alpha,
-                rh,
-                tuning.rh_comfort_coeff,
-                env_offset_c=env_off,
-            )
-            peak_6h[z.id] = t_op
-
-            if z.hvac_mode != "cool" or not safe:
-                rec[z.id] = False
-                cool_eligible.append(False)
-                cool_deficit_map[z.id] = -99.0
-                continue
-
-            cool_eligible.append(True)
-            cur = bool(current_valves.get(z.id, False))
-            mean_3h_sol_kw = (
-                sum(q_sol_h[k][i] for k in range(k_3h)) / max(1, k_3h)
-            ) / 1000.0
-            # Positive cooling_priority_offset_c triggers upstairs zones earlier
-            t_eff = (
-                t_op
-                + tuning.cool_solar_lead_c_per_kw * mean_3h_sol_kw
-                + z.cooling_priority_offset_c
-            )
-
-            is_eco_cool = (zone_presets or {}).get(z.id) == "eco"
-            cool_target = (
-                (zone_eco_cool or {}).get(z.id, z.target_cool_c)
-                if is_eco_cool
-                else z.target_cool_c
-            )
-            cool_deficit_map[z.id] = t_eff - cool_target
-            has_cool_demand[z.id] = t_eff >= cool_target
-            desired = cur
-            if t_eff >= cool_target:
-                desired = True
-            elif t_eff <= cool_target - 0.30:
-                desired = False
-
-            last_ts = last_change_ts.get(z.id, 0.0)
-            if desired != cur and (now_ts - last_ts) < dwell_s:
-                desired = cur
-            rec[z.id] = desired
-
-        ao_w = max(0.0, tuning.always_on_weight)
-        total_unctrl_w = sum(u.hydraulic_weight for u in config.uncontrolled_zones)
-        open_unctrl_w = sum(
-            u.hydraulic_weight
-            for u in config.uncontrolled_zones
-            if telemetry.uncontrolled_valve_open.get(u.id, False)
-        )
-        need_ctrl_safe_w = max(0.0, tuning.min_safe_flow_weight - ao_w)
-        max_cool_elig_w = sum(
-            z.hydraulic_weight for i, z in enumerate(config.zones) if cool_eligible[i]
-        )
-        eff_cool_safe_w = min(need_ctrl_safe_w, max_cool_elig_w)
-        is_cooling_now = telemetry.cooling_active or (telemetry.hp_status.lower() == "cooling")
-        force_cool_safe_always = (eff_cool_safe_w > 1e-6) and (
-            tuning.min_safe_flow_mode == "always" or is_cooling_now
-        )
-
-        safe_hold_ids: set[str] = set()
-        if eff_cool_safe_w > 1e-6 and (force_cool_safe_always or any(rec.values())):
-            open_cool_w = sum(z.hydraulic_weight for z in config.zones if rec.get(z.id, False))
-            if open_cool_w + 1e-6 < eff_cool_safe_w:
-                cands_pad = [
-                    z
-                    for i, z in enumerate(config.zones)
-                    if cool_eligible[i] and not rec.get(z.id, False)
-                ]
-                cands_pad.sort(
-                    key=lambda z: (cool_deficit_map.get(z.id, -99.0), z.hydraulic_weight),
-                    reverse=True,
-                )
-                for z in cands_pad:
-                    rec[z.id] = True
-                    safe_hold_ids.add(z.id)
-                    open_cool_w += z.hydraulic_weight
-                    if open_cool_w + 1e-6 >= eff_cool_safe_w:
-                        break
-
-        open_w = sum(z.hydraulic_weight for z in config.zones if rec.get(z.id, False))
-        total_w = ao_w + sum(z.hydraulic_weight for z in config.zones) + total_unctrl_w
-        cool_reasons: dict[str, str] = {}
-        for z in config.zones:
-            if z.hvac_mode != "cool":
-                cool_reasons[z.id] = "hvac_off"
-            elif dp_locked.get(z.id, False):
-                cool_reasons[z.id] = "dew_point_locked"
-            elif rec.get(z.id, False):
-                rem_cool_w = open_w - z.hydraulic_weight
-                needed_for_cool_safe = (
-                    eff_cool_safe_w > 1e-6
-                    and (force_cool_safe_always or rem_cool_w > 1e-6)
-                    and (rem_cool_w + 1e-6) < eff_cool_safe_w
-                )
-                if z.id in safe_hold_ids or (
-                    needed_for_cool_safe and not has_cool_demand.get(z.id, False)
-                ):
-                    safe_hold_ids.add(z.id)
-                    cool_reasons[z.id] = "min_safe_flow_hold"
-                else:
-                    cool_reasons[z.id] = "cooling_demand"
-            else:
-                cool_reasons[z.id] = "at_target"
-        thermal_demand = any(
-            rec.get(z.id, False) and cool_reasons.get(z.id) != "min_safe_flow_hold"
-            for z in config.zones
-        ) or (open_unctrl_w > 1e-6)
-        return ControlDecision(
-            season_mode="cooling",
-            recommended_valves=rec,
-            dew_point_locked=dp_locked,
-            predicted_6h_peak_c=peak_6h,
-            active_flow_fraction=(ao_w + open_w + open_unctrl_w) / max(0.1, total_w),
-            reason="passive_cooling",
-            solve_time_ms=(time.perf_counter() - t_start) * 1000.0,
-            coast_6h_peak_c=peak_6h,
-            zone_reasons=cool_reasons,
-            thermal_demand=thermal_demand,
-            min_safe_flow_active=bool(safe_hold_ids),
-            open_controlled_weight=round(open_w, 3),
-            open_uncontrolled_weight=round(open_unctrl_w, 3),
+        return decide_cooling(
+            config,
+            observer,
+            telemetry,
+            q_sol_h,
+            current_valves,
+            last_change_ts,
+            now_ts,
+            t_start,
+            zone_eco_cool=zone_eco_cool,
+            zone_presets=zone_presets,
         )
 
     def _decide_heating(
@@ -1834,124 +1452,27 @@ class HydronicMPCOptimizer:
         use_zone_sched: bool = False,
         open_uncontrolled_w: float = 0.0,
     ) -> float | None:
-        """Estimate required hydronic return temperature (°C) over the next 4h.
-
-        Uses calling/open zones when any are open so closed coasting zones do not drag
-        the curve down. When no controlled zones demand heat, evaluates steady-state
-        envelope demand at nominal daytime setpoints to protect Always-On or open
-        uncontrolled loops (or returns None when always_on_weight == 0 and nothing calls).
-        """
-        tuning = config.tuning
-        n_steps = len(t_out_h)
-        if n_steps == 0:
-            return None
-        steps_4h = min(n_steps, max(1, 240 // max(10, tuning.step_minutes)))
-        t_out_4h = sum(t_out_h[:steps_4h]) / steps_4h
-
-        open_indices = [
-            i
-            for i, z in enumerate(config.zones)
-            if z.hvac_mode == "heat" and final_valves and final_valves.get(z.id, False)
-        ]
-        use_open_only = bool(open_indices)
-        if not use_open_only and max(0.0, tuning.always_on_weight) <= 1e-6 and open_uncontrolled_w <= 1e-6:
-            return None
-        eval_indices = (
-            open_indices
-            if use_open_only
-            else [i for i, z in enumerate(config.zones) if z.hvac_mode == "heat"]
+        return compute_required_return_temp(
+            config,
+            observer,
+            t_out_h,
+            q_sol_h,
+            q_int_h,
+            low_h,
+            high_h,
+            cur_ops,
+            final_valves=final_valves,
+            schedule_enabled=schedule_enabled,
+            phase_h=phase_h,
+            hrs_to_ev_h=hrs_to_ev_h,
+            pv_cov_h=pv_cov_h,
+            sync_ramp_h=sync_ramp_h,
+            eff_setback_h=eff_setback_h,
+            is_eco_hold_h=is_eco_hold_h,
+            comfort_h=comfort_h,
+            use_zone_sched=use_zone_sched,
+            open_uncontrolled_w=open_uncontrolled_w,
         )
-        if not eval_indices:
-            return None
-
-        all_reqs: list[tuple[Any, float]] = []
-        primary_reqs: list[tuple[Any, float]] = []
-        for i in eval_indices:
-            z = config.zones[i]
-            q_sol_4h = 0.8 * (sum(q_sol_h[k][i] for k in range(steps_4h)) / steps_4h)
-            q_int_4h = 0.9 * (sum(q_int_h[k][i] for k in range(steps_4h)) / steps_4h) + z.base_gain_w
-            u_eff = z.u_out_wk * observer.u_out_scale.get(z.id, 1.0)
-
-            if use_open_only:
-                step_targets: list[float] = []
-                for k in range(steps_4h):
-                    if use_zone_sched and is_eco_hold_h is not None and comfort_h is not None:
-                        if schedule_enabled and is_eco_hold_h[k][i]:
-                            sb_val = eff_setback_h[k][i] if eff_setback_h is not None else 0.0
-                            step_targets.append(comfort_h[k][i] - sb_val)
-                        else:
-                            step_targets.append(0.5 * (low_h[k][i] + high_h[k][i]))
-                    elif (
-                        schedule_enabled
-                        and z.night_setback_c > 0.0
-                        and phase_h is not None
-                        and (
-                            phase_h[k] == "night"
-                            or (
-                                phase_h[k] == "day"
-                                and hrs_to_ev_h is not None
-                                and pv_cov_h is not None
-                                and hrs_to_ev_h[k] > sync_ramp_h
-                                and pv_cov_h[k] <= 0.25
-                            )
-                        )
-                    ):
-                        sb_val = eff_setback_h[k][i] if eff_setback_h is not None else z.night_setback_c
-                        step_targets.append(z.target_heat_c - sb_val)
-                    else:
-                        step_targets.append(0.5 * (low_h[k][i] + high_h[k][i]))
-                target_i = sum(step_targets) / steps_4h
-                q_steady_w = (
-                    u_eff * (target_i - t_out_4h)
-                    - q_sol_4h
-                    - q_int_4h
-                    - 0.5 * observer.d_bias[i]
-                )
-                c_tot_j_k = (z.c_slab_mj_k + z.c_air_mj_k) * 1e6
-                raw_def = target_i - cur_ops[i]
-                if abs(raw_def) <= tuning.deadband_c:
-                    eff_def = 0.0
-                elif raw_def > 0.0:
-                    eff_def = raw_def - tuning.deadband_c
-                else:
-                    eff_def = raw_def + tuning.deadband_c
-                q_recharge_w = (c_tot_j_k / 14400.0) * eff_def
-                q_req_w = max(0.0, q_steady_w + 0.35 * q_recharge_w)
-            else:
-                # All controlled valves closed: protect Always-On loops via nominal steady demand
-                target_i = z.target_heat_c
-                q_steady_w = (
-                    u_eff * (target_i - t_out_4h)
-                    - q_sol_4h
-                    - q_int_4h
-                    - 0.5 * observer.d_bias[i]
-                )
-                q_req_w = max(0.0, q_steady_w)
-
-            if q_req_w <= 0.0:
-                t_req_i = target_i
-            else:
-                dt_sa = q_req_w / max(20.0, z.g_sa_wk)
-                t_req_i = target_i + 1.5 + 3.5 * dt_sa
-            t_req_i = clamp(t_req_i, 18.0, 38.0)
-            all_reqs.append((z, t_req_i))
-            if z.hydraulic_weight >= 1.5:
-                primary_reqs.append((z, t_req_i))
-
-        if primary_reqs:
-            w_sum = sum(z.hydraulic_weight for z, _ in primary_reqs)
-            base_req = sum(z.hydraulic_weight * r for z, r in primary_reqs) / max(0.1, w_sum)
-            small_max = max(
-                (r for z, r in all_reqs if z.hydraulic_weight < 1.5),
-                default=base_req,
-            )
-            extra_pull = clamp(small_max - base_req, 0.0, 0.5)
-            req_temp = base_req + extra_pull
-        else:
-            w_sum = sum(z.hydraulic_weight for z, _ in all_reqs)
-            req_temp = sum(z.hydraulic_weight * r for z, r in all_reqs) / max(0.1, w_sum)
-
-        return round(clamp(req_temp, 18.0, 38.0), 2)
 
     def _compute_luxtronik_nudge(
         self,
@@ -1974,163 +1495,23 @@ class HydronicMPCOptimizer:
         comp_stopped_ts: float | None = None,
         open_uncontrolled_w: float = 0.0,
     ) -> tuple[float | None, bool, float | None]:
-        tuning = config.tuning
-        if telemetry.luxtronik_offset_k is None:
-            return None, brine_trim_active, brine_trim_offset_k
-        recent = [ts for ts in write_history if (now_ts - ts) < 86400.0]
-        budget_ok = len(recent) < tuning.max_luxtronik_writes_per_day
-        can_enter_offset = (
-            (len(recent) + 1) < tuning.max_luxtronik_writes_per_day
-            if tuning.max_luxtronik_writes_per_day >= 2
-            else budget_ok
+        return compute_curve_offset_nudge(
+            config,
+            telemetry,
+            peaks_6h,
+            now_ts,
+            write_history,
+            schedule_enabled=schedule_enabled,
+            phase_0=phase_0,
+            pv_cov_0=pv_cov_0,
+            final_valves=final_valves,
+            cur_ops=cur_ops,
+            required_return_temp_c=required_return_temp_c,
+            open_w=open_w,
+            is_heating_now=is_heating_now,
+            brine_trim_active=brine_trim_active,
+            brine_trim_offset_k=brine_trim_offset_k,
+            brine_trim_open_w=brine_trim_open_w,
+            comp_stopped_ts=comp_stopped_ts,
+            open_uncontrolled_w=open_uncontrolled_w,
         )
-        cooldown_ok = (not recent) or (
-            (now_ts - max(recent)) >= tuning.luxtronik_cooldown_hours * 3600.0
-        )
-        cur_offset = (
-            telemetry.luxtronik_offset_k if telemetry.luxtronik_offset_k is not None else 0.0
-        )
-
-        # Priority 1: Optional Brine-Drop Long-Cycle Trim
-        bypass_cooldown = False
-        bypass_budget = False
-        if tuning.brine_cycle_trim_enabled:
-            if telemetry.compressor_on:
-                if brine_trim_active:
-                    held = (
-                        brine_trim_offset_k
-                        if brine_trim_offset_k is not None
-                        else max(-3.0, min(-0.5, tuning.brine_trim_max_offset_k))
-                    )
-                    if budget_ok and abs(held - cur_offset) >= 0.4:
-                        return held, True, held
-                    return None, True, held
-
-                cycle_age_s = (
-                    telemetry.compressor_cycle_age_s
-                    if telemetry.compressor_cycle_age_s is not None
-                    else telemetry.heating_cycle_age_s
-                )
-                age_min = cycle_age_s / 60.0 if cycle_age_s is not None else 0.0
-                drop_k = telemetry.brine_drop_k
-                if (
-                    drop_k is not None
-                    and age_min >= float(tuning.brine_trim_min_minutes)
-                    and drop_k >= float(tuning.brine_trim_drop_k)
-                ):
-                    trim_k = round(
-                        max(-3.0, min(-0.5, tuning.brine_trim_max_offset_k)) * 2.0
-                    ) / 2.0
-                    enter_ok = can_enter_offset if abs(cur_offset) < 0.25 else budget_ok
-                    if enter_ok:
-                        write_k = trim_k if abs(trim_k - cur_offset) >= 0.4 else None
-                        return write_k, True, trim_k
-                    return None, False, None
-            elif brine_trim_active:
-                rest_elapsed_s = (
-                    (now_ts - comp_stopped_ts) if comp_stopped_ts is not None else 0.0
-                )
-                hold_elapsed = rest_elapsed_s >= (float(tuning.brine_trim_hold_minutes) * 60.0)
-                if not hold_elapsed:
-                    return None, True, brine_trim_offset_k
-                bypass_cooldown = True
-                bypass_budget = True
-        elif brine_trim_active:
-            bypass_cooldown = True
-            bypass_budget = True
-
-        active = [
-            (z, peaks_6h[i] - z.target_heat_c)
-            for i, z in enumerate(config.zones)
-            if z.hvac_mode == "heat"
-        ]
-        if not active:
-            return None, False, None
-
-        pv_boost_eligible = False
-        if (
-            schedule_enabled
-            and phase_0 == "day"
-            and pv_cov_0 >= 0.70
-            and not telemetry.compressor_on
-            and final_valves is not None
-            and cur_ops is not None
-        ):
-            pv_open_w = sum(
-                z.hydraulic_weight
-                for z in config.zones
-                if z.hvac_mode == "heat" and final_valves.get(z.id, False)
-            )
-            pv_zones = [
-                (z, (z.target_heat_c + z.pv_precharge_max_c) - cur_ops[i])
-                for i, z in enumerate(config.zones)
-                if z.hvac_mode == "heat"
-                and final_valves.get(z.id, False)
-                and z.pv_precharge_max_c > 0.0
-            ]
-            if (pv_open_w + open_uncontrolled_w) >= tuning.min_active_flow_weight and pv_zones:
-                mean_headroom = sum(z.hydraulic_weight * h for z, h in pv_zones) / max(
-                    0.1, sum(z.hydraulic_weight for z, _ in pv_zones)
-                )
-                if mean_headroom >= 0.25:
-                    pv_boost_eligible = True
-
-        # Priority 2: Curve tracking when hp_target_temp is configured + optional PV boost
-        if telemetry.hp_target_temp_unavailable:
-            return None, False, None
-        no_aoz = max(0.0, tuning.always_on_weight) <= 1e-6
-        if no_aoz and open_w <= 1e-6 and open_uncontrolled_w <= 1e-6:
-            target_offset = tuning.luxtronik_suppress_offset_k
-            if is_heating_now and target_offset > cur_offset:
-                target_offset = cur_offset
-        elif telemetry.hp_target_temp is not None and required_return_temp_c is not None:
-            if open_w <= 1e-6:
-                target_offset = 0.0
-            else:
-                upper_bound = tuning.luxtronik_boost_offset_k if no_aoz else 0.0
-                base_curve_temp = telemetry.hp_target_temp - cur_offset
-                raw_offset = required_return_temp_c - base_curve_temp
-                raw_clamped = clamp(raw_offset, tuning.luxtronik_suppress_offset_k, upper_bound)
-                if (
-                    not pv_boost_eligible
-                    and not bypass_cooldown
-                    and abs(raw_clamped - cur_offset) < 0.45
-                ):
-                    target_offset = cur_offset
-                else:
-                    stepped = round(raw_clamped * 2.0) / 2.0
-                    target_offset = clamp(
-                        stepped,
-                        tuning.luxtronik_suppress_offset_k,
-                        upper_bound,
-                    )
-                if pv_boost_eligible:
-                    target_offset = max(target_offset, tuning.luxtronik_boost_offset_k)
-                if is_heating_now and target_offset > cur_offset:
-                    target_offset = cur_offset
-        else:
-            # Legacy surplus/deficit fallback when no HP curve target entity is linked
-            min_surplus = min(s for _, s in active)
-            mean_surplus = sum(z.hydraulic_weight * s for z, s in active) / max(
-                0.1, sum(z.hydraulic_weight for z, _ in active)
-            )
-            target_offset = 0.0
-            if min_surplus > 0.45:
-                target_offset = tuning.luxtronik_suppress_offset_k
-            elif mean_surplus < -0.40 and not telemetry.compressor_on:
-                target_offset = tuning.luxtronik_boost_offset_k
-            elif pv_boost_eligible:
-                target_offset = tuning.luxtronik_boost_offset_k
-
-        if abs(target_offset - cur_offset) < 0.4:
-            return None, False, None
-
-        is_restoring = (abs(cur_offset) >= 0.4) and (abs(target_offset) < abs(cur_offset))
-        if not cooldown_ok and not bypass_cooldown:
-            return None, False, None
-
-        if bypass_budget or is_restoring:
-            return target_offset, False, None
-        if abs(cur_offset) < 0.25:
-            return (target_offset if can_enter_offset else None), False, None
-        return (target_offset if budget_ok else None), False, None
