@@ -105,12 +105,16 @@ The observer maintains a $3N$-dimensional state vector $[T_{\text{air}, 1..N},\ 
 
 ---
 
-## 8-Hour Horizon MPC Optimizer & Solar Geometry (`engine/optimizer.py`, `engine/solar.py`)
+## 8-Hour Horizon MPC Optimizer & Solar Geometry (`engine/optimizer.py`, `engine/mpc/`, `engine/solar.py`)
 
 - **Solar Geometry (`solar.py`):** Computes sun elevation and azimuth from Home Assistant's configured latitude/longitude, decomposes clear-sky/cloud-attenuated GHI into direct beam and diffuse components, and projects irradiance onto each configured window's azimuth, tilt, SHGC, overhang elevation cutoff, side-wall azimuth bounds, fixed shading factor, and live/expected shutter closure.
-- **Horizon Rollout (`optimizer.py`):** Evaluates candidate valve combinations over an **8-hour horizon** (`horizon_hours = 8`, `step_minutes = 30`, i.e., 16 steps) against each zone's resolved schedule (`engine/schedule.py`), outdoor temperature forecast, solar forecast, and PV surplus forecast.
-- **Objective & Constraints:** Minimizes asymmetric comfort error (`overheat_weight = 4.0` vs `underheat_weight = 1.0`, `deadband_c = 0.15 °C`) subject to an optional **hard minimum safe flow** constraint (`min_safe_flow_weight`, `always` vs `when_active`, evaluated on guaranteed `always_on_weight + open_controlled_weight` excluding uncontrolled zones), combined with soft small-zone flow batching (`min_active_flow_weight` on controlled + open uncontrolled weight), valve dwell locks, mid-cycle stability penalties, cold-cloudy keep-open bonus, PV pre-charging bonus, and optional post-DHW alignment bonus.
-- **Curve-Offset Layer:** Separately computes `required_return_temp_c` and bounded curve offset recommendations (suppress-only on AOZ systems; bounded bidirectional tracking + zero-demand suppression when `always_on_weight == 0`, plus PV boost and brine-drop long-cycle trim) gated by write budgets and cooldowns.
+- **Modular Optimizer Facade (`engine/optimizer.py` + `engine/mpc/`):** `HydronicMPCOptimizer` delegates each stage of the 8-hour horizon solve (`horizon_hours = 8`, `step_minutes = 30`, i.e., 16 steps) to focused submodules:
+  - `engine/mpc/horizon.py` — weather/solar/PV horizon precomputation, feasible valve candidate enumeration, safe-flow bounds/padding, and shared operative-temperature helpers.
+  - `engine/mpc/bounds.py` — per-tick `HeatingContext` assembly and `ComfortBounds` builder (per-zone or legacy schedules, adaptive cold setback, synchronized ramp duration, solar/PV forgiveness, and PV pre-charge headroom).
+  - `engine/mpc/rollout.py` — closed-loop future valve policy, isolated per-step UFH heat-delivery model (`compute_step_ufh_power`), asymmetric horizon/terminal candidate scoring (`overheat_weight = 4.0` vs `underheat_weight = 1.0`, `deadband_c = 0.15 °C`, soft flow batching, valve dwell locks, mid-cycle stability penalties, cold-cloudy / PV / post-DHW bonuses), and pure 6h diagnostic coasting rollout.
+  - `engine/mpc/reasons.py` — unhealthy-sensor fallback, per-zone diagnostic reason classification, and hub schedule-phase summary.
+  - `engine/mpc/cooling.py` — passive cooling valve selection with dew-point lock and hard safe-flow padding.
+  - `engine/mpc/hp_control.py` — `required_return_temp_c` estimation and bounded heat-pump curve-offset control (suppress-only on AOZ systems; bounded bidirectional tracking + zero-demand suppression when `always_on_weight == 0`, plus PV boost and brine-drop long-cycle trim) gated by write budgets and cooldowns.
 
 ---
 

@@ -1,0 +1,357 @@
+"""Focused unit tests for the decomposed engine/mpc submodules."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+import sys
+
+ENGINE_PARENT = Path(__file__).resolve().parents[1] / "custom_components" / "hydronic_mpc"
+if str(ENGINE_PARENT) not in sys.path:
+    sys.path.insert(0, str(ENGINE_PARENT))
+
+from engine.models import (  # noqa: E402
+    SystemConfig,
+    TelemetrySnapshot,
+    TuningConfig,
+    ZoneConfig,
+)
+from engine.mpc.bounds import (  # noqa: E402
+    build_comfort_bounds,
+    build_heating_context,
+)
+from engine.mpc.horizon import (  # noqa: E402
+    compute_safe_flow_bounds,
+    pad_to_safe_flow,
+)
+from engine.mpc.reasons import (  # noqa: E402
+    apply_unhealthy_fallback,
+    classify_schedule_phase,
+    classify_zone_reasons,
+)
+from engine.mpc.rollout import (  # noqa: E402
+    compute_step_ufh_power,
+    run_coast_rollout,
+)
+from engine.observer import CoupledThermalObserver  # noqa: E402
+from engine.schedule import ZoneScheduleStep  # noqa: E402
+
+
+def _make_two_zone_system(**tuning_overrides) -> tuple[SystemConfig, CoupledThermalObserver]:
+    zones = [
+        ZoneConfig(
+            id="living",
+            name="Living",
+            temp_entity="sensor.living",
+            valve_entities=["switch.living"],
+            hydraulic_weight=3.0,
+            c_slab_mj_k=8.0,
+            c_air_mj_k=1.5,
+            g_sa_wk=200.0,
+            u_out_wk=20.0,
+            target_heat_c=21.5,
+            night_setback_c=1.0,
+            pv_precharge_max_c=0.45,
+        ),
+        ZoneConfig(
+            id="office",
+            name="Office",
+            temp_entity="sensor.office",
+            valve_entities=["switch.office"],
+            hydraulic_weight=2.0,
+            c_slab_mj_k=5.0,
+            c_air_mj_k=1.0,
+            g_sa_wk=150.0,
+            u_out_wk=14.0,
+            target_heat_c=21.0,
+            night_setback_c=0.0,
+            pv_precharge_max_c=0.35,
+        ),
+    ]
+    tuning = TuningConfig(**tuning_overrides)
+    config = SystemConfig(latitude=52.23, longitude=21.01, zones=zones, tuning=tuning)
+    obs = CoupledThermalObserver(config)
+    obs.t_air = [21.5, 21.0]
+    obs.t_slab = [22.0, 21.5]
+    obs.d_bias = [0.0, 0.0]
+    obs.t_out_slow = 5.0
+    return config, obs
+
+
+def _make_telemetry(
+    ts: datetime,
+    outdoor_temp: float = 5.0,
+    compressor_on: bool = False,
+    hp_status: str = "no_request",
+    living_temp: float | None = 21.5,
+    office_temp: float | None = 21.0,
+    **kwargs,
+) -> TelemetrySnapshot:
+    return TelemetrySnapshot(
+        timestamp_utc=ts,
+        zone_temps={"living": living_temp, "office": office_temp},
+        zone_humidities={"living": 45.0, "office": 45.0},
+        valve_open={"living": False, "office": False},
+        compressor_on=compressor_on,
+        hp_status=hp_status,
+        hp_heat_output_w=kwargs.pop("hp_heat_output_w", 9000.0 if compressor_on else 0.0),
+        flow_in_temp=28.0 if compressor_on else 22.0,
+        flow_out_temp=25.0 if compressor_on else 22.0,
+        outdoor_temp=outdoor_temp,
+        **kwargs,
+    )
+
+
+def _make_ctx(
+    config: SystemConfig,
+    obs: CoupledThermalObserver,
+    tel: TelemetrySnapshot,
+    *,
+    n_steps: int = 16,
+    t_out_val: float = 5.0,
+    q_sol_val: float = 0.0,
+    mean_ghi: float = 200.0,
+    local_hours: list[float] | None = None,
+    pv_surplus: list[float] | None = None,
+    schedule_enabled: bool = False,
+    current_valves: dict[str, bool] | None = None,
+    last_change_ts: dict[str, float] | None = None,
+    now_ts: float = 10_000.0,
+    zone_schedule_h: list[list[ZoneScheduleStep]] | None = None,
+    adaptive_cold_setback: bool = True,
+):
+    n = len(config.zones)
+    return build_heating_context(
+        config=config,
+        observer=obs,
+        telemetry=tel,
+        t_out_h=[t_out_val] * n_steps,
+        q_sol_h=[[q_sol_val] * n for _ in range(n_steps)],
+        q_int_h=[[0.0] * n for _ in range(n_steps)],
+        mean_ghi=mean_ghi,
+        step_local_hours=local_hours if local_hours is not None else [12.0 + 0.5 * k for k in range(n_steps)],
+        pv_surplus_h=pv_surplus if pv_surplus is not None else [0.0] * n_steps,
+        schedule_enabled=schedule_enabled,
+        current_valves=current_valves or {"living": False, "office": False},
+        last_change_ts=last_change_ts or {},
+        now_ts=now_ts,
+        zone_schedule_h=zone_schedule_h,
+        adaptive_cold_setback=adaptive_cold_setback,
+    )
+
+
+def test_safe_flow_bounds_and_greedy_padding():
+    config, _ = _make_two_zone_system(
+        always_on_weight=0.0,
+        min_safe_flow_weight=4.0,
+        min_safe_flow_mode="when_active",
+    )
+    ao_w, need_w, eff_w, force_always = compute_safe_flow_bounds(
+        config, eligible=[True, True], active_now=False
+    )
+    assert ao_w == 0.0
+    assert need_w == 4.0
+    assert eff_w == 4.0
+    assert force_always is False
+
+    _, _, eff_w_active, force_active = compute_safe_flow_bounds(
+        config, eligible=[True, True], active_now=True
+    )
+    assert eff_w_active == 4.0
+    assert force_active is True
+
+    # Capped when only one zone (weight 2.0) is eligible
+    _, _, eff_capped, _ = compute_safe_flow_bounds(
+        config, eligible=[False, True], active_now=True
+    )
+    assert eff_capped == 2.0
+
+    # Greedy padding picks highest priority first
+    padded = pad_to_safe_flow(
+        vec=[False, False],
+        config=config,
+        eligible=[True, True],
+        min_ctrl_w=2.0,
+        priorities=[0.1, 0.8],
+    )
+    assert padded == [False, True]
+
+
+def test_build_comfort_bounds_adaptive_cold_setback_and_pv_precharge():
+    ts = datetime(2026, 1, 15, 2, 0, tzinfo=timezone.utc)
+    config, obs = _make_two_zone_system(deadband_c=0.15, pv_hp_elec_power_w=2000.0)
+
+    # Very cold night (-8°C): adaptive cold setback scales setback down to 30%
+    tel_cold = _make_telemetry(ts, outdoor_temp=-8.0)
+    ctx_cold = _make_ctx(
+        config,
+        obs,
+        tel_cold,
+        t_out_val=-8.0,
+        local_hours=[2.0 + 0.5 * k for k in range(16)],
+        schedule_enabled=True,
+        adaptive_cold_setback=True,
+    )
+    b_cold = build_comfort_bounds(ctx_cold)
+    assert abs(b_cold.eff_setback_h[0][0] - 0.30) < 1e-6
+    assert b_cold.is_eco_hold_h[0][0] is True
+    assert b_cold.is_mode_eco_h[0][0] is True
+
+    # Mild daytime with full PV surplus: expands upper bound by pv_precharge_max_c
+    tel_mild = _make_telemetry(ts, outdoor_temp=8.0)
+    ctx_pv = _make_ctx(
+        config,
+        obs,
+        tel_mild,
+        t_out_val=8.0,
+        local_hours=[11.0 + 0.5 * k for k in range(16)],
+        pv_surplus=[2200.0] * 16,
+        schedule_enabled=True,
+    )
+    b_pv = build_comfort_bounds(ctx_pv)
+    assert b_pv.has_pv_in_horizon is True
+    assert abs(b_pv.high_h[0][0] - (21.5 + 0.45)) < 1e-6
+    assert abs(b_pv.high_h[0][1] - (21.0 + 0.35)) < 1e-6
+
+
+def test_build_comfort_bounds_zone_schedule_coast_down_and_ramp():
+    ts = datetime(2026, 1, 15, 19, 0, tzinfo=timezone.utc)
+    config, obs = _make_two_zone_system(deadband_c=0.15)
+    # Zone 0 transitions Comfort -> Eco after step 2; Zone 1 is Eco ramping up in 2h
+    sched_h: list[list[ZoneScheduleStep]] = []
+    for k in range(16):
+        if k < 2:
+            s0 = ZoneScheduleStep(
+                mode="comfort", target_c=21.5, hrs_to_step_down=1.0 - 0.5 * k
+            )
+        else:
+            s0 = ZoneScheduleStep(mode="eco", target_c=20.0)
+        s1 = ZoneScheduleStep(
+            mode="eco", target_c=20.0, hrs_to_step_up=2.0, next_up_target_c=21.0
+        )
+        sched_h.append([s0, s1])
+
+    tel = _make_telemetry(ts, outdoor_temp=4.0)
+    ctx = _make_ctx(
+        config,
+        obs,
+        tel,
+        schedule_enabled=True,
+        zone_schedule_h=sched_h,
+    )
+    bounds = build_comfort_bounds(ctx)
+    # Step 0 for zone 0 is within 1h of step-down -> tightened upper deadband <= 0.08
+    assert bounds.is_down_1h_h[0][0] is True
+    assert bounds.high_h[0][0] <= 21.5 + 0.08 + 1e-9
+    # Step 2 for zone 0 is Eco after Comfort was seen -> high_h kept at comfort_ref (no false pre-cooling)
+    assert bounds.high_h[2][0] == 21.5
+    # Zone 1 is within sync_ramp_h of step-up -> marked as ramp
+    assert bounds.is_ramp_h[0][1] is True
+
+
+def test_compute_step_ufh_power_and_coast_rollout():
+    ts = datetime(2026, 1, 15, 12, 0, tzinfo=timezone.utc)
+    # Zero AOZ with all valves closed -> strictly 0 W
+    config_zero, obs_zero = _make_two_zone_system(always_on_weight=0.0, nominal_hp_power_w=8000.0)
+    tel_idle = _make_telemetry(ts, outdoor_temp=0.0, compressor_on=False)
+    ctx_zero = _make_ctx(config_zero, obs_zero, tel_idle, t_out_val=0.0)
+    assert compute_step_ufh_power(ctx_zero, [False, False], obs_zero.t_slab, 0) == [0.0, 0.0]
+
+    # Active compressor floor toggles cleanly via include_active_floor
+    config_aoz, obs_aoz = _make_two_zone_system(always_on_weight=2.0, nominal_hp_power_w=10000.0)
+    tel_heat = _make_telemetry(
+        ts, outdoor_temp=12.0, compressor_on=True, hp_status="heating", hp_heat_output_w=10000.0
+    )
+    ctx_heat = _make_ctx(
+        config_aoz,
+        obs_aoz,
+        tel_heat,
+        t_out_val=12.0,
+        current_valves={"living": True, "office": False},
+    )
+    q_with_floor = compute_step_ufh_power(
+        ctx_heat, [True, False], obs_aoz.t_slab, 0, include_active_floor=True
+    )
+    q_no_floor = compute_step_ufh_power(
+        ctx_heat, [True, False], obs_aoz.t_slab, 0, include_active_floor=False
+    )
+    assert q_with_floor[0] > q_no_floor[0] > 0.0
+    assert q_with_floor[1] == 0.0
+    assert sum(q_with_floor) <= config_aoz.tuning.nominal_hp_power_w + 1e-6
+
+    # Coast rollout detects strong solar overheat
+    obs_hot = CoupledThermalObserver(config_zero)
+    obs_hot.t_air = [21.5, 21.0]
+    obs_hot.t_slab = [22.0, 21.5]
+    obs_hot.d_bias = [0.0, 0.0]
+    obs_hot.t_out_slow = 10.0
+    tel_sun = _make_telemetry(ts, outdoor_temp=10.0)
+    ctx_sun = _make_ctx(config_zero, obs_hot, tel_sun, t_out_val=10.0, q_sol_val=1500.0)
+    bounds_sun = build_comfort_bounds(ctx_sun)
+    coast_peaks, coast_oh = run_coast_rollout(ctx_sun, bounds_sun)
+    assert coast_peaks[0] > ctx_sun.cur_ops[0] + 0.5
+    assert coast_oh[0] is True
+
+
+def test_unhealthy_fallback_reasons_and_schedule_phase():
+    ts = datetime(2026, 1, 15, 12, 0, tzinfo=timezone.utc)
+    config, obs = _make_two_zone_system(
+        always_on_weight=0.0,
+        min_safe_flow_weight=3.0,
+        min_safe_flow_mode="always",
+        hard_overheat_c=0.8,
+    )
+    # Zone 0 unhealthy & overheated (> 21.5 + 0.8), Zone 1 healthy and open for safe flow
+    obs.t_air = [22.6, 21.6]
+    obs.t_slab = [22.6, 21.6]
+    obs._last_seen_temp_ts["living"] = 0.0  # stale > 3600s
+    tel = _make_telemetry(ts, outdoor_temp=6.0, living_temp=None, office_temp=21.6)
+    ctx = _make_ctx(
+        config,
+        obs,
+        tel,
+        t_out_val=6.0,
+        current_valves={"living": True, "office": True},
+        now_ts=10_000.0,
+    )
+    bounds = build_comfort_bounds(ctx)
+    final_valves = apply_unhealthy_fallback(ctx, [False, True])
+    assert final_valves == {"living": False, "office": True}
+
+    coast_map = {"living": 22.6, "office": 21.6}
+    reasons = classify_zone_reasons(ctx, bounds, final_valves, coast_map, [True, False])
+    assert reasons["living"] == "sensor_unhealthy_overheat"
+    assert reasons["office"] == "min_safe_flow_hold"
+    assert classify_schedule_phase(ctx, bounds, final_valves) == "off"
+
+    # Verify per-zone schedule phase labels ("mixed" and "pv_precharge")
+    sched_mixed = [
+        [
+            ZoneScheduleStep(mode="comfort", target_c=21.5),
+            ZoneScheduleStep(mode="eco", target_c=20.0),
+        ]
+        for _ in range(16)
+    ]
+    obs.t_air = [21.0, 21.0]
+    obs.t_slab = [21.2, 21.2]
+    obs._last_seen_temp_ts["living"] = 10_000.0
+    tel_ok = _make_telemetry(ts, outdoor_temp=6.0, living_temp=21.0, office_temp=21.0)
+    ctx_mixed = _make_ctx(
+        config,
+        obs,
+        tel_ok,
+        schedule_enabled=True,
+        zone_schedule_h=sched_mixed,
+    )
+    bounds_mixed = build_comfort_bounds(ctx_mixed)
+    assert classify_schedule_phase(ctx_mixed, bounds_mixed, {"living": True, "office": False}) == "mixed"
+
+    ctx_pv = _make_ctx(
+        config,
+        obs,
+        tel_ok,
+        schedule_enabled=True,
+        zone_schedule_h=sched_mixed,
+        pv_surplus=[2200.0] * 16,
+    )
+    bounds_pv = build_comfort_bounds(ctx_pv)
+    assert classify_schedule_phase(ctx_pv, bounds_pv, {"living": True, "office": False}) == "pv_precharge"
