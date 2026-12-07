@@ -21,6 +21,12 @@
         "solar_control": "Solar-Control Glazing (SHGC ~0.35)",
         "custom": "Custom SHGC"
       }
+    },
+    "min_safe_flow_mode": {
+      "options": {
+        "always": "Always maintain minimum flow (even when idle)",
+        "when_active": "Enforce only when a valve opens or HP is active (requires bypass/buffer/demand relay)"
+      }
     }
   },
   "config": {
@@ -40,9 +46,21 @@
           "nominal_hp_power_w": "Nominal Heat Pump Output (W)"
         },
         "data_description": {
-          "always_on_weight": "Total hydraulic weight of unvalved loops (e.g., bathrooms, hallways, towel warmers)."
+          "always_on_weight": "Total hydraulic weight of unvalved always-open loops (e.g., bathrooms, hallways). Set to 0 only if you have no always-open loops (NOT recommended with Normally Closed valves unless backed by a mechanical bypass or buffer)."
         },
         "sections": {
+          "min_flow_safety": {
+            "name": "Minimum Flow Safety (For Systems Without Enough Always-Open Loops)",
+            "description": "Software floor on total guaranteed open flow (AOZ + controlled zones). Does not replace physical safeguards (unvalved loops, Normally Open bypass loops, mechanical bypass valve, or parallel buffer).",
+            "data": {
+              "min_safe_flow_weight": "Hard Minimum Safe Flow Weight",
+              "min_safe_flow_mode": "Minimum Safe Flow Enforcement Mode"
+            },
+            "data_description": {
+              "min_safe_flow_weight": "Total guaranteed flow weight (AOZ + controlled) below which the controller will not drop. Set 0 when always-open loops or a parallel buffer already guarantee safe flow.",
+              "min_safe_flow_mode": "Use 'Always' for direct-to-manifold heat pumps that perform autonomous pump kicks; use 'When active' only if closing all valves while idle is physically safe."
+            }
+          },
           "optional_hp_sensors": {
             "name": "Optional Heat Pump Sensors",
             "data": {
@@ -124,7 +142,8 @@
     "error": {
       "invalid_dhw_window": "Post-DHW start delay must be strictly less than window end time.",
       "invalid_azimuth_range": "Unobstructed azimuth min must be strictly less than azimuth max.",
-      "same_coupling_zones": "Zone A and Zone B must be different rooms."
+      "same_coupling_zones": "Zone A and Zone B must be different rooms.",
+      "missing_state_entities": "Select at least one switch, binary sensor, or climate entity that indicates when this zone is open."
     },
     "step": {
       "init": {
@@ -186,9 +205,10 @@
       "manage_zones": {
         "title": "Manage Zones",
         "menu_options": {
-          "zone_add": "Add Zone",
-          "zone_edit": "Edit Zone",
-          "zone_remove": "Remove Zone",
+          "zone_add": "Add Controlled Zone",
+          "zone_edit": "Edit Controlled Zone",
+          "zone_remove": "Remove Controlled Zone",
+          "manage_uncontrolled_zones": "Manage Uncontrolled Zones",
           "init": "Back"
         }
       },
@@ -288,6 +308,56 @@
         "title": "Remove Zone",
         "data": {
           "target_id": "Zone"
+        }
+      },
+      "manage_uncontrolled_zones": {
+        "title": "Manage Uncontrolled Zones",
+        "description": "Track loops controlled externally (e.g., separate wall thermostat or TRV) so hydraulic power sharing and soft flow batching remain accurate. Uncontrolled zones are never actuated by MPC and never counted toward hard minimum safe flow.",
+        "menu_options": {
+          "uncontrolled_zone_add": "Add Uncontrolled Zone",
+          "uncontrolled_zone_edit": "Edit Uncontrolled Zone",
+          "uncontrolled_zone_remove": "Remove Uncontrolled Zone",
+          "manage_zones": "Back"
+        }
+      },
+      "uncontrolled_zone_add": {
+        "title": "Add Uncontrolled Zone",
+        "data": {
+          "name": "Zone Name",
+          "state_entities": "Valve / Thermostat State Entities",
+          "hydraulic_weight": "Hydraulic Loop Weight",
+          "normally_closed": "Normally Closed Actuators (ON = Open)"
+        },
+        "data_description": {
+          "state_entities": "One or more switch, binary_sensor, or climate entities showing when this zone's loops are open (climate entities check hvac_action).",
+          "hydraulic_weight": "Relative loop flow weight on the same scale as controlled zones and Always-On weight.",
+          "normally_closed": "Applies to switch and binary_sensor entities (ignored for climate entities)."
+        }
+      },
+      "uncontrolled_zone_edit": {
+        "title": "Select Uncontrolled Zone to Edit",
+        "data": {
+          "target_id": "Uncontrolled Zone"
+        }
+      },
+      "uncontrolled_zone_edit_form": {
+        "title": "Edit Uncontrolled Zone",
+        "data": {
+          "name": "Zone Name",
+          "state_entities": "Valve / Thermostat State Entities",
+          "hydraulic_weight": "Hydraulic Loop Weight",
+          "normally_closed": "Normally Closed Actuators (ON = Open)"
+        },
+        "data_description": {
+          "state_entities": "One or more switch, binary_sensor, or climate entities showing when this zone's loops are open (climate entities check hvac_action).",
+          "hydraulic_weight": "Relative loop flow weight on the same scale as controlled zones and Always-On weight.",
+          "normally_closed": "Applies to switch and binary_sensor entities (ignored for climate entities)."
+        }
+      },
+      "uncontrolled_zone_remove": {
+        "title": "Remove Uncontrolled Zone",
+        "data": {
+          "target_id": "Uncontrolled Zone"
         }
       },
       "manage_windows": {
@@ -529,8 +599,16 @@
         "data": {
           "always_on_weight": "Always-On Loops Hydraulic Weight",
           "nominal_hp_power_w": "Nominal Heat Pump Output (W)",
-          "min_active_flow_weight": "Minimum Active Controlled Flow Weight",
+          "min_safe_flow_weight": "Hard Minimum Safe Flow Weight",
+          "min_safe_flow_mode": "Minimum Safe Flow Enforcement Mode",
+          "min_active_flow_weight": "Soft Minimum Active Flow Weight (Small-Zone Batching)",
           "min_dwell_minutes": "Minimum Valve Dwell Time (minutes)"
+        },
+        "data_description": {
+          "always_on_weight": "Weight of unvalved always-open loops (0 = no always-open loops; not recommended with NC actuators without physical bypass/buffer).",
+          "min_safe_flow_weight": "Hard floor on guaranteed flow (AOZ + controlled). Set 0 when always-open loops or a parallel buffer guarantee pump flow.",
+          "min_safe_flow_mode": "'Always' keeps flow >= floor even when idle; 'When active' allows all valves closed while idle (requires bypass/buffer/demand relay).",
+          "min_active_flow_weight": "Soft batching threshold on active non-AOZ flow (controlled + open uncontrolled) to discourage solo small-zone heating unless significantly cold."
         },
         "sections": {
           "hp_curve_control": {

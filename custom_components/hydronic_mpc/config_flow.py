@@ -46,15 +46,19 @@ from .const import (
     CONF_SCHEDULE_ENTITY,
     CONF_SOLAR_IRRADIANCE_ENTITY,
     CONF_TUNING,
+    CONF_UNCONTROLLED_ZONES,
     CONF_WEATHER_ENTITY,
     CONF_WINDOWS,
     CONF_ZONES,
     DEFAULT_ALWAYS_ON_WEIGHT,
     DEFAULT_HUB_NAME,
+    DEFAULT_MIN_SAFE_FLOW,
     DEFAULT_NOMINAL_HP_POWER_W,
     DOMAIN,
     FLOOR_TYPES,
     LEGACY_PRESET_AREA_M2,
+    MIN_SAFE_FLOW_ALWAYS,
+    MIN_SAFE_FLOW_MODES,
     compute_zone_thermal_params,
 )
 from .engine.models import TuningConfig
@@ -305,7 +309,7 @@ class HydronicMPCConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             self._hub_data = _flatten_sections(
                 user_input,
-                ("optional_hp_sensors", "weather_overrides", "hp_curve_control"),
+                ("min_flow_safety", "optional_hp_sensors", "weather_overrides", "hp_curve_control"),
             )
             return await self.async_step_add_zone()
 
@@ -330,10 +334,27 @@ class HydronicMPCConfigFlow(ConfigFlow, domain=DOMAIN):
                 EntitySelectorConfig(domain="sensor")
             ),
             vol.Required("always_on_weight", default=DEFAULT_ALWAYS_ON_WEIGHT): NumberSelector(
-                NumberSelectorConfig(min=0.5, max=30.0, step=0.5, mode=NumberSelectorMode.BOX)
+                NumberSelectorConfig(min=0.0, max=30.0, step=0.5, mode=NumberSelectorMode.BOX)
             ),
             vol.Required("nominal_hp_power_w", default=DEFAULT_NOMINAL_HP_POWER_W): NumberSelector(
                 NumberSelectorConfig(min=2000.0, max=30000.0, step=100.0, mode=NumberSelectorMode.BOX)
+            ),
+            vol.Required("min_flow_safety"): section(
+                vol.Schema(
+                    {
+                        vol.Required("min_safe_flow_weight", default=DEFAULT_MIN_SAFE_FLOW): NumberSelector(
+                            NumberSelectorConfig(min=0.0, max=30.0, step=0.5, mode=NumberSelectorMode.BOX)
+                        ),
+                        vol.Required("min_safe_flow_mode", default=MIN_SAFE_FLOW_ALWAYS): SelectSelector(
+                            SelectSelectorConfig(
+                                options=MIN_SAFE_FLOW_MODES,
+                                mode=SelectSelectorMode.DROPDOWN,
+                                translation_key="min_safe_flow_mode",
+                            )
+                        ),
+                    }
+                ),
+                {"collapsed": True},
             ),
         }
         schema_dict.update(_hub_entity_sections({}))
@@ -349,12 +370,19 @@ class HydronicMPCConfigFlow(ConfigFlow, domain=DOMAIN):
 
             data = dict(self._hub_data)
             data[CONF_ZONES] = self._zones
+            data[CONF_UNCONTROLLED_ZONES] = []
             data[CONF_WINDOWS] = []
             data[CONF_GAINS] = []
             data[CONF_COUPLINGS] = []
             data[CONF_TUNING] = TuningConfig(
                 always_on_weight=float(self._hub_data.get("always_on_weight", DEFAULT_ALWAYS_ON_WEIGHT)),
                 nominal_hp_power_w=float(self._hub_data.get("nominal_hp_power_w", DEFAULT_NOMINAL_HP_POWER_W)),
+                min_safe_flow_weight=float(
+                    self._hub_data.get("min_safe_flow_weight", DEFAULT_MIN_SAFE_FLOW)
+                ),
+                min_safe_flow_mode=str(
+                    self._hub_data.get("min_safe_flow_mode", MIN_SAFE_FLOW_ALWAYS)
+                ),
             ).to_dict()
             return self.async_create_entry(
                 title=self._hub_data.get(CONF_HUB_NAME, DEFAULT_HUB_NAME),
@@ -382,6 +410,12 @@ class HydronicMPCOptionsFlow(OptionsFlow):
             CONF_HUB: copy.deepcopy(self.config_entry.options.get(CONF_HUB, {})),
             CONF_ZONES: copy.deepcopy(
                 self.config_entry.options.get(CONF_ZONES, self.config_entry.data.get(CONF_ZONES, []))
+            ),
+            CONF_UNCONTROLLED_ZONES: copy.deepcopy(
+                self.config_entry.options.get(
+                    CONF_UNCONTROLLED_ZONES,
+                    self.config_entry.data.get(CONF_UNCONTROLLED_ZONES, []),
+                )
             ),
             CONF_WINDOWS: copy.deepcopy(
                 self.config_entry.options.get(CONF_WINDOWS, self.config_entry.data.get(CONF_WINDOWS, []))
@@ -512,7 +546,13 @@ class HydronicMPCOptionsFlow(OptionsFlow):
     async def async_step_manage_zones(self, user_input: dict[str, Any] | None = None) -> Any:
         return self.async_show_menu(
             step_id="manage_zones",
-            menu_options=["zone_add", "zone_edit", "zone_remove", "init"],
+            menu_options=[
+                "zone_add",
+                "zone_edit",
+                "zone_remove",
+                "manage_uncontrolled_zones",
+                "init",
+            ],
         )
 
     async def async_step_zone_add(self, user_input: dict[str, Any] | None = None) -> Any:
@@ -577,6 +617,151 @@ class HydronicMPCOptionsFlow(OptionsFlow):
             }
         )
         return self.async_show_form(step_id="zone_remove", data_schema=schema)
+
+    # ---------------- UNCONTROLLED ZONES ----------------
+    def _uncontrolled_zone_schema(self, d: dict[str, Any] | None = None) -> vol.Schema:
+        d = d or {}
+        return vol.Schema(
+            {
+                vol.Required("name", default=d.get("name", "")): TextSelector(),
+                vol.Required(
+                    "state_entities", default=list(d.get("state_entities", []))
+                ): EntitySelector(
+                    EntitySelectorConfig(
+                        domain=["switch", "binary_sensor", "climate"],
+                        multiple=True,
+                    )
+                ),
+                vol.Required(
+                    "hydraulic_weight", default=float(d.get("hydraulic_weight", 2.0))
+                ): NumberSelector(
+                    NumberSelectorConfig(min=0.1, max=20.0, step=0.1, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required(
+                    "normally_closed", default=bool(d.get("normally_closed", True))
+                ): BooleanSelector(),
+            }
+        )
+
+    def _uncontrolled_zone_payload(
+        self, uz_id: str, user_input: dict[str, Any]
+    ) -> dict[str, Any]:
+        return {
+            "id": uz_id,
+            "name": str(user_input["name"]),
+            "state_entities": [str(e) for e in (user_input.get("state_entities") or []) if str(e).strip()],
+            "hydraulic_weight": float(user_input["hydraulic_weight"]),
+            "normally_closed": bool(user_input.get("normally_closed", True)),
+        }
+
+    async def async_step_manage_uncontrolled_zones(
+        self, user_input: dict[str, Any] | None = None
+    ) -> Any:
+        return self.async_show_menu(
+            step_id="manage_uncontrolled_zones",
+            menu_options=[
+                "uncontrolled_zone_add",
+                "uncontrolled_zone_edit",
+                "uncontrolled_zone_remove",
+                "manage_zones",
+            ],
+        )
+
+    async def async_step_uncontrolled_zone_add(
+        self, user_input: dict[str, Any] | None = None
+    ) -> Any:
+        draft = self._get_draft()
+        if user_input is not None:
+            entities = [str(e) for e in (user_input.get("state_entities") or []) if str(e).strip()]
+            if not entities:
+                return self.async_show_form(
+                    step_id="uncontrolled_zone_add",
+                    data_schema=self._uncontrolled_zone_schema(user_input),
+                    errors={"base": "missing_state_entities"},
+                )
+            existing_ids = {u["id"] for u in draft[CONF_UNCONTROLLED_ZONES]}
+            uz_id = _unique_id(user_input["name"], existing_ids)
+            draft[CONF_UNCONTROLLED_ZONES].append(
+                self._uncontrolled_zone_payload(uz_id, user_input)
+            )
+            return await self.async_step_manage_uncontrolled_zones()
+        return self.async_show_form(
+            step_id="uncontrolled_zone_add",
+            data_schema=self._uncontrolled_zone_schema(),
+        )
+
+    async def async_step_uncontrolled_zone_edit(
+        self, user_input: dict[str, Any] | None = None
+    ) -> Any:
+        draft = self._get_draft()
+        uzones = draft[CONF_UNCONTROLLED_ZONES]
+        if not uzones:
+            return await self.async_step_manage_uncontrolled_zones()
+        if user_input is not None:
+            self._selected_id = user_input["target_id"]
+            return await self.async_step_uncontrolled_zone_edit_form()
+        schema = vol.Schema(
+            {
+                vol.Required("target_id"): SelectSelector(
+                    SelectSelectorConfig(
+                        options=self._zone_options(uzones),
+                        mode=SelectSelectorMode.DROPDOWN,
+                    )
+                )
+            }
+        )
+        return self.async_show_form(step_id="uncontrolled_zone_edit", data_schema=schema)
+
+    async def async_step_uncontrolled_zone_edit_form(
+        self, user_input: dict[str, Any] | None = None
+    ) -> Any:
+        draft = self._get_draft()
+        idx = next(
+            (i for i, u in enumerate(draft[CONF_UNCONTROLLED_ZONES]) if u["id"] == self._selected_id),
+            None,
+        )
+        if idx is None:
+            return await self.async_step_manage_uncontrolled_zones()
+        cur = draft[CONF_UNCONTROLLED_ZONES][idx]
+        if user_input is not None:
+            entities = [str(e) for e in (user_input.get("state_entities") or []) if str(e).strip()]
+            if not entities:
+                return self.async_show_form(
+                    step_id="uncontrolled_zone_edit_form",
+                    data_schema=self._uncontrolled_zone_schema(user_input),
+                    errors={"base": "missing_state_entities"},
+                )
+            draft[CONF_UNCONTROLLED_ZONES][idx] = self._uncontrolled_zone_payload(
+                cur["id"], user_input
+            )
+            return await self.async_step_manage_uncontrolled_zones()
+        return self.async_show_form(
+            step_id="uncontrolled_zone_edit_form",
+            data_schema=self._uncontrolled_zone_schema(cur),
+        )
+
+    async def async_step_uncontrolled_zone_remove(
+        self, user_input: dict[str, Any] | None = None
+    ) -> Any:
+        draft = self._get_draft()
+        uzones = draft[CONF_UNCONTROLLED_ZONES]
+        if not uzones:
+            return await self.async_step_manage_uncontrolled_zones()
+        if user_input is not None:
+            rid = user_input["target_id"]
+            draft[CONF_UNCONTROLLED_ZONES] = [u for u in uzones if u["id"] != rid]
+            return await self.async_step_manage_uncontrolled_zones()
+        schema = vol.Schema(
+            {
+                vol.Required("target_id"): SelectSelector(
+                    SelectSelectorConfig(
+                        options=self._zone_options(uzones),
+                        mode=SelectSelectorMode.DROPDOWN,
+                    )
+                )
+            }
+        )
+        return self.async_show_form(step_id="uncontrolled_zone_remove", data_schema=schema)
 
     # ---------------- WINDOWS ----------------
     def _window_schema(
@@ -1166,10 +1351,20 @@ class HydronicMPCOptionsFlow(OptionsFlow):
     ) -> vol.Schema:
         fields: dict[Any, Any] = {
             vol.Required("always_on_weight", default=t["always_on_weight"]): NumberSelector(
-                NumberSelectorConfig(min=0.5, max=30.0, step=0.5, mode=NumberSelectorMode.BOX)
+                NumberSelectorConfig(min=0.0, max=30.0, step=0.5, mode=NumberSelectorMode.BOX)
             ),
             vol.Required("nominal_hp_power_w", default=t["nominal_hp_power_w"]): NumberSelector(
                 NumberSelectorConfig(min=2000, max=30000, step=100, mode=NumberSelectorMode.BOX)
+            ),
+            vol.Required("min_safe_flow_weight", default=t["min_safe_flow_weight"]): NumberSelector(
+                NumberSelectorConfig(min=0.0, max=30.0, step=0.5, mode=NumberSelectorMode.BOX)
+            ),
+            vol.Required("min_safe_flow_mode", default=t["min_safe_flow_mode"]): SelectSelector(
+                SelectSelectorConfig(
+                    options=MIN_SAFE_FLOW_MODES,
+                    mode=SelectSelectorMode.DROPDOWN,
+                    translation_key="min_safe_flow_mode",
+                )
             ),
             vol.Required("min_active_flow_weight", default=t["min_active_flow_weight"]): NumberSelector(
                 NumberSelectorConfig(min=0.0, max=20.0, step=0.5, mode=NumberSelectorMode.BOX)
