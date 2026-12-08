@@ -143,7 +143,7 @@
             },
             "data_description": {
               "schedule_entity": "Optional HA Schedule helper (e.g., schedule.office). Leave empty to follow Scheduler Card or hub default.",
-              "adaptive_cold_setback": "Shrinks Eco drop during freezing weather for faster recovery. Turn off for bedrooms that should always cool fully to Eco."
+              "adaptive_cold_setback": "Shrinks Eco drop in cold weather (below 5 °C) for faster recovery. Turn off for bedrooms that should always cool fully to Eco."
             }
           }
         }
@@ -263,7 +263,7 @@
             },
             "data_description": {
               "schedule_entity": "Optional HA Schedule helper (e.g., schedule.office). Leave empty to follow Scheduler Card or hub default.",
-              "adaptive_cold_setback": "Shrinks Eco drop during freezing weather for faster recovery. Turn off for bedrooms that should always cool fully to Eco."
+              "adaptive_cold_setback": "Shrinks Eco drop in cold weather (below 5 °C) for faster recovery. Turn off for bedrooms that should always cool fully to Eco."
             }
           }
         }
@@ -312,7 +312,7 @@
             },
             "data_description": {
               "schedule_entity": "Optional HA Schedule helper (e.g., schedule.office). Leave empty to follow Scheduler Card or hub default.",
-              "adaptive_cold_setback": "Shrinks Eco drop during freezing weather for faster recovery. Turn off for bedrooms that should always cool fully to Eco."
+              "adaptive_cold_setback": "Shrinks Eco drop in cold weather (below 5 °C) for faster recovery. Turn off for bedrooms that should always cool fully to Eco."
             }
           }
         }

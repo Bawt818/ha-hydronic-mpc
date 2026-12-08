@@ -180,7 +180,7 @@ def test_build_comfort_bounds_adaptive_cold_setback_and_pv_precharge():
     ts = datetime(2026, 1, 15, 2, 0, tzinfo=timezone.utc)
     config, obs = _make_two_zone_system(deadband_c=0.15, pv_hp_elec_power_w=2000.0)
 
-    # Very cold night (-8°C): adaptive cold setback scales setback down to 30%
+    # Very cold night (-5°C or below): adaptive cold setback scales setback down to 25%
     tel_cold = _make_telemetry(ts, outdoor_temp=-8.0)
     ctx_cold = _make_ctx(
         config,
@@ -192,7 +192,13 @@ def test_build_comfort_bounds_adaptive_cold_setback_and_pv_precharge():
         adaptive_cold_setback=True,
     )
     b_cold = build_comfort_bounds(ctx_cold)
-    assert abs(b_cold.eff_setback_h[0][0] - 0.30) < 1e-6
+    assert abs(b_cold.eff_setback_h[0][0] - 0.25) < 1e-6
+
+    # Floor check: small setback (0.3°C) at -5°C -> max(0.25 * 0.3, 0.1) = 0.1°C
+    config.zones[0].night_setback_c = 0.3
+    b_floor = build_comfort_bounds(ctx_cold)
+    assert abs(b_floor.eff_setback_h[0][0] - 0.10) < 1e-6
+    config.zones[0].night_setback_c = 1.0
     assert b_cold.is_eco_hold_h[0][0] is True
     assert b_cold.is_mode_eco_h[0][0] is True
 

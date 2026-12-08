@@ -81,7 +81,7 @@ Add, edit, or remove controlled UFH zones, or open **Manage Uncontrolled Zones**
 | **Zone Schedule Override** | `schedule_entity` | *(none)* | Optional HA `schedule.*` helper for this room. Leave empty to use auto-discovered HACS Scheduler Card or the hub default schedule. |
 | **Cooling Priority Offset (°C)** | `cooling_priority_offset_c` | `0.0` | Biases passive cooling priority toward or away from this zone. |
 | **Max PV Pre-Charge Overheat (°C)** | `pv_precharge_max_c` | `0.35` | Maximum °C above Comfort target allowed when storing daytime PV surplus in this room's slab (`0.0` disables PV pre-charging for this room). |
-| **Reduce Eco Setback in Cold Weather** | `adaptive_cold_setback` | `true` | Shrinks Eco setback during freezing outdoor temperatures for faster recovery. Turn **off** for bedrooms that should always cool fully to Eco. |
+| **Reduce Eco Setback in Cold Weather** | `adaptive_cold_setback` | `true` | Shrinks Eco setback linearly from `+5 °C` to `-5 °C` (down to `max(25% × setback, 0.1 °C)`) for faster recovery. Turn **off** for bedrooms that should always cool fully to Eco. |
 
 ### Manage Uncontrolled Zones *(Optional)*
 

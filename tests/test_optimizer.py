@@ -631,6 +631,7 @@ def test_night_setback_coasts_after_2330_and_avoids_pre_2330_overheat():
         season_mode="heating",
         schedule_enabled=True,
         local_tz_name="Europe/Warsaw",
+            adaptive_cold_setback=False,
     )
     assert dec_pre.schedule_phase == "evening"
     assert dec_pre.recommended_valves["living"] is False
@@ -664,6 +665,7 @@ def test_night_setback_coasts_after_2330_and_avoids_pre_2330_overheat():
         season_mode="heating",
         schedule_enabled=True,
         local_tz_name="Europe/Warsaw",
+            adaptive_cold_setback=False,
     )
     assert dec_cool_ev.recommended_valves["living"] is True
     assert dec_cool_ev.recommended_valves["pola"] is True
@@ -698,6 +700,7 @@ def test_night_setback_coasts_after_2330_and_avoids_pre_2330_overheat():
         season_mode="heating",
         schedule_enabled=True,
         local_tz_name="Europe/Warsaw",
+            adaptive_cold_setback=False,
     )
     assert dec_coast.schedule_phase == "night"
     assert dec_coast.recommended_valves["living"] is False
@@ -733,6 +736,7 @@ def test_night_setback_coasts_after_2330_and_avoids_pre_2330_overheat():
         season_mode="heating",
         schedule_enabled=True,
         local_tz_name="Europe/Warsaw",
+            adaptive_cold_setback=False,
     )
     assert dec_floor.recommended_valves["living"] is True
     assert dec_floor.recommended_valves["pola"] is True
@@ -831,6 +835,7 @@ def test_daytime_cloudy_defers_while_pv_surplus_precharges_within_cap():
         season_mode="heating",
         schedule_enabled=True,
         local_tz_name="Europe/Warsaw",
+            adaptive_cold_setback=False,
     )
     assert dec_cloudy.schedule_phase == "day"
     assert dec_cloudy.recommended_valves["living"] is False
@@ -864,6 +869,7 @@ def test_daytime_cloudy_defers_while_pv_surplus_precharges_within_cap():
         season_mode="heating",
         schedule_enabled=True,
         local_tz_name="Europe/Warsaw",
+            adaptive_cold_setback=False,
     )
     assert dec_pv.schedule_phase == "day_pv_precharge"
     assert dec_pv.recommended_valves["living"] is True
@@ -899,6 +905,7 @@ def test_daytime_cloudy_defers_while_pv_surplus_precharges_within_cap():
         season_mode="heating",
         schedule_enabled=True,
         local_tz_name="Europe/Warsaw",
+            adaptive_cold_setback=False,
     )
     assert dec_cap.recommended_valves["living"] is False
     assert dec_cap.recommended_valves["pola"] is False
@@ -931,6 +938,7 @@ def test_daytime_cloudy_defers_while_pv_surplus_precharges_within_cap():
         season_mode="heating",
         schedule_enabled=True,
         local_tz_name="Europe/Warsaw",
+            adaptive_cold_setback=False,
     )
     assert dec_aft.recommended_valves["living"] is True
     assert dec_aft.recommended_valves["pola"] is True
@@ -1838,6 +1846,7 @@ def test_night_coast_down_closes_open_setback_zones_above_floor():
         season_mode="heating",
         schedule_enabled=True,
         local_tz_name="Europe/Warsaw",
+            adaptive_cold_setback=False,
     )
     assert dec_coast.schedule_phase == "night"
     assert dec_coast.recommended_valves["pola"] is False
@@ -1871,6 +1880,7 @@ def test_night_coast_down_closes_open_setback_zones_above_floor():
         season_mode="heating",
         schedule_enabled=True,
         local_tz_name="Europe/Warsaw",
+            adaptive_cold_setback=False,
     )
     assert dec_hold_floor.recommended_valves["pola"] is True
 
@@ -2225,6 +2235,7 @@ def test_night_setback_behaves_as_true_setpoint_not_deadband_expansion():
         season_mode="heating",
         schedule_enabled=True,
         local_tz_name="Europe/Warsaw",
+            adaptive_cold_setback=False,
     )
     assert dec_open.schedule_phase == "night"
     assert dec_open.recommended_valves["kuba"] is True
@@ -2263,6 +2274,7 @@ def test_night_setback_behaves_as_true_setpoint_not_deadband_expansion():
         season_mode="heating",
         schedule_enabled=True,
         local_tz_name="Europe/Warsaw",
+            adaptive_cold_setback=False,
     )
     assert dec_done.recommended_valves["kuba"] is False
 
@@ -2504,13 +2516,13 @@ def test_cold_weather_setback_scaling_and_synchronized_ramp_lead():
             local_tz_name="Europe/Warsaw",
         )
 
-    # 1) Cold-weather setback scaling (cloudy): 100% at +4 C, ~51% at -5 C, 30% at -10 C
-    dec_mild = _eff_low(4.0)
-    dec_mid = _eff_low(-5.0)
+    # 1) Cold-weather setback scaling (cloudy): 100% at >= +5 C, 62.5% at 0 C, 25% at <= -5 C
+    dec_mild = _eff_low(6.0)
+    dec_mid = _eff_low(0.0)
     dec_arctic = _eff_low(-10.0)
     assert abs(dec_mild.effective_lower_target_c["pola"] - (21.7 - 0.5)) < 0.02
-    assert abs(dec_mid.effective_lower_target_c["pola"] - (21.7 - 0.5 * 0.51)) < 0.03
-    assert abs(dec_arctic.effective_lower_target_c["pola"] - (21.7 - 0.5 * 0.30)) < 0.02
+    assert abs(dec_mid.effective_lower_target_c["pola"] - (21.7 - 0.5 * 0.625)) < 0.03
+    assert abs(dec_arctic.effective_lower_target_c["pola"] - (21.7 - 0.5 * 0.25)) < 0.02
 
     # Morning solar forgiveness restores full setback headroom even in sub-zero weather
     t_pre_dawn = datetime(2026, 6, 21, 1, 0, tzinfo=timezone.utc)  # 03:00 CEST before bright 06:00-09:00 sun
@@ -2884,6 +2896,7 @@ def test_night_predictive_shutoff_and_daytime_deferral_upper_cap():
         season_mode="heating",
         schedule_enabled=True,
         local_tz_name="Europe/Warsaw",
+            adaptive_cold_setback=False,
     )
     assert dec_night.recommended_valves["pola"] is False
 
@@ -2917,6 +2930,7 @@ def test_night_predictive_shutoff_and_daytime_deferral_upper_cap():
         season_mode="heating",
         schedule_enabled=True,
         local_tz_name="Europe/Warsaw",
+            adaptive_cold_setback=False,
     )
     assert dec_day.effective_upper_target_c["pola"] <= 21.20
 
@@ -3502,6 +3516,7 @@ def test_min_flow_blocked_not_reported_when_another_zone_open():
         season_mode="heating",
         schedule_enabled=True,
         local_tz_name="Europe/Warsaw",
+            adaptive_cold_setback=False,
     )
     assert dec.recommended_valves["pola"] is True
     assert dec.recommended_valves["office"] is False

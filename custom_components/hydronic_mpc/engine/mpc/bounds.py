@@ -311,7 +311,7 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
 
     t_out_mean = sum(ctx.t_out_h) / max(1, len(ctx.t_out_h))
     cold_setback_scale = (
-        clamp(0.30 + 0.70 * ((t_out_mean + 8.0) / 10.0), 0.30, 1.0)
+        clamp(0.25 + 0.75 * ((t_out_mean + 5.0) / 10.0), 0.25, 1.0)
         if ctx.adaptive_cold_setback
         else 1.0
     )
@@ -474,7 +474,11 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
                         if use_adaptive_i
                         else 1.0
                     )
-                    eff_sb = raw_sb * setback_scale
+                    eff_sb = (
+                        min(raw_sb, max(raw_sb * setback_scale, 0.1))
+                        if (use_adaptive_i and raw_sb > 0.0)
+                        else raw_sb
+                    )
                     eco_target = comfort_ref - eff_sb
                     low_val = eco_target - forgive
                     if pv_cov_h[k] > 0.25 and z.pv_precharge_max_c > 0.0:
@@ -513,7 +517,11 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
                     if use_adaptive_i
                     else 1.0
                 )
-                eff_sb = z.night_setback_c * setback_scale
+                eff_sb = (
+                    min(z.night_setback_c, max(z.night_setback_c * setback_scale, 0.1))
+                    if (use_adaptive_i and z.night_setback_c > 0.0)
+                    else z.night_setback_c
+                )
                 night_target = z.target_heat_c - eff_sb
                 if phase_h[k] == "evening":
                     saw_comfort[i] = True

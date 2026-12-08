@@ -69,7 +69,7 @@ Because the optimizer reads the schedule across the full 8-hour horizon:
 
 Deep Eco setbacks work great in mild weather (+5 to +15 °C), but during freezing cold snaps a concrete slab that cools by 2 °C can take many hours to recover.
 
-- **Hub Switch:** **Adaptive Cold-Weather Setback** (`switch.<hub>_adaptive_cold_setback`) scales down the effective Eco drop as outdoor temperature drops below freezing, keeping slabs responsive.
+- **Hub Switch:** **Adaptive Cold-Weather Setback** (`switch.<hub>_adaptive_cold_setback`) linearly scales down the effective Eco drop as the horizon mean outdoor temperature falls from `+5 °C` (100% of setback) to `-5 °C` (25% of setback, with a minimum floor of `max(25% × setback, 0.1 °C)`), keeping slabs responsive.
 - **Per-Zone Opt-Out:** Under **Manage Zones → Edit Zone → Schedule, Cooling & PV**, uncheck **Reduce Eco Setback in Cold Weather** (`adaptive_cold_setback`) for rooms such as bedrooms that you always want to cool fully to their Eco target even in deep winter.
 
 ---
