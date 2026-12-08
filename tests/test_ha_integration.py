@@ -20,8 +20,17 @@ def test_json_manifests_and_syntax():
     assert manifest["requirements"] == []
     assert manifest["config_flow"] is True
 
-    strings = json.loads((COMP_DIR / "strings.json").read_text())
-    en = json.loads((COMP_DIR / "translations" / "en.json").read_text())
+    strings_path = COMP_DIR / "strings.json"
+    en_path = COMP_DIR / "translations" / "en.json"
+    assert not en_path.is_symlink(), "translations/en.json must be a regular file for HACS"
+    strings_text = strings_path.read_text(encoding="utf-8")
+    en_text = en_path.read_text(encoding="utf-8")
+    strings = json.loads(strings_text)
+    en = json.loads(en_text)
+    assert strings_text == en_text, (
+        "translations/en.json is out of sync with strings.json; "
+        "run `python3 tools/sync_translations.py`"
+    )
     assert strings == en
     assert "user" in strings["config"]["step"]
     assert "add_zone" in strings["config"]["step"]
