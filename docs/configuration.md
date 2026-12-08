@@ -45,7 +45,7 @@ Core telemetry for the heat pump, outdoor weather, and optional curve control.
 
 | Field | Key | Description |
 | :--- | :--- | :--- |
-| **Heat Pump Curve / Target Offset Entity** | `luxtronik_correction_entity` | Writable `number.*` entity for parallel heating-curve shift in Kelvin (e.g., Luxtronik return-temp offset or generic HP offset). Only written when **Shadow Mode** is OFF **and** **Allow Bounded Heat Pump Curve Nudge** is ON. |
+| **Heat Pump Curve / Target Offset Entity** | `hp_offset_entity` | Writable `number.*` entity for parallel heating-curve shift in Kelvin (e.g., Luxtronik return-temp offset or generic HP offset). Only written when **Shadow Mode** is OFF **and** **Allow Bounded Heat Pump Curve Control** is ON. |
 
 ---
 
@@ -186,15 +186,20 @@ See [Scheduling & PV Pre-Charging](scheduling-and-pv.md) for full behavioral det
 | **Core Hydraulics** | Minimum Safe Flow Enforcement Mode | `min_safe_flow_mode` | `always` |
 | **Core Hydraulics** | Soft Minimum Active Flow Weight (Small-Zone Batching) | `min_active_flow_weight` | `4.5` |
 | **Core Hydraulics** | Minimum Valve Dwell Time (minutes) | `min_dwell_minutes` | `25` |
-| **HP Curve Control** | Max Curve Writes per 24h | `max_luxtronik_writes_per_day` | `4` |
-| **HP Curve Control** | Curve Write Cooldown (hours) | `luxtronik_cooldown_hours` | `4.0` |
-| **HP Curve Control** | Overheat Suppress Offset (K) | `luxtronik_suppress_offset_k` | `-0.5` |
-| **HP Curve Control** | Underheat / PV Boost Offset (K) | `luxtronik_boost_offset_k` | `0.5` |
-| **Brine Cycle Trim** | Enable Brine-Drop Long-Cycle Curve Trim | `brine_cycle_trim_enabled` | `false` |
-| **Brine Cycle Trim** | Brine Trim Min Cycle Age (minutes) | `brine_trim_min_minutes` | `75` |
-| **Brine Cycle Trim** | Brine Drop Trigger Threshold (K) | `brine_trim_drop_k` | `2.2` |
-| **Brine Cycle Trim** | Brine Trim Curve Offset (K) | `brine_trim_max_offset_k` | `-2.0` |
-| **Brine Cycle Trim** | Post-Stop Hold Duration (minutes) | `brine_trim_hold_minutes` | `60` |
+| **HP Curve Control** | Heat Pump Modulation Type | `hp_modulation_type` | `fixed_speed` |
+| **HP Curve Control** | Target Water Temperature Reference | `hp_target_temp_ref` | `return` |
+| **HP Curve Control** | Max Curve Writes per 24h (0 = unlimited) | `hp_max_writes_per_day` | `4` |
+| **HP Curve Control** | Curve Write Cooldown (hours, 0 = none) | `hp_write_cooldown_hours` | `4.0` |
+| **HP Curve Control** | Overheat Suppress Offset (K) | `hp_suppress_offset_k` | `-0.5` |
+| **HP Curve Control** | Underheat / PV Boost Offset (K) | `hp_boost_offset_k` | `0.5` |
+| **HP Curve Control** | Required Water Temp Headroom Margin (K) | `hp_water_temp_margin_k` | `0.5` |
+| **Fixed-Speed Cycle Shaper** | Enable Rolling-Fatigue Cycle Shaper | `cycle_trim_enabled` | `false` |
+| **Fixed-Speed Cycle Shaper** | Compressor Fatigue Half-Life (minutes) | `cycle_fatigue_half_life_minutes` | `45` |
+| **Fixed-Speed Cycle Shaper** | Soft Mild-Day Split Trigger (minutes) | `cycle_soft_trim_minutes` | `60` |
+| **Fixed-Speed Cycle Shaper** | Soft Split Curve Offset (K) | `cycle_soft_trim_offset_k` | `-2.0` |
+| **Fixed-Speed Cycle Shaper** | Hard Fatigue Trim Trigger (minutes) | `cycle_hard_trim_minutes` | `75` |
+| **Fixed-Speed Cycle Shaper** | Hard Fatigue Trim Offset (K) | `cycle_hard_trim_offset_k` | `-3.0` |
+| **Fixed-Speed Cycle Shaper** | Post-Stop Hold Duration (minutes) | `cycle_trim_hold_minutes` | `60` |
 | **Post-DHW Alignment** | Enable Post-DHW Alignment Bonus | `post_dhw_bonus_enabled` | `false` |
 | **Post-DHW Alignment** | Alignment Window Start Delay (minutes) | `post_dhw_delay_minutes` | `10` |
 | **Post-DHW Alignment** | Alignment Window End (minutes) | `post_dhw_window_end_minutes` | `40` |

@@ -114,7 +114,7 @@ The observer maintains a $3N$-dimensional state vector $[T_{\text{air}, 1..N},\ 
   - `engine/mpc/rollout.py` — closed-loop future valve policy, isolated per-step UFH heat-delivery model (`compute_step_ufh_power`), asymmetric horizon/terminal candidate scoring (`overheat_weight = 4.0` vs `underheat_weight = 1.0`, `deadband_c = 0.15 °C`, soft flow batching, valve dwell locks, mid-cycle stability penalties, cold-cloudy / PV / post-DHW bonuses), and pure 6h diagnostic coasting rollout.
   - `engine/mpc/reasons.py` — unhealthy-sensor fallback, per-zone diagnostic reason classification, and hub schedule-phase summary.
   - `engine/mpc/cooling.py` — passive cooling valve selection with dew-point lock and hard safe-flow padding.
-  - `engine/mpc/hp_control.py` — `required_return_temp_c` estimation and bounded heat-pump curve-offset control (suppress-only on AOZ systems; bounded bidirectional tracking + zero-demand suppression when `always_on_weight == 0`, plus PV boost and brine-drop long-cycle trim) gated by write budgets and cooldowns.
+  - `engine/mpc/hp_control.py` — `required_water_temp_c` estimation (return or flow referenced) and two-layer heat-pump curve-offset control (Layer 1: base curve tracking, 0-AOZ `min_safe_flow_hold` proportional suppression, and decoupled PV boost; Layer 2: fixed-speed rolling-fatigue & mild-day cycle shaper) gated by write budgets and cooldowns.
 
 ---
 

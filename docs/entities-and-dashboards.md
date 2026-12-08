@@ -13,7 +13,7 @@ Hydronic Coupled MPC creates **one central Hub device** and **one Device per con
 | Platform | Entity Name | Default | Purpose |
 | :--- | :--- | :---: | :--- |
 | `switch` | **Shadow Mode (Log Only)** | `ON` | Read-only mode: computes all estimates & valve recommendations without toggling relays or writing to the heat pump. |
-| `switch` | **Allow Bounded Heat Pump Curve Nudge** | `OFF` | Authorizes bounded writes to `luxtronik_correction_entity` (only active when Shadow Mode is OFF). |
+| `switch` | **Allow Bounded Heat Pump Curve Control** | `OFF` | Authorizes bounded writes to `hp_offset_entity` (only active when Shadow Mode is OFF). |
 | `switch` | **Schedule & PV Optimization** | `ON` | Enables schedule lookahead, Eco setbacks, morning solar forgiveness, and daytime PV pre-charging. |
 | `switch` | **Adaptive Cold-Weather Setback** | `ON` | Scales Eco setbacks during cold outdoor weather for zones with `adaptive_cold_setback` enabled. |
 | `select` | **Season Mode** | `auto` | `auto`, `heating`, `cooling`, or `off`. In `auto`, follows `cooling_active_entity` when configured. |
@@ -26,7 +26,7 @@ Hydronic Coupled MPC creates **one central Hub device** and **one Device per con
 | `sensor` | **Active Hydraulic Flow Fraction** | `%` | Fraction of total hydraulic weight (`always_on_weight` + controlled + uncontrolled zones) currently open. Attributes: `always_on_weight`, `open_controlled_weight`, `open_uncontrolled_weight`, `total_hydraulic_weight`, `min_safe_flow_weight`, `min_safe_flow_mode`, `min_safe_flow_active`, `uncontrolled_zones_open`. |
 | `sensor` | **Observer Rolling Prediction MAE** | `°C` | `mae_30m_c`, `mae_1h_c`, `mae_2h_c`, `mae_4h_c`, learned `u_out_scale` per zone, learned `solar_mult` per zone. |
 | `sensor` | **Open-Loop Prediction MAE (`30m`, `1h`, `2h`, `4h`)** | `°C` | `horizon`, `zone_mae_c` (per-zone breakdown at each horizon). |
-| `sensor` | **Required Return Temperature** | `°C` | `brine_in_temp_c`, `brine_drop_k`, `brine_trim_active`, `brine_trim_offset_k`, `hp_target_temp_c`, `recommended_luxtronik_offset_k`, `post_dhw_bonus_active`, `minutes_since_dhw_end`. Reports `unknown` when `always_on_weight == 0` and no controlled or uncontrolled zone demands heat. |
+| `sensor` | **Required Water Temperature** | `°C` | `hp_modulation_type`, `hp_target_temp_ref`, `hp_control_reason`, `hp_target_temp_c`, `hp_offset_k`, `hp_base_offset_k`, `hp_pulse_offset_k`, `recommended_hp_offset_k`, `cycle_fatigue_min`, `cycle_trim_active`, `cycle_trim_offset_k`, `brine_in_temp_c`, `post_dhw_bonus_active`, `minutes_since_dhw_end`. Reports `unknown` when `always_on_weight == 0` and no controlled or uncontrolled zone demands heat. |
 | `sensor` | **Heat Pump Curve Writes Last 24h** | count | Number of curve offset writes performed in the rolling 24-hour budget window. |
 | `sensor` | **Weather Forecast Status** | string | `weather_entity`, `forecast_type`, `forecast_steps`, `current_condition`, `current_cloud_pct`, `cloud_source`, `current_ghi_wm2`, `outdoor_temp_c`, `outdoor_temp_valid`, `last_error`. |
 | `sensor` | **Schedule & PV Status** | string | Current `schedule_phase` (`comfort`, `eco`, `ramp`, `pv_precharge`, `mixed`, `disabled`, etc.), `zone_schedule_sources`, `zone_next_schedule_change`, `pv_power_w`, `grid_export_w`, `pv_surplus_w`, `pv_forecast_peak_w`. |
@@ -119,7 +119,7 @@ cards:
       - entity: sensor.hydronic_coupled_mpc_active_hydraulic_flow_fraction
       - entity: sensor.hydronic_coupled_mpc_weather_forecast_status
       - entity: sensor.hydronic_coupled_mpc_schedule_pv_status
-      - entity: sensor.hydronic_coupled_mpc_required_return_temperature
+      - entity: sensor.hydronic_coupled_mpc_required_water_temperature
       - entity: sensor.hydronic_coupled_mpc_heat_pump_curve_writes_last_24h
       - entity: sensor.hydronic_coupled_mpc_observer_rolling_prediction_mae
       - entity: sensor.hydronic_coupled_mpc_open_loop_prediction_mae_1h
