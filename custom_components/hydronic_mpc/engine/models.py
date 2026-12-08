@@ -237,10 +237,13 @@ class TuningConfig:
     dew_point_guard_enabled: bool = False
     dew_point_margin_c: float = 1.5
     cool_solar_lead_c_per_kw: float = 0.4
-    max_luxtronik_writes_per_day: int = 4
-    luxtronik_cooldown_hours: float = 4.0
-    luxtronik_suppress_offset_k: float = -0.5
-    luxtronik_boost_offset_k: float = 0.5
+    hp_modulation_type: str = "fixed_speed"  # "fixed_speed" | "inverter"
+    hp_target_temp_ref: str = "return"  # "return" | "flow"
+    hp_max_writes_per_day: int = 4
+    hp_write_cooldown_hours: float = 4.0
+    hp_suppress_offset_k: float = -0.5
+    hp_boost_offset_k: float = 0.5
+    hp_water_temp_margin_k: float = 0.5
     evening_start_hour: float = 17.5
     night_start_hour: float = 23.5
     morning_end_hour: float = 9.0
@@ -251,11 +254,13 @@ class TuningConfig:
     pv_self_consumption_bonus: float = 0.22
     rh_comfort_coeff: float = 0.01
     envelope_radiant_coeff: float = 1.0
-    brine_cycle_trim_enabled: bool = False
-    brine_trim_min_minutes: int = 75
-    brine_trim_drop_k: float = 2.2
-    brine_trim_max_offset_k: float = -2.0
-    brine_trim_hold_minutes: int = 60
+    cycle_trim_enabled: bool = False
+    cycle_fatigue_half_life_minutes: int = 45
+    cycle_soft_trim_minutes: int = 60
+    cycle_soft_trim_offset_k: float = -2.0
+    cycle_hard_trim_minutes: int = 75
+    cycle_hard_trim_offset_k: float = -3.0
+    cycle_trim_hold_minutes: int = 60
     post_dhw_bonus_enabled: bool = False
     post_dhw_delay_minutes: int = 10
     post_dhw_window_end_minutes: int = 40
@@ -268,10 +273,25 @@ class TuningConfig:
     def from_dict(cls, data: dict[str, Any] | None) -> TuningConfig:
         if not data:
             return cls()
+        migrated = dict(data)
+        legacy_map = (
+            ("max_luxtronik_writes_per_day", "hp_max_writes_per_day"),
+            ("luxtronik_cooldown_hours", "hp_write_cooldown_hours"),
+            ("luxtronik_suppress_offset_k", "hp_suppress_offset_k"),
+            ("luxtronik_boost_offset_k", "hp_boost_offset_k"),
+            ("brine_cycle_trim_enabled", "cycle_trim_enabled"),
+            ("brine_trim_min_minutes", "cycle_hard_trim_minutes"),
+            ("brine_trim_max_offset_k", "cycle_hard_trim_offset_k"),
+            ("brine_trim_hold_minutes", "cycle_trim_hold_minutes"),
+        )
+        for old_k, new_k in legacy_map:
+            if new_k not in migrated and old_k in migrated:
+                migrated[new_k] = migrated[old_k]
+
         defaults = cls()
         kwargs: dict[str, Any] = {}
         for field_name, default_val in asdict(defaults).items():
-            raw = data.get(field_name, default_val)
+            raw = migrated.get(field_name, default_val)
             if isinstance(default_val, bool):
                 kwargs[field_name] = bool(raw)
             elif isinstance(default_val, int):
@@ -284,6 +304,16 @@ class TuningConfig:
         kwargs["min_safe_flow_weight"] = max(0.0, float(kwargs["min_safe_flow_weight"]))
         if kwargs["min_safe_flow_mode"] not in ("always", "when_active"):
             kwargs["min_safe_flow_mode"] = "always"
+        if kwargs["hp_modulation_type"] not in ("fixed_speed", "inverter"):
+            kwargs["hp_modulation_type"] = "fixed_speed"
+        if kwargs["hp_target_temp_ref"] not in ("return", "flow"):
+            kwargs["hp_target_temp_ref"] = "return"
+        kwargs["hp_max_writes_per_day"] = max(0, int(kwargs["hp_max_writes_per_day"]))
+        kwargs["hp_write_cooldown_hours"] = max(0.0, float(kwargs["hp_write_cooldown_hours"]))
+        kwargs["hp_water_temp_margin_k"] = max(0.0, float(kwargs["hp_water_temp_margin_k"]))
+        kwargs["cycle_fatigue_half_life_minutes"] = max(
+            5, int(kwargs["cycle_fatigue_half_life_minutes"])
+        )
         return cls(**kwargs)
 
 
@@ -350,14 +380,14 @@ class TelemetrySnapshot:
     shutter_closures: dict[str, float] = field(default_factory=dict)  # cover entity -> [0..1]
     cloud_coverage_pct: float | None = None
     weather_condition: str | None = None
-    luxtronik_offset_k: float | None = None
+    hp_offset_k: float | None = None
     heating_cycle_age_s: float | None = None
     compressor_cycle_age_s: float | None = None
+    cycle_fatigue_min: float | None = None
     pv_power_w: float | None = None
     grid_export_w: float | None = None
     pv_forecast_next_hour_w: float | None = None
     brine_in_temp: float | None = None
-    brine_drop_k: float | None = None
     hp_target_temp: float | None = None
     hp_target_temp_unavailable: bool = False
     seconds_since_dhw_end: float | None = None
@@ -402,7 +432,7 @@ class ControlDecision:
     dew_point_locked: dict[str, bool]
     predicted_6h_peak_c: dict[str, float]
     active_flow_fraction: float
-    recommended_luxtronik_offset_k: float | None = None
+    recommended_hp_offset_k: float | None = None
     reason: str = ""
     solve_time_ms: float = 0.0
     schedule_phase: str = "off"
@@ -410,9 +440,12 @@ class ControlDecision:
     pv_forecast_peak_w: float = 0.0
     effective_lower_target_c: dict[str, float] = field(default_factory=dict)
     effective_upper_target_c: dict[str, float] = field(default_factory=dict)
-    required_return_temp_c: float | None = None
-    brine_trim_active: bool = False
-    brine_trim_offset_k: float | None = None
+    required_water_temp_c: float | None = None
+    cycle_trim_active: bool = False
+    cycle_trim_offset_k: float | None = None
+    hp_control_reason: str = "disabled"
+    hp_base_offset_k: float | None = None
+    hp_pulse_offset_k: float | None = None
     post_dhw_bonus_active: bool = False
     coast_6h_peak_c: dict[str, float] = field(default_factory=dict)
     zone_reasons: dict[str, str] = field(default_factory=dict)

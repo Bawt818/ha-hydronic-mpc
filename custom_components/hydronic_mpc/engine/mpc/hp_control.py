@@ -1,12 +1,26 @@
-"""Heat-pump required return temperature and bounded curve-offset / brine-trim control."""
+"""Heat-pump required water temperature and two-layer curve-offset / cycle-shaper control."""
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 from ..comfort import clamp
 from ..models import SystemConfig, TelemetrySnapshot, ZoneConfig
 from ..observer import CoupledThermalObserver
 
 
-def compute_required_return_temp(
+@dataclass
+class HpControlResult:
+    """Output of the two-layer HP curve offset & cycle-fatigue controller."""
+
+    recommended_offset_k: float | None
+    cycle_trim_active: bool
+    cycle_trim_offset_k: float | None
+    reason: str
+    base_offset_k: float | None = None
+    pulse_offset_k: float | None = None
+
+
+def compute_required_water_temp(
     config: SystemConfig,
     observer: CoupledThermalObserver,
     t_out_h: list[float],
@@ -26,13 +40,14 @@ def compute_required_return_temp(
     comfort_h: list[list[float]] | None = None,
     use_zone_sched: bool = False,
     open_uncontrolled_w: float = 0.0,
+    telemetry: TelemetrySnapshot | None = None,
 ) -> float | None:
-    """Estimate required hydronic return temperature (°C) over the next 4h.
+    """Estimate required hydronic water temperature (°C) over the next 4h.
 
-    Uses calling/open zones when any are open so closed coasting zones do not drag
-    the curve down. When no controlled zones demand heat, evaluates steady-state
-    envelope demand at nominal daytime setpoints to protect Always-On or open
-    uncontrolled loops (or returns None when always_on_weight == 0 and nothing calls).
+    Tracks the highest-demand calling zone when controlled zones are open (so warmer
+    rooms do not dilute a cold primary zone), or falls back to nominal steady-state
+    demand across heat zones when protecting Always-On / uncontrolled loops.
+    Supports both return-referenced and flow-referenced heat pumps.
     """
     tuning = config.tuning
     n_steps = len(t_out_h)
@@ -57,6 +72,20 @@ def compute_required_return_temp(
     if not eval_indices:
         return None
 
+    delta_t_ufh = 0.0
+    if tuning.hp_target_temp_ref == "flow":
+        if (
+            telemetry is not None
+            and telemetry.compressor_on
+            and telemetry.flow_in_temp is not None
+            and telemetry.flow_out_temp is not None
+        ):
+            live_dt = telemetry.flow_in_temp - telemetry.flow_out_temp
+            delta_t_ufh = live_dt if 0.5 <= live_dt <= 12.0 else 4.0
+        else:
+            delta_t_ufh = 4.0
+
+    margin_k = max(0.0, tuning.hp_water_temp_margin_k)
     all_reqs: list[tuple[ZoneConfig, float]] = []
     primary_reqs: list[tuple[ZoneConfig, float]] = []
     for i in eval_indices:
@@ -111,7 +140,6 @@ def compute_required_return_temp(
             q_recharge_w = (c_tot_j_k / 14400.0) * eff_def
             q_req_w = max(0.0, q_steady_w + 0.35 * q_recharge_w)
         else:
-            # All controlled valves closed: protect Always-On loops via nominal steady demand
             target_i = z.target_heat_c
             q_steady_w = (
                 u_eff * (target_i - t_out_4h)
@@ -122,108 +150,45 @@ def compute_required_return_temp(
             q_req_w = max(0.0, q_steady_w)
 
         if q_req_w <= 0.0:
-            t_req_i = target_i
+            t_ret_i = target_i
         else:
             dt_sa = q_req_w / max(20.0, z.g_sa_wk)
-            t_req_i = target_i + 1.5 + 3.5 * dt_sa
-        t_req_i = clamp(t_req_i, 18.0, 38.0)
+            t_ret_i = target_i + 1.5 + 3.5 * dt_sa
+        t_req_i = clamp(t_ret_i + delta_t_ufh + margin_k, 18.0, 42.0)
         all_reqs.append((z, t_req_i))
         if z.hydraulic_weight >= 1.5:
             primary_reqs.append((z, t_req_i))
 
-    if primary_reqs:
-        w_sum = sum(z.hydraulic_weight for z, _ in primary_reqs)
-        base_req = sum(z.hydraulic_weight * r for z, r in primary_reqs) / max(0.1, w_sum)
-        small_max = max(
-            (r for z, r in all_reqs if z.hydraulic_weight < 1.5),
-            default=base_req,
-        )
-        extra_pull = clamp(small_max - base_req, 0.0, 0.5)
-        req_temp = base_req + extra_pull
+    if use_open_only:
+        if primary_reqs:
+            base_req = max(r for _, r in primary_reqs)
+            small_max = max(
+                (r for z, r in all_reqs if z.hydraulic_weight < 1.5),
+                default=base_req,
+            )
+            req_temp = base_req + clamp(small_max - base_req, 0.0, 1.0)
+        else:
+            req_temp = max(r for _, r in all_reqs)
     else:
         w_sum = sum(z.hydraulic_weight for z, _ in all_reqs)
         req_temp = sum(z.hydraulic_weight * r for z, r in all_reqs) / max(0.1, w_sum)
 
-    return round(clamp(req_temp, 18.0, 38.0), 2)
-
-
-def _evaluate_brine_trim(
-    config: SystemConfig,
-    telemetry: TelemetrySnapshot,
-    now_ts: float,
-    cur_offset: float,
-    budget_ok: bool,
-    can_enter_offset: bool,
-    brine_trim_active: bool,
-    brine_trim_offset_k: float | None,
-    comp_stopped_ts: float | None,
-) -> tuple[tuple[float | None, bool, float | None] | None, bool, bool]:
-    """Evaluate Priority 1 brine-drop long-cycle trim.
-
-    Returns (early_return, bypass_cooldown, bypass_budget).
-    """
-    tuning = config.tuning
-    if tuning.brine_cycle_trim_enabled:
-        if telemetry.compressor_on:
-            if brine_trim_active:
-                held = (
-                    brine_trim_offset_k
-                    if brine_trim_offset_k is not None
-                    else max(-3.0, min(-0.5, tuning.brine_trim_max_offset_k))
-                )
-                if budget_ok and abs(held - cur_offset) >= 0.4:
-                    return (held, True, held), False, False
-                return (None, True, held), False, False
-
-            cycle_age_s = (
-                telemetry.compressor_cycle_age_s
-                if telemetry.compressor_cycle_age_s is not None
-                else telemetry.heating_cycle_age_s
-            )
-            age_min = cycle_age_s / 60.0 if cycle_age_s is not None else 0.0
-            drop_k = telemetry.brine_drop_k
-            if (
-                drop_k is not None
-                and age_min >= float(tuning.brine_trim_min_minutes)
-                and drop_k >= float(tuning.brine_trim_drop_k)
-            ):
-                trim_k = round(
-                    max(-3.0, min(-0.5, tuning.brine_trim_max_offset_k)) * 2.0
-                ) / 2.0
-                enter_ok = can_enter_offset if abs(cur_offset) < 0.25 else budget_ok
-                if enter_ok:
-                    write_k = trim_k if abs(trim_k - cur_offset) >= 0.4 else None
-                    return (write_k, True, trim_k), False, False
-                return (None, False, None), False, False
-        elif brine_trim_active:
-            rest_elapsed_s = (
-                (now_ts - comp_stopped_ts) if comp_stopped_ts is not None else 0.0
-            )
-            hold_elapsed = rest_elapsed_s >= (float(tuning.brine_trim_hold_minutes) * 60.0)
-            if not hold_elapsed:
-                return (None, True, brine_trim_offset_k), False, False
-            return None, True, True
-    elif brine_trim_active:
-        return None, True, True
-    return None, False, False
+    return round(clamp(req_temp, 18.0, 42.0), 2)
 
 
 def _is_pv_boost_eligible(
     config: SystemConfig,
     telemetry: TelemetrySnapshot,
-    schedule_enabled: bool,
-    phase_0: str,
     pv_cov_0: float,
     final_valves: dict[str, bool] | None,
     cur_ops: list[float] | None,
     open_uncontrolled_w: float,
 ) -> bool:
-    """Return True when daytime PV surplus and open precharge headroom justify a curve boost."""
+    """Return True when PV surplus and open precharge headroom justify a curve boost."""
+    is_inverter = config.tuning.hp_modulation_type == "inverter"
     if not (
-        schedule_enabled
-        and phase_0 == "day"
-        and pv_cov_0 >= 0.70
-        and not telemetry.compressor_on
+        pv_cov_0 >= 0.70
+        and (is_inverter or not telemetry.compressor_on)
         and final_valves is not None
         and cur_ops is not None
     ):
@@ -241,7 +206,12 @@ def _is_pv_boost_eligible(
         and final_valves.get(z.id, False)
         and z.pv_precharge_max_c > 0.0
     ]
-    if (pv_open_w + open_uncontrolled_w) >= config.tuning.min_active_flow_weight and pv_zones:
+    min_flow_ok = (
+        (pv_open_w + open_uncontrolled_w) >= config.tuning.min_active_flow_weight
+        if config.tuning.min_active_flow_weight > 1e-6
+        else pv_open_w > 0.0
+    )
+    if min_flow_ok and pv_zones:
         mean_headroom = sum(z.hydraulic_weight * h for z, h in pv_zones) / max(
             0.1, sum(z.hydraulic_weight for z, _ in pv_zones)
         )
@@ -249,133 +219,376 @@ def _is_pv_boost_eligible(
     return False
 
 
-def compute_curve_offset_nudge(
+def _compute_base_offset(
     config: SystemConfig,
     telemetry: TelemetrySnapshot,
     peaks_6h: list[float],
-    now_ts: float,
-    write_history: list[float],
-    schedule_enabled: bool = False,
-    phase_0: str = "off",
-    pv_cov_0: float = 0.0,
-    final_valves: dict[str, bool] | None = None,
-    cur_ops: list[float] | None = None,
-    required_return_temp_c: float | None = None,
-    open_w: float = 0.0,
-    is_heating_now: bool = False,
-    brine_trim_active: bool = False,
-    brine_trim_offset_k: float | None = None,
-    brine_trim_open_w: float | None = None,
-    comp_stopped_ts: float | None = None,
-    open_uncontrolled_w: float = 0.0,
-) -> tuple[float | None, bool, float | None]:
-    """Compute bounded HP curve offset recommendation and brine-trim hold state."""
-    del brine_trim_open_w  # Preserved for signature compatibility
+    low_0: list[float],
+    high_0: list[float],
+    cur_offset: float,
+    required_water_temp_c: float | None,
+    all_open_valves: dict[str, bool] | None,
+    demand_open_valves: dict[str, bool] | None,
+    demand_open_w: float,
+    open_uncontrolled_w: float,
+    is_heating_now: bool,
+    pv_boost_eligible: bool,
+    bypass_cooldown: bool,
+) -> tuple[float, str]:
+    """Layer 1: Compute steady-state / horizon base curve offset (K)."""
     tuning = config.tuning
-    if telemetry.luxtronik_offset_k is None:
-        return None, brine_trim_active, brine_trim_offset_k
-    recent = [ts for ts in write_history if (now_ts - ts) < 86400.0]
-    budget_ok = len(recent) < tuning.max_luxtronik_writes_per_day
-    can_enter_offset = (
-        (len(recent) + 1) < tuning.max_luxtronik_writes_per_day
-        if tuning.max_luxtronik_writes_per_day >= 2
-        else budget_ok
-    )
-    cooldown_ok = (not recent) or (
-        (now_ts - max(recent)) >= tuning.luxtronik_cooldown_hours * 3600.0
-    )
-    cur_offset = telemetry.luxtronik_offset_k
-
-    # Priority 1: Optional Brine-Drop Long-Cycle Trim
-    early_return, bypass_cooldown, bypass_budget = _evaluate_brine_trim(
-        config,
-        telemetry,
-        now_ts,
-        cur_offset,
-        budget_ok,
-        can_enter_offset,
-        brine_trim_active,
-        brine_trim_offset_k,
-        comp_stopped_ts,
-    )
-    if early_return is not None:
-        return early_return
-
-    active = [
-        (z, peaks_6h[i] - z.target_heat_c)
-        for i, z in enumerate(config.zones)
-        if z.hvac_mode == "heat"
-    ]
-    if not active:
-        return None, False, None
-
-    pv_boost_eligible = _is_pv_boost_eligible(
-        config,
-        telemetry,
-        schedule_enabled,
-        phase_0,
-        pv_cov_0,
-        final_valves,
-        cur_ops,
-        open_uncontrolled_w,
-    )
-
-    # Priority 2: Curve tracking when hp_target_temp is configured + optional PV boost
-    if telemetry.hp_target_temp_unavailable:
-        return None, False, None
     no_aoz = max(0.0, tuning.always_on_weight) <= 1e-6
-    if no_aoz and open_w <= 1e-6 and open_uncontrolled_w <= 1e-6:
-        target_offset = tuning.luxtronik_suppress_offset_k
-        if is_heating_now and target_offset > cur_offset:
-            target_offset = cur_offset
-    elif telemetry.hp_target_temp is not None and required_return_temp_c is not None:
-        if open_w <= 1e-6:
-            target_offset = 0.0
+    is_inverter = tuning.hp_modulation_type == "inverter"
+    suppress_min = min(0.0, tuning.hp_suppress_offset_k)
+    boost_max = max(0.0, tuning.hp_boost_offset_k)
+    upper_bound = boost_max if (no_aoz or is_inverter) else 0.0
+
+    all_open_indices = [
+        i
+        for i, z in enumerate(config.zones)
+        if z.hvac_mode == "heat" and all_open_valves and all_open_valves.get(z.id, False)
+    ]
+    max_overheat = max(
+        (peaks_6h[i] - high_0[i] for i in all_open_indices),
+        default=0.0,
+    )
+    max_underheat = max(
+        (
+            low_0[i] - peaks_6h[i]
+            for i in all_open_indices
+            if demand_open_valves and demand_open_valves.get(config.zones[i].id, False)
+        ),
+        default=0.0,
+    )
+
+    if no_aoz and demand_open_w <= 1e-6 and open_uncontrolled_w <= 1e-6:
+        if all_open_indices:
+            # 0-AOZ zones pinned open by min_safe_flow_hold: regulate proportionally
+            raw = -max(0.5, 0.5 + 2.5 * max(0.0, max_overheat))
+            stepped = round(raw * 2.0) / 2.0
+            base_offset = clamp(stepped, suppress_min, min(0.0, max(-0.5, suppress_min)))
+            reason = "min_safe_flow_suppress"
         else:
-            upper_bound = tuning.luxtronik_boost_offset_k if no_aoz else 0.0
+            base_offset = suppress_min
+            reason = "no_demand_suppress"
+    elif telemetry.hp_target_temp is not None and required_water_temp_c is not None:
+        if demand_open_w <= 1e-6:
+            base_offset = 0.0
+            reason = "aoz_idle"
+        else:
             base_curve_temp = telemetry.hp_target_temp - cur_offset
-            raw_offset = required_return_temp_c - base_curve_temp
-            raw_clamped = clamp(raw_offset, tuning.luxtronik_suppress_offset_k, upper_bound)
+            raw_offset = required_water_temp_c - base_curve_temp
+            if max_overheat > 0.1 and max_underheat <= 0.1:
+                raw_offset -= clamp(2.0 * max_overheat, 0.0, 2.0)
+            elif (no_aoz or is_inverter) and max_underheat > 0.1:
+                raw_offset += clamp(2.0 * max_underheat, 0.0, 2.0)
+            raw_clamped = clamp(raw_offset, suppress_min, upper_bound)
             if (
                 not pv_boost_eligible
                 and not bypass_cooldown
                 and abs(raw_clamped - cur_offset) < 0.45
             ):
-                target_offset = cur_offset
+                base_offset = cur_offset
             else:
                 stepped = round(raw_clamped * 2.0) / 2.0
-                target_offset = clamp(
-                    stepped,
-                    tuning.luxtronik_suppress_offset_k,
-                    upper_bound,
-                )
-            if pv_boost_eligible:
-                target_offset = max(target_offset, tuning.luxtronik_boost_offset_k)
-            if is_heating_now and target_offset > cur_offset:
-                target_offset = cur_offset
+                base_offset = clamp(stepped, suppress_min, upper_bound)
+            reason = "min_flow_tracking" if is_inverter else "curve_tracking"
     else:
-        # Legacy surplus/deficit fallback when no HP curve target entity is linked
+        active = [
+            (z, peaks_6h[i] - z.target_heat_c)
+            for i, z in enumerate(config.zones)
+            if z.hvac_mode == "heat"
+        ]
         min_surplus = min(s for _, s in active)
         mean_surplus = sum(z.hydraulic_weight * s for z, s in active) / max(
             0.1, sum(z.hydraulic_weight for z, _ in active)
         )
-        target_offset = 0.0
+        base_offset = 0.0
+        reason = "idle"
         if min_surplus > 0.45:
-            target_offset = tuning.luxtronik_suppress_offset_k
-        elif mean_surplus < -0.40 and not telemetry.compressor_on:
-            target_offset = tuning.luxtronik_boost_offset_k
-        elif pv_boost_eligible:
-            target_offset = tuning.luxtronik_boost_offset_k
+            base_offset = suppress_min
+            reason = "surplus_suppress"
+        elif mean_surplus < -0.40 and (is_inverter or not telemetry.compressor_on):
+            base_offset = boost_max
+            reason = "deficit_boost"
+
+    if pv_boost_eligible:
+        base_offset = max(base_offset, boost_max)
+        reason = "pv_surplus_boost"
+
+    if not is_inverter and is_heating_now and base_offset > cur_offset:
+        base_offset = cur_offset
+
+    return base_offset, reason
+
+
+def _evaluate_cycle_trim(
+    config: SystemConfig,
+    telemetry: TelemetrySnapshot,
+    peaks_6h: list[float],
+    now_ts: float,
+    cur_offset: float,
+    required_water_temp_c: float | None,
+    all_open_valves: dict[str, bool] | None,
+    budget_ok: bool,
+    can_enter_offset: bool,
+    cycle_trim_active: bool,
+    cycle_trim_offset_k: float | None,
+    comp_stopped_ts: float | None,
+) -> tuple[HpControlResult | None, bool, bool]:
+    """Layer 2: Fixed-speed rolling-fatigue & mild-day cycle-shaper pulse.
+
+    Returns (early_result, bypass_cooldown, bypass_budget).
+    """
+    tuning = config.tuning
+    shaper_enabled = tuning.cycle_trim_enabled and tuning.hp_modulation_type == "fixed_speed"
+    if not shaper_enabled:
+        if cycle_trim_active:
+            return None, True, True
+        return None, False, False
+
+    hard_k = round(clamp(tuning.cycle_hard_trim_offset_k, -5.0, -0.5) * 2.0) / 2.0
+    soft_k = round(clamp(tuning.cycle_soft_trim_offset_k, -4.0, -0.5) * 2.0) / 2.0
+
+    if telemetry.compressor_on:
+        cycle_age_s = (
+            telemetry.compressor_cycle_age_s
+            if telemetry.compressor_cycle_age_s is not None
+            else telemetry.heating_cycle_age_s
+        )
+        cycle_age_min = cycle_age_s / 60.0 if cycle_age_s is not None else 0.0
+        fatigue_min = (
+            telemetry.cycle_fatigue_min
+            if telemetry.cycle_fatigue_min is not None
+            else cycle_age_min
+        )
+
+        hard_triggered = fatigue_min >= float(tuning.cycle_hard_trim_minutes)
+
+        open_indices = [
+            i
+            for i, z in enumerate(config.zones)
+            if z.hvac_mode == "heat" and all_open_valves and all_open_valves.get(z.id, False)
+        ]
+        curve_excess = (
+            telemetry.hp_target_temp is not None
+            and required_water_temp_c is not None
+            and required_water_temp_c < (telemetry.hp_target_temp - cur_offset) - 0.5
+        )
+        mild_overshoot = bool(open_indices) and (
+            min(peaks_6h[i] - config.zones[i].target_heat_c for i in open_indices) > 0.15
+        )
+        soft_triggered = (
+            max(cycle_age_min, fatigue_min) >= float(tuning.cycle_soft_trim_minutes)
+            and (curve_excess or mild_overshoot)
+        )
+
+        if cycle_trim_active:
+            held = cycle_trim_offset_k if cycle_trim_offset_k is not None else soft_k
+            if hard_triggered:
+                held = min(held, hard_k)
+            reason = "cycle_fatigue_trim" if held <= hard_k + 0.05 else "cycle_split_mild"
+            write_k = held if (budget_ok and abs(held - cur_offset) >= 0.4) else None
+            return (
+                HpControlResult(
+                    recommended_offset_k=write_k,
+                    cycle_trim_active=True,
+                    cycle_trim_offset_k=held,
+                    reason=reason,
+                    pulse_offset_k=held,
+                ),
+                False,
+                False,
+            )
+
+        if hard_triggered or soft_triggered:
+            trim_k = hard_k if hard_triggered else soft_k
+            reason = "cycle_fatigue_trim" if hard_triggered else "cycle_split_mild"
+            enter_ok = can_enter_offset if abs(cur_offset) < 0.25 else budget_ok
+            if enter_ok:
+                write_k = trim_k if abs(trim_k - cur_offset) >= 0.4 else None
+                return (
+                    HpControlResult(
+                        recommended_offset_k=write_k,
+                        cycle_trim_active=True,
+                        cycle_trim_offset_k=trim_k,
+                        reason=reason,
+                        pulse_offset_k=trim_k,
+                    ),
+                    False,
+                    False,
+                )
+            return (
+                HpControlResult(
+                    recommended_offset_k=None,
+                    cycle_trim_active=False,
+                    cycle_trim_offset_k=None,
+                    reason="daily_budget_reached",
+                ),
+                False,
+                False,
+            )
+    elif cycle_trim_active:
+        rest_elapsed_s = (now_ts - comp_stopped_ts) if comp_stopped_ts is not None else 0.0
+        hold_elapsed = rest_elapsed_s >= (float(tuning.cycle_trim_hold_minutes) * 60.0)
+        if not hold_elapsed:
+            return (
+                HpControlResult(
+                    recommended_offset_k=None,
+                    cycle_trim_active=True,
+                    cycle_trim_offset_k=cycle_trim_offset_k,
+                    reason="cycle_trim_hold",
+                    pulse_offset_k=cycle_trim_offset_k,
+                ),
+                False,
+                False,
+            )
+        return None, True, True
+
+    return None, False, False
+
+
+def compute_hp_offset_control(
+    config: SystemConfig,
+    telemetry: TelemetrySnapshot,
+    peaks_6h: list[float],
+    low_0: list[float],
+    high_0: list[float],
+    now_ts: float,
+    write_history: list[float],
+    pv_cov_0: float = 0.0,
+    all_open_valves: dict[str, bool] | None = None,
+    demand_open_valves: dict[str, bool] | None = None,
+    cur_ops: list[float] | None = None,
+    required_water_temp_c: float | None = None,
+    demand_open_w: float = 0.0,
+    is_heating_now: bool = False,
+    cycle_trim_active: bool = False,
+    cycle_trim_offset_k: float | None = None,
+    comp_stopped_ts: float | None = None,
+    open_uncontrolled_w: float = 0.0,
+) -> HpControlResult:
+    """Compute two-layer bounded HP curve offset recommendation and cycle-trim state."""
+    tuning = config.tuning
+    if telemetry.hp_offset_k is None:
+        return HpControlResult(
+            recommended_offset_k=None,
+            cycle_trim_active=cycle_trim_active,
+            cycle_trim_offset_k=cycle_trim_offset_k,
+            reason="no_offset_entity",
+        )
+
+    recent = [ts for ts in write_history if (now_ts - ts) < 86400.0]
+    unlimited_writes = tuning.hp_max_writes_per_day <= 0
+    budget_ok = unlimited_writes or (len(recent) < tuning.hp_max_writes_per_day)
+    can_enter_offset = (
+        True
+        if unlimited_writes
+        else (
+            (len(recent) + 1) < tuning.hp_max_writes_per_day
+            if tuning.hp_max_writes_per_day >= 2
+            else budget_ok
+        )
+    )
+    cooldown_ok = (
+        (tuning.hp_write_cooldown_hours <= 0.0)
+        or (not recent)
+        or ((now_ts - max(recent)) >= tuning.hp_write_cooldown_hours * 3600.0)
+    )
+    cur_offset = telemetry.hp_offset_k
+
+    # Layer 2: Fixed-speed cycle-fatigue & mild-day split pulse
+    early_result, bypass_cooldown, bypass_budget = _evaluate_cycle_trim(
+        config,
+        telemetry,
+        peaks_6h,
+        now_ts,
+        cur_offset,
+        required_water_temp_c,
+        all_open_valves,
+        budget_ok,
+        can_enter_offset,
+        cycle_trim_active,
+        cycle_trim_offset_k,
+        comp_stopped_ts,
+    )
+    if early_result is not None:
+        return early_result
+
+    if not any(z.hvac_mode == "heat" for z in config.zones):
+        return HpControlResult(None, False, None, "no_heat_zones")
+
+    if telemetry.hp_target_temp_unavailable:
+        return HpControlResult(None, False, None, "target_temp_unavailable")
+
+    pv_boost_eligible = _is_pv_boost_eligible(
+        config,
+        telemetry,
+        pv_cov_0,
+        demand_open_valves,
+        cur_ops,
+        open_uncontrolled_w,
+    )
+
+    # Layer 1: Base water-temperature target offset
+    target_offset, base_reason = _compute_base_offset(
+        config,
+        telemetry,
+        peaks_6h,
+        low_0,
+        high_0,
+        cur_offset,
+        required_water_temp_c,
+        all_open_valves,
+        demand_open_valves,
+        demand_open_w,
+        open_uncontrolled_w,
+        is_heating_now,
+        pv_boost_eligible,
+        bypass_cooldown,
+    )
 
     if abs(target_offset - cur_offset) < 0.4:
-        return None, False, None
+        return HpControlResult(
+            recommended_offset_k=None,
+            cycle_trim_active=False,
+            cycle_trim_offset_k=None,
+            reason="on_target",
+            base_offset_k=target_offset,
+            pulse_offset_k=0.0,
+        )
 
     is_restoring = (abs(cur_offset) >= 0.4) and (abs(target_offset) < abs(cur_offset))
     if not cooldown_ok and not bypass_cooldown:
-        return None, False, None
+        return HpControlResult(
+            recommended_offset_k=None,
+            cycle_trim_active=False,
+            cycle_trim_offset_k=None,
+            reason="write_cooldown",
+            base_offset_k=target_offset,
+            pulse_offset_k=0.0,
+        )
 
-    if bypass_budget or is_restoring:
-        return target_offset, False, None
-    if abs(cur_offset) < 0.25:
-        return (target_offset if can_enter_offset else None), False, None
-    return (target_offset if budget_ok else None), False, None
+    allowed = (
+        bypass_budget
+        or is_restoring
+        or (can_enter_offset if abs(cur_offset) < 0.25 else budget_ok)
+    )
+    if not allowed:
+        return HpControlResult(
+            recommended_offset_k=None,
+            cycle_trim_active=False,
+            cycle_trim_offset_k=None,
+            reason="daily_budget_reached",
+            base_offset_k=target_offset,
+            pulse_offset_k=0.0,
+        )
+
+    return HpControlResult(
+        recommended_offset_k=target_offset,
+        cycle_trim_active=False,
+        cycle_trim_offset_k=None,
+        reason=base_reason,
+        base_offset_k=target_offset,
+        pulse_offset_k=0.0,
+    )

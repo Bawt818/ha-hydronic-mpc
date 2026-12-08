@@ -315,7 +315,11 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
         if ctx.adaptive_cold_setback
         else 1.0
     )
-    duty = 0.45 if tuning.brine_cycle_trim_enabled else 0.55
+    duty = (
+        0.45
+        if (tuning.cycle_trim_enabled and tuning.hp_modulation_type == "fixed_speed")
+        else 0.55
+    )
     setback_ramps: list[tuple[float, float]] = []
     for i, z in enumerate(config.zones):
         if z.hvac_mode != "heat":
