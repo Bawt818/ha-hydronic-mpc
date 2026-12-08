@@ -44,7 +44,7 @@ If you configure a writable `number.*` entity under **Hub & Heat Pump Entities �
 - **Write Cooldown (`hp_write_cooldown_hours`, default `4.0`):** Minimum interval between routine nudges (set to `0.0` for no cooldown).
 - **Modulation & Reference (`hp_modulation_type`, `hp_target_temp_ref`, `hp_water_temp_margin_k`):**
   - `hp_modulation_type`: `fixed_speed` (blocks mid-cycle upward moves, supports the Cycle Shaper) or `inverter` (disables the Cycle Shaper and allows continuous mid-cycle upward/downward tracking).
-  - `hp_target_temp_ref`: `return` (default) or `flow` (adds live `flow_in - flow_out` or `4.0 K` fallback), plus `hp_water_temp_margin_k` (default `+0.5 K` headroom above the raw estimate).
+  - `hp_target_temp_ref`: `return` (default) or `flow` (adds live `flow_in - flow_out` or `4.0 K` fallback), plus `hp_water_temp_margin_k` (default `0.0 K` headroom above the raw estimate).
 - **Bounded Offsets:**
   - `hp_suppress_offset_k` (default `-0.5 K`, configurable down to `-5.0 K`): Applied during mild weather / overheat suppression when rooms are coasting warm, and in 0-AOZ systems when no controlled or uncontrolled zone demands heat (including proportional overshoot suppression when `min_safe_flow_hold` pins zones open).
   - `hp_boost_offset_k` (default `+0.5 K`, configurable up to `+5.0 K`): Applied for PV surplus pre-charging (decoupled from night-setback schedules), legacy underheat fallback, and—when `always_on_weight == 0` or `hp_modulation_type == "inverter"` with `hp_target_temp_entity` linked—bounded bidirectional tracking of `required_water_temp_c` (AOZ fixed-speed systems remain suppress-only on `required_water_temp_c`).

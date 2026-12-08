@@ -138,7 +138,8 @@ def compute_required_water_temp(
             else:
                 eff_def = raw_def + tuning.deadband_c
             q_recharge_w = (c_tot_j_k / 14400.0) * eff_def
-            q_req_w = max(0.0, q_steady_w + 0.35 * q_recharge_w)
+            q_recharge_capped = min(0.20 * q_recharge_w, max(200.0, q_steady_w)) if q_recharge_w > 0.0 else 0.20 * q_recharge_w
+            q_req_w = max(0.0, q_steady_w + q_recharge_capped)
         else:
             target_i = z.target_heat_c
             q_steady_w = (
@@ -153,7 +154,7 @@ def compute_required_water_temp(
             t_ret_i = target_i
         else:
             dt_sa = q_req_w / max(20.0, z.g_sa_wk)
-            t_ret_i = target_i + 1.5 + 3.5 * dt_sa
+            t_ret_i = target_i + 1.5 + 2.8 * dt_sa
         t_req_i = clamp(t_ret_i + delta_t_ufh + margin_k, 18.0, 42.0)
         all_reqs.append((z, t_req_i))
         if z.hydraulic_weight >= 1.5:
@@ -161,14 +162,13 @@ def compute_required_water_temp(
 
     if use_open_only:
         if primary_reqs:
-            base_req = max(r for _, r in primary_reqs)
-            small_max = max(
-                (r for z, r in all_reqs if z.hydraulic_weight < 1.5),
-                default=base_req,
-            )
-            req_temp = base_req + clamp(small_max - base_req, 0.0, 1.0)
+            w_sum = sum(z.hydraulic_weight for z, _ in primary_reqs)
+            base_req = sum(z.hydraulic_weight * r for z, r in primary_reqs) / max(0.1, w_sum)
+            zone_max = max(r for _, r in all_reqs)
+            req_temp = base_req + clamp(zone_max - base_req, 0.0, 0.5)
         else:
-            req_temp = max(r for _, r in all_reqs)
+            w_sum = sum(z.hydraulic_weight for z, _ in all_reqs)
+            req_temp = sum(z.hydraulic_weight * r for z, r in all_reqs) / max(0.1, w_sum)
     else:
         w_sum = sum(z.hydraulic_weight for z, _ in all_reqs)
         req_temp = sum(z.hydraulic_weight * r for z, r in all_reqs) / max(0.1, w_sum)

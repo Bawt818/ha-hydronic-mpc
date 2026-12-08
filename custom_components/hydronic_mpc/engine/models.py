@@ -243,7 +243,7 @@ class TuningConfig:
     hp_write_cooldown_hours: float = 4.0
     hp_suppress_offset_k: float = -0.5
     hp_boost_offset_k: float = 0.5
-    hp_water_temp_margin_k: float = 0.5
+    hp_water_temp_margin_k: float = 0.0
     evening_start_hour: float = 17.5
     night_start_hour: float = 23.5
     morning_end_hour: float = 9.0

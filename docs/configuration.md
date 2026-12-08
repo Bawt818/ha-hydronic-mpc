@@ -192,7 +192,7 @@ See [Scheduling & PV Pre-Charging](scheduling-and-pv.md) for full behavioral det
 | **HP Curve Control** | Curve Write Cooldown (hours, 0 = none) | `hp_write_cooldown_hours` | `4.0` |
 | **HP Curve Control** | Overheat Suppress Offset (K) | `hp_suppress_offset_k` | `-0.5` |
 | **HP Curve Control** | Underheat / PV Boost Offset (K) | `hp_boost_offset_k` | `0.5` |
-| **HP Curve Control** | Required Water Temp Headroom Margin (K) | `hp_water_temp_margin_k` | `0.5` |
+| **HP Curve Control** | Required Water Temp Headroom Margin (K) | `hp_water_temp_margin_k` | `0.0` |
 | **Fixed-Speed Cycle Shaper** | Enable Rolling-Fatigue Cycle Shaper | `cycle_trim_enabled` | `false` |
 | **Fixed-Speed Cycle Shaper** | Compressor Fatigue Half-Life (minutes) | `cycle_fatigue_half_life_minutes` | `45` |
 | **Fixed-Speed Cycle Shaper** | Soft Mild-Day Split Trigger (minutes) | `cycle_soft_trim_minutes` | `60` |
