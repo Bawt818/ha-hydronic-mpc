@@ -1430,7 +1430,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                         vol.Required(
                             "hp_water_temp_margin_k", default=t["hp_water_temp_margin_k"]
                         ): NumberSelector(
-                            NumberSelectorConfig(min=0.0, max=3.0, step=0.1, mode=NumberSelectorMode.BOX)
+                            NumberSelectorConfig(min=-3.0, max=3.0, step=0.1, mode=NumberSelectorMode.BOX)
                         ),
                     }
                 ),

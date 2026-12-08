@@ -310,7 +310,9 @@ class TuningConfig:
             kwargs["hp_target_temp_ref"] = "return"
         kwargs["hp_max_writes_per_day"] = max(0, int(kwargs["hp_max_writes_per_day"]))
         kwargs["hp_write_cooldown_hours"] = max(0.0, float(kwargs["hp_write_cooldown_hours"]))
-        kwargs["hp_water_temp_margin_k"] = max(0.0, float(kwargs["hp_water_temp_margin_k"]))
+        kwargs["hp_water_temp_margin_k"] = max(
+            -3.0, min(3.0, float(kwargs["hp_water_temp_margin_k"]))
+        )
         kwargs["cycle_fatigue_half_life_minutes"] = max(
             5, int(kwargs["cycle_fatigue_half_life_minutes"])
         )

@@ -702,3 +702,25 @@ def test_tuning_config_normalizes_inverted_legacy_trim_thresholds():
     )
     assert t.cycle_soft_trim_minutes <= t.cycle_hard_trim_minutes
     assert t.cycle_hard_trim_offset_k <= t.cycle_soft_trim_offset_k
+
+
+def test_negative_hp_water_temp_margin_k_shifts_required_temp_down():
+    """Negative hp_water_temp_margin_k (down to -3.0 K) lowers required_water_temp_c."""
+    from engine.models import SystemConfig, TuningConfig, ZoneConfig
+    from engine.mpc.hp_control import compute_required_water_temp
+    from engine.observer import CoupledThermalObserver
+
+    zones = [ZoneConfig(id="living", name="Living", temp_entity="sensor.t", valve_entities=["switch.v"], target_heat_c=22.0)]
+    cfg_zero = SystemConfig(latitude=52.0, longitude=21.0, zones=zones, tuning=TuningConfig(hp_water_temp_margin_k=0.0))
+    cfg_neg = SystemConfig(latitude=52.0, longitude=21.0, zones=zones, tuning=TuningConfig.from_dict({"hp_water_temp_margin_k": -1.5}))
+    assert cfg_neg.tuning.hp_water_temp_margin_k == -1.5
+
+    obs = CoupledThermalObserver(cfg_zero, {"living": 21.8})
+    req_zero = compute_required_water_temp(
+        cfg_zero, obs, [2.0] * 4, [[0.0]] * 4, [[0.0]] * 4, [[21.85]] * 4, [[22.15]] * 4, [21.8], final_valves={"living": True}
+    )
+    req_neg = compute_required_water_temp(
+        cfg_neg, obs, [2.0] * 4, [[0.0]] * 4, [[0.0]] * 4, [[21.85]] * 4, [[22.15]] * 4, [21.8], final_valves={"living": True}
+    )
+    assert req_zero is not None and req_neg is not None
+    assert abs((req_zero - req_neg) - 1.5) < 0.02

@@ -633,7 +633,7 @@
               "hp_write_cooldown_hours": "Curve Write Cooldown (hours, 0 = none)",
               "hp_suppress_offset_k": "Overheat Suppress Offset (K)",
               "hp_boost_offset_k": "Underheat / PV Boost Offset (K)",
-              "hp_water_temp_margin_k": "Required Water Temp Headroom Margin (K)"
+              "hp_water_temp_margin_k": "Required Water Temp Calibration Offset (K)"
             }
           },
           "cycle_trim": {

@@ -85,7 +85,7 @@ def compute_required_water_temp(
         else:
             delta_t_ufh = 4.0
 
-    margin_k = max(0.0, tuning.hp_water_temp_margin_k)
+    margin_k = clamp(tuning.hp_water_temp_margin_k, -3.0, 3.0)
     all_reqs: list[tuple[ZoneConfig, float]] = []
     primary_reqs: list[tuple[ZoneConfig, float]] = []
     for i in eval_indices:
