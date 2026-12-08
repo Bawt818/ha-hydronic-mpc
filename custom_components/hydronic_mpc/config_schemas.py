@@ -1,0 +1,836 @@
+"""Form schemas, selector helpers, and payload builders for Hydronic Coupled MPC config flows."""
+from __future__ import annotations
+
+import re
+from typing import Any
+
+import voluptuous as vol
+
+from homeassistant.data_entry_flow import section
+from homeassistant.helpers.selector import (
+    BooleanSelector,
+    EntitySelector,
+    EntitySelectorConfig,
+    NumberSelector,
+    NumberSelectorConfig,
+    NumberSelectorMode,
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
+    TextSelector,
+)
+
+from .const import (
+    CONF_BRINE_IN_ENTITY,
+    CONF_CLOUD_COVERAGE_ENTITY,
+    CONF_COMPRESSOR_ENTITY,
+    CONF_COOLING_ACTIVE_ENTITY,
+    CONF_FLOW_IN_ENTITY,
+    CONF_FLOW_OUT_ENTITY,
+    CONF_GRID_EXPORT_ENTITY,
+    CONF_HP_HEAT_OUTPUT_ENTITY,
+    CONF_HP_OFFSET_ENTITY,
+    CONF_HP_STATUS_ENTITY,
+    CONF_HP_TARGET_TEMP_ENTITY,
+    CONF_HUB_NAME,
+    CONF_OUTDOOR_TEMP_ENTITY,
+    CONF_PV_FORECAST_ENTITIES,
+    CONF_PV_POWER_ENTITY,
+    CONF_SCHEDULE_ENTITY,
+    CONF_SOLAR_IRRADIANCE_ENTITY,
+    CONF_UNCONTROLLED_ZONES,
+    CONF_WEATHER_ENTITY,
+    CONF_ZONES,
+    DEFAULT_ALWAYS_ON_WEIGHT,
+    DEFAULT_HUB_NAME,
+    DEFAULT_MIN_SAFE_FLOW,
+    DEFAULT_NOMINAL_HP_POWER_W,
+    ENVELOPE_EXPOSURE_PRESETS,
+    FLOOR_TYPES,
+    HP_MODULATION_FIXED,
+    HP_MODULATION_MODES,
+    HP_TARGET_REF_MODES,
+    HP_TARGET_REF_RETURN,
+    LEGACY_PRESET_AREA_M2,
+    MIN_SAFE_FLOW_ALWAYS,
+    MIN_SAFE_FLOW_MODES,
+    PASS_THROUGH_SOURCE_AOZ,
+    SHUTTER_TYPE_PRESETS,
+    compute_zone_thermal_params,
+    envelope_preset_from_factor,
+    shutter_preset_from_attenuation,
+)
+
+GLAZING_PRESETS: dict[str, float] = {
+    "double": 0.60,
+    "triple": 0.50,
+    "solar_control": 0.35,
+}
+
+# Declarative hub entity layout: (config_key, entity_domain)
+_HUB_TOP_REQUIRED_ENTITIES: tuple[tuple[str, str], ...] = (
+    (CONF_COMPRESSOR_ENTITY, "binary_sensor"),
+    (CONF_HP_STATUS_ENTITY, "sensor"),
+    (CONF_OUTDOOR_TEMP_ENTITY, "sensor"),
+)
+
+_HUB_TOP_OPTIONAL_ENTITIES: tuple[tuple[str, str], ...] = (
+    (CONF_WEATHER_ENTITY, "weather"),
+    (CONF_FLOW_IN_ENTITY, "sensor"),
+    (CONF_FLOW_OUT_ENTITY, "sensor"),
+)
+
+_HUB_SECTION_ENTITIES: tuple[tuple[str, tuple[tuple[str, str | list[str]], ...]], ...] = (
+    (
+        "optional_hp_sensors",
+        (
+            (CONF_HP_HEAT_OUTPUT_ENTITY, "sensor"),
+            (CONF_BRINE_IN_ENTITY, "sensor"),
+            (CONF_HP_TARGET_TEMP_ENTITY, "sensor"),
+            (CONF_COOLING_ACTIVE_ENTITY, ["binary_sensor", "sensor", "switch", "climate"]),
+        ),
+    ),
+    (
+        "weather_overrides",
+        (
+            (CONF_CLOUD_COVERAGE_ENTITY, "sensor"),
+            (CONF_SOLAR_IRRADIANCE_ENTITY, "sensor"),
+        ),
+    ),
+    (
+        "hp_curve_control",
+        ((CONF_HP_OFFSET_ENTITY, "number"),),
+    ),
+)
+
+HUB_ENTITY_SECTION_KEYS: tuple[str, ...] = tuple(sec for sec, _ in _HUB_SECTION_ENTITIES)
+HUB_INITIAL_SECTION_KEYS: tuple[str, ...] = ("min_flow_safety", *HUB_ENTITY_SECTION_KEYS)
+HUB_OPTIONAL_ENTITY_KEYS: tuple[str, ...] = (
+    *(k for k, _ in _HUB_TOP_OPTIONAL_ENTITIES),
+    *(k for _, items in _HUB_SECTION_ENTITIES for k, _ in items),
+)
+
+# Declarative numeric field specs: (key, min, max, step)
+_PV_NUMERIC_SPECS: tuple[tuple[str, float, float, float], ...] = (
+    ("pv_installed_kwp", 0.0, 50.0, 0.5),
+    ("pv_hp_elec_power_w", 500, 6000, 100),
+    ("pv_baseload_w", 0, 3000, 50),
+    ("pv_self_consumption_bonus", 0.0, 1.0, 0.02),
+)
+
+SCHEDULE_PV_TUNING_KEYS: tuple[str, ...] = (
+    "solar_morning_forgiveness_c",
+    *(k for k, *_ in _PV_NUMERIC_SPECS),
+)
+
+_HP_CURVE_NUMERIC_SPECS: tuple[tuple[str, float, float, float], ...] = (
+    ("hp_max_writes_per_day", 0, 48, 1),
+    ("hp_write_cooldown_hours", 0.0, 12.0, 0.5),
+    ("hp_suppress_offset_k", -5.0, 0.0, 0.5),
+    ("hp_boost_offset_k", 0.0, 5.0, 0.5),
+    ("hp_water_temp_margin_k", -3.0, 3.0, 0.1),
+)
+
+_CYCLE_TRIM_NUMERIC_SPECS: tuple[tuple[str, float, float, float], ...] = (
+    ("cycle_fatigue_half_life_minutes", 15, 180, 5),
+    ("cycle_soft_trim_minutes", 20, 150, 5),
+    ("cycle_soft_trim_offset_k", -4.0, -0.5, 0.5),
+    ("cycle_hard_trim_minutes", 30, 180, 5),
+    ("cycle_hard_trim_offset_k", -5.0, -0.5, 0.5),
+    ("cycle_trim_hold_minutes", 15, 180, 5),
+)
+
+_POST_DHW_NUMERIC_SPECS: tuple[tuple[str, float, float, float], ...] = (
+    ("post_dhw_delay_minutes", 0, 30, 1),
+    ("post_dhw_window_end_minutes", 15, 90, 5),
+    ("post_dhw_bonus", 0.0, 0.25, 0.01),
+)
+
+_EXPERT_WEIGHT_NUMERIC_SPECS: tuple[tuple[str, float, float, float], ...] = (
+    ("cold_keep_open_bonus", 0.0, 2.0, 0.02),
+    ("min_flow_penalty", 0.0, 2.0, 0.01),
+    ("switch_penalty", 0.0, 0.5, 0.005),
+    ("mid_cycle_close_penalty", 0.0, 1.0, 0.05),
+    ("mid_cycle_open_penalty", 0.0, 1.0, 0.05),
+    ("envelope_radiant_coeff", 0.0, 2.0, 0.1),
+)
+
+TUNING_SECTION_KEYS: tuple[str, ...] = (
+    "hp_curve_control",
+    "cycle_trim",
+    "post_dhw",
+    "cooling_safety",
+    "expert_weights",
+)
+
+
+# ---------------- GENERIC HELPERS ----------------
+
+
+def slugify(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9_]+", "_", name.strip().lower()).strip("_")
+    return slug or "item"
+
+
+def unique_id(base_name: str, existing_ids: set[str]) -> str:
+    base = slugify(base_name)
+    cand = base
+    idx = 2
+    while cand in existing_ids:
+        cand = f"{base}_{idx}"
+        idx += 1
+    return cand
+
+
+def opt_entity_key(key: str, value: str | None) -> vol.Optional:
+    if value:
+        return vol.Optional(key, description={"suggested_value": value})
+    return vol.Optional(key)
+
+
+def req_entity_key(key: str, value: str | None) -> vol.Required:
+    if value:
+        return vol.Required(key, description={"suggested_value": value})
+    return vol.Required(key)
+
+
+def flatten_sections(data: dict[str, Any], section_keys: tuple[str, ...]) -> dict[str, Any]:
+    """Flatten nested collapsible section dicts into a single top-level dict."""
+    flat: dict[str, Any] = {}
+    for k, v in data.items():
+        if k in section_keys and isinstance(v, dict):
+            flat.update(v)
+        elif k not in section_keys:
+            flat[k] = v
+    return flat
+
+
+def num_selector(min_val: float, max_val: float, step: float = 1.0) -> NumberSelector:
+    return NumberSelector(
+        NumberSelectorConfig(min=min_val, max=max_val, step=step, mode=NumberSelectorMode.BOX)
+    )
+
+
+def select_selector(
+    options: list[Any], *, translation_key: str | None = None
+) -> SelectSelector:
+    kwargs: dict[str, Any] = {"options": options, "mode": SelectSelectorMode.DROPDOWN}
+    if translation_key is not None:
+        kwargs["translation_key"] = translation_key
+    return SelectSelector(SelectSelectorConfig(**kwargs))
+
+
+def entity_selector(domain: str | list[str], *, multiple: bool = False) -> EntitySelector:
+    kwargs: dict[str, Any] = {"domain": domain}
+    if multiple:
+        kwargs["multiple"] = True
+    return EntitySelector(EntitySelectorConfig(**kwargs))
+
+
+def collapsed_section(fields: dict[Any, Any]) -> Any:
+    return section(vol.Schema(fields), {"collapsed": True})
+
+
+def _num_fields(
+    values: dict[str, Any], specs: tuple[tuple[str, float, float, float], ...]
+) -> dict[Any, Any]:
+    return {
+        vol.Required(key, default=values[key]): num_selector(lo, hi, step)
+        for key, lo, hi, step in specs
+    }
+
+
+def target_picker_schema(options: list[dict[str, str]]) -> vol.Schema:
+    return vol.Schema({vol.Required("target_id"): select_selector(options)})
+
+
+def named_item_options(items: list[dict[str, Any]]) -> list[dict[str, str]]:
+    return [{"value": item["id"], "label": item["name"]} for item in items]
+
+
+def glazing_preset_from_shgc(shgc: float) -> str:
+    for preset, val in GLAZING_PRESETS.items():
+        if abs(float(shgc) - val) < 1e-3:
+            return preset
+    return "custom"
+
+
+# ---------------- HUB ----------------
+
+
+def hub_entity_sections(cur: dict[str, Any]) -> dict[Any, Any]:
+    """Build the shared collapsible sections for hub hardware, weather, and curve control."""
+    return {
+        vol.Required(sec_key): collapsed_section(
+            {
+                opt_entity_key(k, cur.get(k)): entity_selector(domain)
+                for k, domain in items
+            }
+        )
+        for sec_key, items in _HUB_SECTION_ENTITIES
+    }
+
+
+def hub_form_schema(
+    cur: dict[str, Any] | None = None,
+    *,
+    include_initial_sizing: bool = False,
+) -> vol.Schema:
+    """Build the Hub form schema shared by initial setup and options hub_settings."""
+    c = cur or {}
+    fields: dict[Any, Any] = {
+        vol.Required(CONF_HUB_NAME, default=c.get(CONF_HUB_NAME, DEFAULT_HUB_NAME)): TextSelector(),
+    }
+    for k, domain in _HUB_TOP_REQUIRED_ENTITIES:
+        fields[req_entity_key(k, c.get(k))] = entity_selector(domain)
+    for k, domain in _HUB_TOP_OPTIONAL_ENTITIES:
+        fields[opt_entity_key(k, c.get(k))] = entity_selector(domain)
+    if include_initial_sizing:
+        fields[vol.Required("always_on_weight", default=DEFAULT_ALWAYS_ON_WEIGHT)] = num_selector(
+            0.0, 30.0, 0.5
+        )
+        fields[vol.Required("nominal_hp_power_w", default=DEFAULT_NOMINAL_HP_POWER_W)] = (
+            num_selector(2000.0, 30000.0, 100.0)
+        )
+        fields[vol.Required("min_flow_safety")] = collapsed_section(
+            {
+                vol.Required("min_safe_flow_weight", default=DEFAULT_MIN_SAFE_FLOW): num_selector(
+                    0.0, 30.0, 0.5
+                ),
+                vol.Required("min_safe_flow_mode", default=MIN_SAFE_FLOW_ALWAYS): select_selector(
+                    MIN_SAFE_FLOW_MODES, translation_key="min_safe_flow_mode"
+                ),
+            }
+        )
+    fields.update(hub_entity_sections(c))
+    return vol.Schema(fields)
+
+
+# ---------------- ZONES ----------------
+
+
+def zone_form_schema(
+    defaults: dict[str, Any] | None = None,
+    *,
+    show_add_another: bool = False,
+) -> vol.Schema:
+    d = defaults or {}
+    default_area = float(
+        d.get(
+            "floor_area_m2",
+            LEGACY_PRESET_AREA_M2.get(d.get("thermal_mass") or "medium", 25.0),
+        )
+    )
+    fields: dict[Any, Any] = {
+        vol.Required("name", default=d.get("name", "")): TextSelector(),
+        req_entity_key("temp_entity", d.get("temp_entity")): entity_selector("sensor"),
+        vol.Required("valve_entities", default=d.get("valve_entities", [])): entity_selector(
+            "switch", multiple=True
+        ),
+        vol.Required("floor_area_m2", default=default_area): num_selector(3, 300, 1),
+        vol.Required("floor_type", default=d.get("floor_type", "hardwood")): select_selector(
+            FLOOR_TYPES, translation_key="floor_type"
+        ),
+        vol.Required("hydraulic_weight", default=float(d.get("hydraulic_weight", 2.0))): num_selector(
+            0.1, 20.0, 0.1
+        ),
+        vol.Required("thermal_hydraulic"): collapsed_section(
+            {
+                vol.Required("normally_closed", default=d.get("normally_closed", True)): BooleanSelector(),
+                vol.Required(
+                    "covered_floor_pct", default=float(d.get("covered_floor_pct", 0.0))
+                ): num_selector(0, 90, 1),
+                vol.Required(
+                    "envelope_exposure",
+                    default=envelope_preset_from_factor(float(d.get("envelope_loss_factor", 1.0))),
+                ): select_selector(
+                    list(ENVELOPE_EXPOSURE_PRESETS), translation_key="envelope_exposure"
+                ),
+            }
+        ),
+        vol.Required("schedule_cooling_pv"): collapsed_section(
+            {
+                opt_entity_key("humidity_entity", d.get("humidity_entity")): entity_selector(
+                    "sensor"
+                ),
+                opt_entity_key(
+                    CONF_SCHEDULE_ENTITY, d.get(CONF_SCHEDULE_ENTITY)
+                ): entity_selector("schedule"),
+                vol.Required(
+                    "cooling_priority_offset_c",
+                    default=float(d.get("cooling_priority_offset_c", 0.0)),
+                ): num_selector(-2.0, 2.0, 0.1),
+                vol.Required(
+                    "pv_precharge_max_c", default=float(d.get("pv_precharge_max_c", 0.35))
+                ): num_selector(0.0, 1.5, 0.05),
+                vol.Required(
+                    "adaptive_cold_setback",
+                    default=bool(d.get("adaptive_cold_setback", True)),
+                ): BooleanSelector(),
+            }
+        ),
+    }
+    if show_add_another:
+        fields[vol.Required("add_another", default=False)] = BooleanSelector()
+    return vol.Schema(fields)
+
+
+def zone_payload_from_input(
+    zone_id: str,
+    user_input: dict[str, Any],
+    existing: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    flat = flatten_sections(user_input, ("thermal_hydraulic", "schedule_cooling_pv"))
+    floor_area = float(flat["floor_area_m2"])
+    floor_type = str(flat.get("floor_type", "hardwood"))
+    covered_pct = float(flat.get("covered_floor_pct", 0.0))
+    env_preset = flat.get("envelope_exposure")
+    if env_preset in ENVELOPE_EXPOSURE_PRESETS:
+        env_factor = ENVELOPE_EXPOSURE_PRESETS[env_preset]
+    else:
+        env_factor = float(flat.get("envelope_loss_factor", 1.0))
+    thermal = compute_zone_thermal_params(
+        floor_area, floor_type, covered_pct, envelope_loss_factor=env_factor
+    )
+    base = dict(existing or {})
+    base.update(
+        {
+            "id": zone_id,
+            "name": flat["name"],
+            "temp_entity": flat["temp_entity"],
+            "humidity_entity": flat.get("humidity_entity") or None,
+            "valve_entities": list(flat.get("valve_entities", [])),
+            "normally_closed": bool(flat.get("normally_closed", True)),
+            "hydraulic_weight": float(flat["hydraulic_weight"]),
+            "pass_through_weight": float(
+                flat.get("pass_through_weight", base.get("pass_through_weight", 0.0))
+            ),
+            "pass_through_links": list(base.get("pass_through_links", [])),
+            "floor_area_m2": floor_area,
+            "floor_type": floor_type,
+            "covered_floor_pct": covered_pct,
+            "envelope_loss_factor": env_factor,
+            "c_slab_mj_k": thermal["c_slab_mj_k"],
+            "c_air_mj_k": thermal["c_air_mj_k"],
+            "g_sa_wk": thermal["g_sa_wk"],
+            "u_out_wk": thermal["u_out_wk"],
+            "operative_alpha": thermal["operative_alpha"],
+            "target_heat_c": float(flat.get("target_heat_c", base.get("target_heat_c", 21.5))),
+            "target_cool_c": float(flat.get("target_cool_c", base.get("target_cool_c", 23.5))),
+            "cooling_priority_offset_c": float(flat.get("cooling_priority_offset_c", 0.0)),
+            "night_setback_c": float(flat.get("night_setback_c", base.get("night_setback_c", 0.0))),
+            "schedule_entity": flat.get(CONF_SCHEDULE_ENTITY) or None,
+            "pv_precharge_max_c": float(flat.get("pv_precharge_max_c", 0.35)),
+            "adaptive_cold_setback": bool(
+                flat.get("adaptive_cold_setback", base.get("adaptive_cold_setback", True))
+            ),
+        }
+    )
+    base.pop("thermal_mass", None)
+    return base
+
+
+# ---------------- PASS-THROUGH PIPES ----------------
+
+
+def pass_through_source_options(draft: dict[str, Any]) -> list[dict[str, str]]:
+    opts = [{"value": PASS_THROUGH_SOURCE_AOZ, "label": "Always-Open Zones (AOZ)"}]
+    for z in draft.get(CONF_ZONES, []):
+        opts.append({"value": z["id"], "label": z["name"]})
+    for u in draft.get(CONF_UNCONTROLLED_ZONES, []):
+        opts.append({"value": u["id"], "label": f"{u['name']} (Uncontrolled)"})
+    return opts
+
+
+def pass_through_link_options(draft: dict[str, Any]) -> list[dict[str, str]]:
+    name_map = {PASS_THROUGH_SOURCE_AOZ: "Always-Open Zones (AOZ)"}
+    for z in draft.get(CONF_ZONES, []):
+        name_map[z["id"]] = z["name"]
+    for u in draft.get(CONF_UNCONTROLLED_ZONES, []):
+        name_map[u["id"]] = f"{u['name']} (Uncontrolled)"
+    opts: list[dict[str, str]] = []
+    for z in draft.get(CONF_ZONES, []):
+        for link in z.get("pass_through_links", []):
+            src = link.get("source", "")
+            w = link.get("weight", 0.0)
+            if src and w > 0.0:
+                opts.append(
+                    {
+                        "value": f"{z['id']}::{src}",
+                        "label": f"{z['name']} <- {name_map.get(src, src)} ({w})",
+                    }
+                )
+    return opts
+
+
+def pass_through_add_schema(
+    zones: list[dict[str, Any]],
+    source_opts: list[dict[str, str]],
+    *,
+    zone_id: str | None = None,
+    source: str | None = None,
+    weight: float = 0.25,
+) -> vol.Schema:
+    return vol.Schema(
+        {
+            vol.Required("zone_id", default=zone_id or zones[0]["id"]): select_selector(
+                named_item_options(zones)
+            ),
+            vol.Required("source", default=source or source_opts[0]["value"]): select_selector(
+                source_opts
+            ),
+            vol.Required("weight", default=float(weight)): num_selector(0.05, 5.0, 0.05),
+        }
+    )
+
+
+def pass_through_edit_schema(weight: float = 0.25) -> vol.Schema:
+    return vol.Schema(
+        {vol.Required("weight", default=float(weight)): num_selector(0.05, 5.0, 0.05)}
+    )
+
+
+# ---------------- UNCONTROLLED ZONES ----------------
+
+
+def uncontrolled_zone_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
+    d = defaults or {}
+    return vol.Schema(
+        {
+            vol.Required("name", default=d.get("name", "")): TextSelector(),
+            vol.Required(
+                "state_entities", default=list(d.get("state_entities", []))
+            ): entity_selector(["switch", "binary_sensor", "climate"], multiple=True),
+            vol.Required(
+                "hydraulic_weight", default=float(d.get("hydraulic_weight", 2.0))
+            ): num_selector(0.1, 20.0, 0.1),
+            vol.Required(
+                "normally_closed", default=bool(d.get("normally_closed", True))
+            ): BooleanSelector(),
+        }
+    )
+
+
+def uncontrolled_zone_payload(uz_id: str, user_input: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": uz_id,
+        "name": str(user_input["name"]),
+        "state_entities": [
+            str(e) for e in (user_input.get("state_entities") or []) if str(e).strip()
+        ],
+        "hydraulic_weight": float(user_input["hydraulic_weight"]),
+        "normally_closed": bool(user_input.get("normally_closed", True)),
+    }
+
+
+# ---------------- WINDOWS ----------------
+
+
+def window_schema(
+    zones: list[dict[str, Any]],
+    defaults: dict[str, Any] | None = None,
+) -> vol.Schema:
+    d = defaults or {}
+    cur_shgc = float(d.get("shgc", 0.50))
+    default_preset = str(d.get("glazing_preset") or glazing_preset_from_shgc(cur_shgc))
+    return vol.Schema(
+        {
+            vol.Required("name", default=d.get("name", "")): TextSelector(),
+            vol.Required("zone_id", default=d.get("zone_id", zones[0]["id"])): select_selector(
+                named_item_options(zones)
+            ),
+            vol.Required("width_cm", default=float(d.get("width_cm", 100.0))): num_selector(10, 500, 1),
+            vol.Required("height_cm", default=float(d.get("height_cm", 120.0))): num_selector(10, 400, 1),
+            vol.Required("azimuth_deg", default=float(d.get("azimuth_deg", 180.0))): num_selector(0, 360, 1),
+            vol.Required("tilt_deg", default=float(d.get("tilt_deg", 90.0))): num_selector(0, 90, 1),
+            vol.Required("glazing_shading"): collapsed_section(
+                {
+                    vol.Required("glazing_preset", default=default_preset): select_selector(
+                        ["double", "triple", "solar_control", "custom"],
+                        translation_key="glazing_preset",
+                    ),
+                    vol.Required("shgc", default=cur_shgc): num_selector(0.1, 0.9, 0.05),
+                    vol.Required(
+                        "shading_factor", default=float(d.get("shading_factor", 1.0))
+                    ): num_selector(0.1, 1.0, 0.05),
+                    vol.Required(
+                        "overhang_cutoff_deg", default=float(d.get("overhang_cutoff_deg", 90.0))
+                    ): num_selector(15, 90, 1),
+                    vol.Required(
+                        "azimuth_min_deg", default=float(d.get("azimuth_min_deg", 0.0))
+                    ): num_selector(0, 360, 1),
+                    vol.Required(
+                        "azimuth_max_deg", default=float(d.get("azimuth_max_deg", 360.0))
+                    ): num_selector(0, 360, 1),
+                }
+            ),
+            vol.Required("shutters"): collapsed_section(
+                {
+                    opt_entity_key("shutter_entity", d.get("shutter_entity")): entity_selector(
+                        "cover"
+                    ),
+                    vol.Required(
+                        "shutter_type",
+                        default=shutter_preset_from_attenuation(
+                            float(d.get("shutter_attenuation", 0.90))
+                        ),
+                    ): select_selector(list(SHUTTER_TYPE_PRESETS), translation_key="shutter_type"),
+                    vol.Required(
+                        "daytime_expected_closure",
+                        default=float(d.get("daytime_expected_closure", 0.0)),
+                    ): num_selector(0.0, 1.0, 0.05),
+                }
+            ),
+        }
+    )
+
+
+def window_payload_from_input(
+    wid: str,
+    flat: dict[str, Any],
+    existing: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    payload = dict(flat)
+    add_shgc = float(payload.get("shgc", 0.50))
+    preset = str(payload.pop("glazing_preset", "custom"))
+    payload.pop("add_another", None)
+    if preset in GLAZING_PRESETS:
+        if existing is None:
+            if abs(add_shgc - 0.50) < 1e-3:
+                add_shgc = GLAZING_PRESETS[preset]
+        else:
+            old_shgc = float(existing.get("shgc", 0.50))
+            old_preset = glazing_preset_from_shgc(old_shgc)
+            if preset != old_preset and abs(add_shgc - old_shgc) < 1e-3:
+                add_shgc = GLAZING_PRESETS[preset]
+    shutter_type = payload.pop("shutter_type", None)
+    if shutter_type in SHUTTER_TYPE_PRESETS:
+        payload["shutter_attenuation"] = SHUTTER_TYPE_PRESETS[shutter_type]
+    else:
+        payload["shutter_attenuation"] = float(payload.get("shutter_attenuation", 0.90))
+    payload["id"] = wid
+    payload["shgc"] = add_shgc
+    payload["shutter_entity"] = payload.get("shutter_entity") or None
+    return payload
+
+
+# ---------------- INTERNAL GAINS ----------------
+
+
+def gain_type_schema() -> vol.Schema:
+    return vol.Schema(
+        {
+            vol.Required("gain_type", default="power_sensor"): select_selector(
+                ["power_sensor", "state_step"], translation_key="gain_type"
+            )
+        }
+    )
+
+
+def gain_details_schema(
+    zones: list[dict[str, Any]],
+    gain_type: str,
+    defaults: dict[str, Any] | None = None,
+) -> vol.Schema:
+    d = defaults or {}
+    states = d.get("active_states", ["on", "run", "running", "preheating", "heating"])
+    states_str = ", ".join(states) if isinstance(states, list) else str(states)
+    zone_opts = named_item_options(zones)
+    zone_opts_opt = [{"value": "", "label": "(None)"}] + zone_opts
+    entity_domains: Any = (
+        "sensor" if gain_type == "power_sensor" else ["sensor", "binary_sensor", "switch"]
+    )
+    fields: dict[Any, Any] = {
+        vol.Required("name", default=d.get("name", "")): TextSelector(),
+        vol.Required("zone_id", default=d.get("zone_id", zones[0]["id"])): select_selector(zone_opts),
+        req_entity_key("entity_id", d.get("entity_id")): entity_selector(entity_domains),
+        vol.Required("efficiency", default=float(d.get("efficiency", 1.0))): num_selector(0.05, 2.0, 0.05),
+    }
+    if gain_type == "state_step":
+        default_fw = float(d.get("fixed_watts", 500.0)) if d else 500.0
+        fields[vol.Required("fixed_watts", default=default_fw)] = num_selector(0.0, 15000.0, 50.0)
+        fields[vol.Optional("active_states", default=states_str)] = TextSelector()
+
+    fields[vol.Required("secondary_bleed")] = collapsed_section(
+        {
+            vol.Optional(
+                "secondary_zone_id", default=d.get("secondary_zone_id") or ""
+            ): select_selector(zone_opts_opt),
+            vol.Required(
+                "secondary_fraction", default=float(d.get("secondary_fraction", 0.0))
+            ): num_selector(0.0, 1.0, 0.05),
+        }
+    )
+    return vol.Schema(fields)
+
+
+def gain_payload_from_input(
+    gid: str,
+    gain_type: str,
+    user_input: dict[str, Any],
+) -> dict[str, Any]:
+    flat = flatten_sections(user_input, ("secondary_bleed",))
+    payload: dict[str, Any] = {
+        "id": gid,
+        "name": flat["name"],
+        "zone_id": flat["zone_id"],
+        "entity_id": flat["entity_id"],
+        "gain_type": gain_type,
+        "efficiency": float(flat.get("efficiency", 1.0)),
+        "secondary_zone_id": flat.get("secondary_zone_id") or None,
+        "secondary_fraction": float(flat.get("secondary_fraction", 0.0)),
+    }
+    if gain_type == "state_step":
+        payload["fixed_watts"] = float(flat.get("fixed_watts", 0.0))
+        payload["active_states"] = [
+            s.strip() for s in str(flat.get("active_states", "")).split(",") if s.strip()
+        ]
+    else:
+        payload["fixed_watts"] = 0.0
+        payload["active_states"] = []
+    return payload
+
+
+# ---------------- COUPLINGS ----------------
+
+
+def coupling_schema(
+    zones: list[dict[str, Any]],
+    defaults: dict[str, Any] | None = None,
+) -> vol.Schema:
+    d = defaults or {}
+    zone_opts = named_item_options(zones)
+    second = zones[1]["id"] if len(zones) > 1 else zones[0]["id"]
+    return vol.Schema(
+        {
+            vol.Required("zone_a", default=d.get("zone_a", zones[0]["id"])): select_selector(zone_opts),
+            vol.Required("zone_b", default=d.get("zone_b", second)): select_selector(zone_opts),
+            vol.Required(
+                "conductance_wk", default=float(d.get("conductance_wk", 20.0))
+            ): num_selector(0.0, 200.0, 1.0),
+        }
+    )
+
+
+def coupling_options(
+    couplings: list[dict[str, Any]], zones: list[dict[str, Any]]
+) -> list[dict[str, str]]:
+    name_map = {z["id"]: z["name"] for z in zones}
+    return [
+        {
+            "value": c["id"],
+            "label": (
+                f"{name_map.get(c['zone_a'], c['zone_a'])} <-> "
+                f"{name_map.get(c['zone_b'], c['zone_b'])} ({c['conductance_wk']} W/K)"
+            ),
+        }
+        for c in couplings
+    ]
+
+
+# ---------------- SCHEDULE & PV ----------------
+
+
+def schedule_pv_schema(t: dict[str, Any], cur_hub: dict[str, Any]) -> vol.Schema:
+    pv_fields: dict[Any, Any] = {
+        opt_entity_key(CONF_PV_POWER_ENTITY, cur_hub.get(CONF_PV_POWER_ENTITY)): entity_selector(
+            "sensor"
+        ),
+        opt_entity_key(
+            CONF_GRID_EXPORT_ENTITY, cur_hub.get(CONF_GRID_EXPORT_ENTITY)
+        ): entity_selector("sensor"),
+        vol.Optional(
+            CONF_PV_FORECAST_ENTITIES,
+            default=list(cur_hub.get(CONF_PV_FORECAST_ENTITIES) or []),
+        ): entity_selector("sensor", multiple=True),
+        **_num_fields(t, _PV_NUMERIC_SPECS),
+    }
+    return vol.Schema(
+        {
+            opt_entity_key(
+                CONF_SCHEDULE_ENTITY, cur_hub.get(CONF_SCHEDULE_ENTITY)
+            ): entity_selector("schedule"),
+            vol.Required(
+                "solar_morning_forgiveness_c", default=t["solar_morning_forgiveness_c"]
+            ): num_selector(0.0, 1.0, 0.05),
+            vol.Required("pv_settings"): collapsed_section(pv_fields),
+        }
+    )
+
+
+# ---------------- TUNING ----------------
+
+
+def tuning_schema(
+    t: dict[str, Any],
+    *,
+    has_curve_ctrl: bool,
+    has_cooling: bool,
+) -> vol.Schema:
+    fields: dict[Any, Any] = {
+        vol.Required("always_on_weight", default=t["always_on_weight"]): num_selector(0.0, 30.0, 0.5),
+        vol.Required("nominal_hp_power_w", default=t["nominal_hp_power_w"]): num_selector(2000, 30000, 100),
+        vol.Required("min_safe_flow_weight", default=t["min_safe_flow_weight"]): num_selector(0.0, 30.0, 0.5),
+        vol.Required("min_safe_flow_mode", default=t["min_safe_flow_mode"]): select_selector(
+            MIN_SAFE_FLOW_MODES, translation_key="min_safe_flow_mode"
+        ),
+        vol.Required("min_active_flow_weight", default=t["min_active_flow_weight"]): num_selector(0.0, 20.0, 0.5),
+        vol.Required("min_dwell_minutes", default=t["min_dwell_minutes"]): num_selector(5, 120, 5),
+    }
+    if has_curve_ctrl:
+        fields[vol.Required("hp_curve_control")] = collapsed_section(
+            {
+                vol.Required(
+                    "hp_modulation_type",
+                    default=t.get("hp_modulation_type", HP_MODULATION_FIXED),
+                ): select_selector(HP_MODULATION_MODES, translation_key="hp_modulation_type"),
+                vol.Required(
+                    "hp_target_temp_ref",
+                    default=t.get("hp_target_temp_ref", HP_TARGET_REF_RETURN),
+                ): select_selector(HP_TARGET_REF_MODES, translation_key="hp_target_temp_ref"),
+                **_num_fields(t, _HP_CURVE_NUMERIC_SPECS),
+            }
+        )
+        fields[vol.Required("cycle_trim")] = collapsed_section(
+            {
+                vol.Required(
+                    "cycle_trim_enabled", default=bool(t["cycle_trim_enabled"])
+                ): BooleanSelector(),
+                **_num_fields(t, _CYCLE_TRIM_NUMERIC_SPECS),
+            }
+        )
+    fields[vol.Required("post_dhw")] = collapsed_section(
+        {
+            vol.Required(
+                "post_dhw_bonus_enabled", default=bool(t["post_dhw_bonus_enabled"])
+            ): BooleanSelector(),
+            **_num_fields(t, _POST_DHW_NUMERIC_SPECS),
+        }
+    )
+    if has_cooling:
+        fields[vol.Required("cooling_safety")] = collapsed_section(
+            {
+                vol.Required(
+                    "dew_point_guard_enabled", default=bool(t["dew_point_guard_enabled"])
+                ): BooleanSelector(),
+                vol.Required("dew_point_margin_c", default=t["dew_point_margin_c"]): num_selector(
+                    0.5, 5.0, 0.1
+                ),
+            }
+        )
+    fields[vol.Required("expert_weights")] = collapsed_section(
+        _num_fields(t, _EXPERT_WEIGHT_NUMERIC_SPECS)
+    )
+    return vol.Schema(fields)
+
+
+def validate_tuning_input(t: dict[str, Any]) -> str | None:
+    """Return an error translation key if tuning parameters are inconsistent, else None."""
+    if float(t["post_dhw_delay_minutes"]) >= float(t["post_dhw_window_end_minutes"]):
+        return "invalid_dhw_window"
+    if (
+        int(t["cycle_soft_trim_minutes"]) > int(t["cycle_hard_trim_minutes"])
+        or float(t["cycle_hard_trim_offset_k"]) > float(t["cycle_soft_trim_offset_k"])
+    ):
+        return "invalid_cycle_trim"
+    return None
