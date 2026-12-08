@@ -4,7 +4,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import logging
-import math
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
@@ -74,10 +73,21 @@ from .engine.schedule import (
     evaluate_ha_schedule_at,
     make_scheduler_card_evaluator,
 )
-from .engine.solar import compute_zone_solar_watts, solar_position
+from .telemetry import (
+    UNAVAILABLE_STATES as _UNAVAILABLE,
+    compute_live_solar_gains,
+    read_bool_opt,
+    read_controlled_valves,
+    read_cooling_active_opt,
+    read_float,
+    read_internal_gains_split,
+    read_power_w,
+    read_shutter_closures,
+    read_str_opt,
+    read_uncontrolled_valves,
+)
 
 _LOGGER = logging.getLogger(__name__)
-_UNAVAILABLE = {"unavailable", "unknown", "none", ""}
 
 
 @dataclass
@@ -440,82 +450,8 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             3.0, lambda: self.hass.async_create_task(self.async_request_refresh())
         )
 
-    def _read_float(self, entity_id: str | None) -> float | None:
-        if not entity_id:
-            return None
-        state = self.hass.states.get(entity_id)
-        if state is None or str(state.state).lower() in _UNAVAILABLE:
-            return None
-        try:
-            val = float(state.state)
-            return val if math.isfinite(val) else None
-        except (TypeError, ValueError):
-            return None
-
-    def _read_power_w(self, entity_id: str | None) -> float | None:
-        val = self._read_float(entity_id)
-        if val is None or not entity_id:
-            return None
-        state = self.hass.states.get(entity_id)
-        attrs = state.attributes if state is not None and state.attributes else {}
-        unit = str(attrs.get("unit_of_measurement", "")).strip().lower()
-        if unit in ("kw", "kwh"):
-            return val * 1000.0
-        return val
-
-    def _read_bool(self, entity_id: str | None) -> bool:
-        if not entity_id:
-            return False
-        state = self.hass.states.get(entity_id)
-        if state is None:
-            return False
-        return str(state.state).lower() == "on"
-
-    def _read_str(self, entity_id: str | None, default: str = "") -> str:
-        if not entity_id:
-            return default
-        state = self.hass.states.get(entity_id)
-        if state is None or str(state.state).lower() in _UNAVAILABLE:
-            return default
-        return str(state.state)
-
-    def _read_bool_opt(self, entity_id: str | None) -> bool | None:
-        if not entity_id:
-            return None
-        state = self.hass.states.get(entity_id)
-        if state is None or str(state.state).lower() in _UNAVAILABLE:
-            return None
-        return str(state.state).lower() == "on"
-
     def _read_cooling_active_opt(self, entity_id: str | None) -> bool | None:
-        if not entity_id:
-            return None
-        state = self.hass.states.get(entity_id)
-        if state is None or str(state.state).lower() in _UNAVAILABLE:
-            return None
-        attrs = getattr(state, "attributes", None) or {}
-        if str(attrs.get("hvac_action", "")).lower() == "cooling":
-            return True
-        val = str(state.state).strip().lower()
-        return val in {"on", "true", "cool", "cooling", "active"}
-
-    def _read_uncontrolled_entity_open(
-        self, entity_id: str | None, normally_closed: bool = True
-    ) -> bool | None:
-        """Read whether an uncontrolled zone entity (switch, binary_sensor, or climate) is open."""
-        if not entity_id:
-            return None
-        state = self.hass.states.get(entity_id)
-        if state is None or str(state.state).lower() in _UNAVAILABLE:
-            return None
-        if entity_id.startswith("climate."):
-            attrs = getattr(state, "attributes", None) or {}
-            action = attrs.get("hvac_action")
-            if action is not None and str(action).strip().lower() not in _UNAVAILABLE:
-                return str(action).strip().lower() in {"heating", "preheating", "cooling"}
-            return str(state.state).strip().lower() in {"heating", "preheating", "cooling", "on"}
-        raw_on = str(state.state).strip().lower() == "on"
-        return raw_on if normally_closed else (not raw_on)
+        return read_cooling_active_opt(self.hass, entity_id)
 
     def _resolve_zone_climate_entity_ids(self) -> dict[str, str]:
         """Map each zone id to its HA climate entity_id for Scheduler Card auto-discovery."""
@@ -677,71 +613,10 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
 
         return [[per_zone_steps[i][k] for i in range(len(zones))] for k in range(n_steps)]
 
-    def _read_str_opt(self, entity_id: str | None) -> str | None:
-        if not entity_id:
-            return None
-        state = self.hass.states.get(entity_id)
-        if state is None or str(state.state).lower() in _UNAVAILABLE:
-            return None
-        return str(state.state)
-
-    def _read_shutter_closures(self) -> dict[str, float]:
-        closures: dict[str, float] = {}
-        for win in self.system_config.windows:
-            eid = win.shutter_entity
-            if not eid or eid in closures:
-                continue
-            state = self.hass.states.get(eid)
-            if state is None or str(state.state).lower() in _UNAVAILABLE:
-                closures[eid] = 0.0
-                continue
-            pos = state.attributes.get("current_position") if state.attributes else None
-            if pos is not None:
-                try:
-                    closures[eid] = max(0.0, min(1.0, 1.0 - float(pos) / 100.0))
-                    continue
-                except (TypeError, ValueError):
-                    pass
-            closures[eid] = 1.0 if str(state.state).lower() == "closed" else 0.0
-        return closures
-
     def _read_internal_gains_split(self) -> tuple[dict[str, float], dict[str, float]]:
-        """Return (total_watts, fast_burst_watts) per zone for observer vs. horizon decay.
-
-        Power sensors above 600 W (e.g., oven preheat, kettle) have their excess treated
-        as short bursts (15-min tau in MPC horizon) while still credited in full to EKF.
-        """
-        q_int: dict[str, float] = {z.id: 0.0 for z in self.system_config.zones}
-        q_burst: dict[str, float] = {z.id: 0.0 for z in self.system_config.zones}
-        for gain in self.system_config.gains:
-            w = 0.0
-            w_burst = 0.0
-            if gain.gain_type == "power_sensor":
-                p = self._read_float(gain.entity_id)
-                if p is not None and p > 0.0:
-                    w = p * gain.efficiency
-                    w_burst = max(0.0, w - 600.0)
-            else:
-                st = self._read_str(gain.entity_id).lower()
-                if st in [s.lower() for s in gain.active_states]:
-                    w = gain.fixed_watts * gain.efficiency
-
-            if w <= 0.0:
-                continue
-            if gain.secondary_zone_id and gain.secondary_zone_id in q_int:
-                frac = max(0.0, min(1.0, gain.secondary_fraction))
-                q_int[gain.secondary_zone_id] += w * frac
-                q_burst[gain.secondary_zone_id] += w_burst * frac
-                if gain.zone_id in q_int:
-                    q_int[gain.zone_id] += w * (1.0 - frac)
-                    q_burst[gain.zone_id] += w_burst * (1.0 - frac)
-            elif gain.zone_id in q_int:
-                q_int[gain.zone_id] += w
-                q_burst[gain.zone_id] += w_burst
-        return q_int, q_burst
-
-    def _read_internal_gains(self) -> dict[str, float]:
-        return self._read_internal_gains_split()[0]
+        return read_internal_gains_split(
+            self.hass, self.system_config.zones, self.system_config.gains
+        )
 
     async def _fetch_weather_forecast(
         self,
@@ -749,7 +624,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         cloud_override_entity: str | None,
         fallback_temp: float,
     ) -> tuple[list[ForecastStep], float | None, str | None, dict[str, Any]]:
-        cloud_override = self._read_float(cloud_override_entity)
+        cloud_override = read_float(self.hass, cloud_override_entity)
         cur_cloud: float | None = None
         cloud_source = "default"
         if cloud_override is not None:
@@ -848,53 +723,13 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
 
     def _read_outdoor_temp(self) -> tuple[float, bool]:
         """Read outdoor temperature with fallback to last valid reading or 5.0°C."""
-        t_out_raw = self._read_float(self._hub_val(CONF_OUTDOOR_TEMP_ENTITY))
+        t_out_raw = read_float(self.hass, self._hub_val(CONF_OUTDOOR_TEMP_ENTITY))
         if t_out_raw is not None:
             self._last_valid_outdoor_temp = t_out_raw
             return t_out_raw, True
         if self._last_valid_outdoor_temp is not None:
             return self._last_valid_outdoor_temp, False
         return 5.0, False
-
-    def _read_controlled_valves(self) -> dict[str, bool]:
-        """Read live controlled manifold valve states with last-known fallback."""
-        valve_open: dict[str, bool] = {}
-        for z in self.system_config.zones:
-            if not z.valve_entities:
-                valve_open[z.id] = False
-                continue
-            raw_vals = [self._read_bool_opt(eid) for eid in z.valve_entities]
-            known = [v for v in raw_vals if v is not None]
-            if not known:
-                valve_open[z.id] = self._last_known_valves.get(z.id, False)
-            else:
-                raw_on = any(known)
-                val = raw_on if z.normally_closed else (not raw_on)
-                valve_open[z.id] = val
-                self._last_known_valves[z.id] = val
-        return valve_open
-
-    def _read_uncontrolled_valves(self) -> dict[str, bool]:
-        """Read live uncontrolled zone valve/climate states with last-known fallback."""
-        uncontrolled_valve_open: dict[str, bool] = {}
-        for uz in self.system_config.uncontrolled_zones:
-            if not uz.state_entities:
-                uncontrolled_valve_open[uz.id] = False
-                continue
-            raw_vals = [
-                self._read_uncontrolled_entity_open(eid, normally_closed=uz.normally_closed)
-                for eid in uz.state_entities
-            ]
-            known = [v for v in raw_vals if v is not None]
-            if not known:
-                uncontrolled_valve_open[uz.id] = self._last_known_uncontrolled_valves.get(
-                    uz.id, False
-                )
-            else:
-                val = any(known)
-                uncontrolled_valve_open[uz.id] = val
-                self._last_known_uncontrolled_valves[uz.id] = val
-        return uncontrolled_valve_open
 
     def _update_hp_cycle_state(
         self,
@@ -974,15 +809,20 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         cur_cond: str | None,
     ) -> TelemetrySnapshot:
         """Collect all HA sensor states into a TelemetrySnapshot and update cycle timers."""
-        zone_temps = {z.id: self._read_float(z.temp_entity) for z in self.system_config.zones}
+        hass = self.hass
+        zone_temps = {z.id: read_float(hass, z.temp_entity) for z in self.system_config.zones}
         zone_hums = {
-            z.id: self._read_float(z.humidity_entity) for z in self.system_config.zones
+            z.id: read_float(hass, z.humidity_entity) for z in self.system_config.zones
         }
-        valve_open = self._read_controlled_valves()
-        uncontrolled_valve_open = self._read_uncontrolled_valves()
+        valve_open = read_controlled_valves(
+            hass, self.system_config.zones, self._last_known_valves
+        )
+        uncontrolled_valve_open = read_uncontrolled_valves(
+            hass, self.system_config.uncontrolled_zones, self._last_known_uncontrolled_valves
+        )
 
         comp_ent = self._hub_val(CONF_COMPRESSOR_ENTITY)
-        comp_raw = self._read_bool_opt(comp_ent)
+        comp_raw = read_bool_opt(hass, comp_ent)
         if comp_raw is not None:
             self._last_comp_on = comp_raw
             comp_on = comp_raw
@@ -992,7 +832,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             comp_on = False
 
         status_ent = self._hub_val(CONF_HP_STATUS_ENTITY)
-        status_raw = self._read_str_opt(status_ent)
+        status_raw = read_str_opt(hass, status_ent)
         if status_raw is not None:
             self._last_hp_status = status_raw
             hp_status = status_raw
@@ -1001,7 +841,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         else:
             hp_status = "no_request"
 
-        hp_heat_raw = self._read_float(self._hub_val(CONF_HP_HEAT_OUTPUT_ENTITY))
+        hp_heat_raw = read_float(hass, self._hub_val(CONF_HP_HEAT_OUTPUT_ENTITY))
         # Handle either kW or W sensor automatically
         hp_heat_w = (
             hp_heat_raw * 1000.0
@@ -1009,9 +849,9 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             else hp_heat_raw
         )
 
-        brine_in_c = self._read_float(self._hub_val(CONF_BRINE_IN_ENTITY))
+        brine_in_c = read_float(hass, self._hub_val(CONF_BRINE_IN_ENTITY))
         hp_target_ent = self._hub_val(CONF_HP_TARGET_TEMP_ENTITY)
-        hp_target_temp_c = self._read_float(hp_target_ent)
+        hp_target_temp_c = read_float(hass, hp_target_ent)
         hp_target_temp_unavail = bool(hp_target_ent) and (hp_target_temp_c is None)
 
         (
@@ -1021,13 +861,13 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             cycle_fatigue_min,
         ) = self._update_hp_cycle_state(now_ts, comp_on, hp_status)
 
-        pv_power_w = self._read_power_w(self._hub_val(CONF_PV_POWER_ENTITY))
-        grid_export_w = self._read_power_w(self._hub_val(CONF_GRID_EXPORT_ENTITY))
+        pv_power_w = read_power_w(hass, self._hub_val(CONF_PV_POWER_ENTITY))
+        grid_export_w = read_power_w(hass, self._hub_val(CONF_GRID_EXPORT_ENTITY))
         pv_fc_ents = self._hub_val(CONF_PV_FORECAST_ENTITIES) or []
         if isinstance(pv_fc_ents, str):
             pv_fc_ents = [pv_fc_ents]
         pv_fc_vals = [
-            v for v in (self._read_power_w(eid) for eid in pv_fc_ents) if v is not None
+            v for v in (read_power_w(hass, eid) for eid in pv_fc_ents) if v is not None
         ]
         pv_forecast_next_hour_w = sum(pv_fc_vals) if pv_fc_vals else None
 
@@ -1049,16 +889,14 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             compressor_on=comp_on,
             hp_status=hp_status,
             hp_heat_output_w=hp_heat_w,
-            flow_in_temp=self._read_float(self._hub_val(CONF_FLOW_IN_ENTITY)),
-            flow_out_temp=self._read_float(self._hub_val(CONF_FLOW_OUT_ENTITY)),
+            flow_in_temp=read_float(hass, self._hub_val(CONF_FLOW_IN_ENTITY)),
+            flow_out_temp=read_float(hass, self._hub_val(CONF_FLOW_OUT_ENTITY)),
             outdoor_temp=t_out,
             cooling_active=cooling_active,
-            shutter_closures=self._read_shutter_closures(),
+            shutter_closures=read_shutter_closures(hass, self.system_config.windows),
             cloud_coverage_pct=cur_cloud,
             weather_condition=cur_cond,
-            hp_offset_k=self._read_float(
-                self._hub_val(CONF_HP_OFFSET_ENTITY)
-            ),
+            hp_offset_k=read_float(hass, self._hub_val(CONF_HP_OFFSET_ENTITY)),
             heating_cycle_age_s=heating_cycle_age_s,
             compressor_cycle_age_s=compressor_cycle_age_s,
             cycle_fatigue_min=cycle_fatigue_min,
@@ -1081,28 +919,16 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         shutter_closures: dict[str, float],
     ) -> tuple[dict[str, float], float, str | None, float | None]:
         """Compute live per-zone solar gains (W) with optional pyranometer override scaling."""
-        cur_el, _ = solar_position(
-            now_utc, self.system_config.latitude, self.system_config.longitude
-        )
-        q_sol_now, ghi_now = compute_zone_solar_watts(
+        return compute_live_solar_gains(
+            self.hass,
             self.system_config,
+            self.observer.solar_mult,
             now_utc,
             cur_cloud,
             cur_cond,
             shutter_closures,
-            is_future_forecast=False,
-            current_sun_elevation_deg=cur_el,
-            solar_multipliers=self.observer.solar_mult,
+            self._hub_val(CONF_SOLAR_IRRADIANCE_ENTITY),
         )
-        solar_override_entity = self._hub_val(CONF_SOLAR_IRRADIANCE_ENTITY)
-        solar_override_wm2 = self._read_float(solar_override_entity)
-        effective_ghi_wm2 = ghi_now
-        if solar_override_wm2 is not None and solar_override_wm2 >= 0.0:
-            effective_ghi_wm2 = solar_override_wm2
-            if cur_el > 5.0 and ghi_now > 20.0:
-                scale = max(0.1, min(1.5, solar_override_wm2 / ghi_now))
-                q_sol_now = {zid: val * scale for zid, val in q_sol_now.items()}
-        return q_sol_now, effective_ghi_wm2, solar_override_entity, solar_override_wm2
 
     def _prepare_optimizer_valves(
         self, valve_open: dict[str, bool]
