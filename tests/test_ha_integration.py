@@ -97,10 +97,12 @@ def test_json_manifests_and_syntax():
     assert "self.config_entry =" not in cf_text
 
     # Verify EntitySelector keys never receive empty-string defaults
-    assert 'default=d.get("shutter_entity") or ""' not in cf_text
-    assert 'default=d.get("humidity_entity") or ""' not in cf_text
-    assert 'default=d.get("temp_entity", "")' not in cf_text
-    assert 'default=d.get("entity_id", "")' not in cf_text
+    cs_text = (COMP_DIR / "config_schemas.py").read_text()
+    for text in (cf_text, cs_text):
+        assert 'default=d.get("shutter_entity") or ""' not in text
+        assert 'default=d.get("humidity_entity") or ""' not in text
+        assert 'default=d.get("temp_entity", "")' not in text
+        assert 'default=d.get("entity_id", "")' not in text
 
     # Verify HA 2026.11 ClimateEntity & DeviceInfo API (no deprecated names)
     climate_text = (COMP_DIR / "climate.py").read_text()
@@ -2500,5 +2502,55 @@ def test_options_flow_pass_through_add_edit_remove_and_cleanup():
         # Remove remaining link
         await flow.async_step_pass_through_remove({"target_id": f"living::{PASS_THROUGH_SOURCE_AOZ}"})
         assert liv["pass_through_links"] == []
+
+    asyncio.run(_run())
+
+
+def test_hub_settings_merges_without_leaking_collections():
+    from types import SimpleNamespace
+    from custom_components.hydronic_mpc.config_flow import HydronicMPCOptionsFlow
+    from custom_components.hydronic_mpc.const import CONF_HUB, CONF_TUNING, CONF_ZONES
+
+    flow = HydronicMPCOptionsFlow()
+    flow.async_show_form = lambda **kw: kw
+    flow.async_show_menu = lambda **kw: kw
+    flow.config_entry = SimpleNamespace(
+        entry_id="entry_hub_merge",
+        data={
+            "hub_name": "My Hub",
+            "compressor_entity": "binary_sensor.comp",
+            "hp_status_entity": "sensor.hp_status",
+            "outdoor_temp_entity": "sensor.t_out",
+            "brine_in_entity": "sensor.brine_in",
+            CONF_ZONES: [{"id": "living", "name": "Living"}],
+            CONF_TUNING: {"always_on_weight": 6.0},
+        },
+        options={
+            CONF_HUB: {
+                "pv_power_entity": "sensor.pv_power",
+                "schedule_entity": "schedule.home",
+            }
+        },
+    )
+
+    async def _run():
+        await flow.async_step_hub_settings(
+            {
+                "hub_name": "Updated Hub",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "outdoor_temp_entity": "sensor.t_out",
+                "optional_hp_sensors": {},
+                "weather_overrides": {},
+                "hp_curve_control": {},
+            }
+        )
+        hub = flow._get_draft()[CONF_HUB]
+        assert hub["hub_name"] == "Updated Hub"
+        assert hub["brine_in_entity"] is None
+        assert hub["pv_power_entity"] == "sensor.pv_power"
+        assert hub["schedule_entity"] == "schedule.home"
+        assert CONF_ZONES not in hub
+        assert CONF_TUNING not in hub
 
     asyncio.run(_run())

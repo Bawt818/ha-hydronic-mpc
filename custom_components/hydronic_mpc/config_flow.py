@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import copy
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, OptionsFlow
 from homeassistant.core import callback
@@ -65,6 +65,17 @@ from .engine.models import TuningConfig
 
 # Re-export for backwards compatibility with existing callers/tests
 _zone_payload_from_input = zone_payload_from_input
+
+_NON_HUB_DATA_KEYS: frozenset[str] = frozenset(
+    {
+        CONF_ZONES,
+        CONF_UNCONTROLLED_ZONES,
+        CONF_WINDOWS,
+        CONF_GAINS,
+        CONF_COUPLINGS,
+        CONF_TUNING,
+    }
+)
 
 
 class HydronicMPCConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -137,31 +148,19 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         self._pending_title: str | None = None
 
     def _opts(self) -> dict[str, Any]:
+        opts = self.config_entry.options
+        data = self.config_entry.data
         return {
-            CONF_HUB: copy.deepcopy(self.config_entry.options.get(CONF_HUB, {})),
-            CONF_ZONES: copy.deepcopy(
-                self.config_entry.options.get(CONF_ZONES, self.config_entry.data.get(CONF_ZONES, []))
-            ),
+            CONF_HUB: copy.deepcopy(opts.get(CONF_HUB, {})),
+            CONF_ZONES: copy.deepcopy(opts.get(CONF_ZONES, data.get(CONF_ZONES, []))),
             CONF_UNCONTROLLED_ZONES: copy.deepcopy(
-                self.config_entry.options.get(
-                    CONF_UNCONTROLLED_ZONES,
-                    self.config_entry.data.get(CONF_UNCONTROLLED_ZONES, []),
-                )
+                opts.get(CONF_UNCONTROLLED_ZONES, data.get(CONF_UNCONTROLLED_ZONES, []))
             ),
-            CONF_WINDOWS: copy.deepcopy(
-                self.config_entry.options.get(CONF_WINDOWS, self.config_entry.data.get(CONF_WINDOWS, []))
-            ),
-            CONF_GAINS: copy.deepcopy(
-                self.config_entry.options.get(CONF_GAINS, self.config_entry.data.get(CONF_GAINS, []))
-            ),
-            CONF_COUPLINGS: copy.deepcopy(
-                self.config_entry.options.get(CONF_COUPLINGS, self.config_entry.data.get(CONF_COUPLINGS, []))
-            ),
+            CONF_WINDOWS: copy.deepcopy(opts.get(CONF_WINDOWS, data.get(CONF_WINDOWS, []))),
+            CONF_GAINS: copy.deepcopy(opts.get(CONF_GAINS, data.get(CONF_GAINS, []))),
+            CONF_COUPLINGS: copy.deepcopy(opts.get(CONF_COUPLINGS, data.get(CONF_COUPLINGS, []))),
             CONF_TUNING: copy.deepcopy(
-                self.config_entry.options.get(
-                    CONF_TUNING,
-                    self.config_entry.data.get(CONF_TUNING, TuningConfig().to_dict()),
-                )
+                opts.get(CONF_TUNING, data.get(CONF_TUNING, TuningConfig().to_dict()))
             ),
         }
 
@@ -171,10 +170,14 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         return self._draft
 
     def _merged_hub(self, draft: dict[str, Any]) -> dict[str, Any]:
-        cur = dict(self.config_entry.data)
+        cur = {
+            k: v
+            for k, v in self.config_entry.data.items()
+            if k not in _NON_HUB_DATA_KEYS
+        }
         draft_hub = draft.get(CONF_HUB)
         if isinstance(draft_hub, dict):
-            cur.update(draft_hub)
+            cur.update({k: v for k, v in draft_hub.items() if k not in _NON_HUB_DATA_KEYS})
         explicit_offset = (
             isinstance(draft_hub, dict) and CONF_HP_OFFSET_ENTITY in draft_hub
         ) or (CONF_HP_OFFSET_ENTITY in self.config_entry.data)
@@ -189,6 +192,51 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         existing: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return window_payload_from_input(wid, flat, existing=existing)
+
+    # ---------------- SHARED CRUD HELPERS ----------------
+
+    def _find_selected_index(self, collection_key: str) -> int | None:
+        items = self._get_draft()[collection_key]
+        return next((i for i, item in enumerate(items) if item["id"] == self._selected_id), None)
+
+    @staticmethod
+    def _prune_pass_through_source(draft: dict[str, Any], source_id: str) -> None:
+        for z in draft[CONF_ZONES]:
+            z["pass_through_links"] = [
+                l for l in z.get("pass_through_links", []) if l.get("source") != source_id
+            ]
+
+    async def _step_pick_edit(
+        self,
+        step_id: str,
+        options: list[dict[str, str]],
+        next_step: Callable[[], Awaitable[Any]],
+        empty_step: Callable[[], Awaitable[Any]],
+        user_input: dict[str, Any] | None,
+    ) -> Any:
+        if not options:
+            return await empty_step()
+        if user_input is not None:
+            self._selected_id = user_input["target_id"]
+            return await next_step()
+        return self.async_show_form(step_id=step_id, data_schema=target_picker_schema(options))
+
+    async def _step_pick_remove(
+        self,
+        step_id: str,
+        options: list[dict[str, str]],
+        on_remove: Callable[[str], None],
+        return_step: Callable[[], Awaitable[Any]],
+        user_input: dict[str, Any] | None,
+    ) -> Any:
+        if not options:
+            return await return_step()
+        if user_input is not None:
+            on_remove(user_input["target_id"])
+            return await return_step()
+        return self.async_show_form(step_id=step_id, data_schema=target_picker_schema(options))
+
+    # ---------------- ROOT & FINISH ----------------
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> Any:
         return self.async_show_menu(
@@ -226,32 +274,27 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         return self.async_create_entry(title="", data=draft)
 
     # ---------------- HUB & WEATHER ----------------
+
     async def async_step_hub_settings(self, user_input: dict[str, Any] | None = None) -> Any:
         draft = self._get_draft()
         cur = self._merged_hub(draft)
 
         if user_input is not None:
             cleaned = flatten_sections(user_input, HUB_ENTITY_SECTION_KEYS)
+            merged = dict(cur)
+            merged.update(cleaned)
             for k in HUB_OPTIONAL_ENTITY_KEYS:
-                if not cleaned.get(k):
-                    cleaned[k] = None
-            # Preserve PV & schedule entities configured in schedule_pv
-            cleaned[CONF_PV_POWER_ENTITY] = cur.get(CONF_PV_POWER_ENTITY) or None
-            cleaned[CONF_GRID_EXPORT_ENTITY] = cur.get(CONF_GRID_EXPORT_ENTITY) or None
-            cleaned[CONF_PV_FORECAST_ENTITIES] = list(cur.get(CONF_PV_FORECAST_ENTITIES) or [])
-            cleaned[CONF_SCHEDULE_ENTITY] = cur.get(CONF_SCHEDULE_ENTITY) or None
-            draft[CONF_HUB] = cleaned
-            new_title = cleaned.get(CONF_HUB_NAME)
+                merged[k] = cleaned.get(k) or None
+            draft[CONF_HUB] = merged
+            new_title = merged.get(CONF_HUB_NAME)
             if new_title:
                 self._pending_title = str(new_title)
             return await self.async_step_init()
 
-        return self.async_show_form(
-            step_id="hub_settings",
-            data_schema=hub_form_schema(cur),
-        )
+        return self.async_show_form(step_id="hub_settings", data_schema=hub_form_schema(cur))
 
     # ---------------- ZONES ----------------
+
     async def async_step_manage_zones(self, user_input: dict[str, Any] | None = None) -> Any:
         return self.async_show_menu(
             step_id="manage_zones",
@@ -274,21 +317,17 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         return self.async_show_form(step_id="zone_add", data_schema=zone_form_schema())
 
     async def async_step_zone_edit(self, user_input: dict[str, Any] | None = None) -> Any:
-        draft = self._get_draft()
-        zones = draft[CONF_ZONES]
-        if not zones:
-            return await self.async_step_manage_zones()
-        if user_input is not None:
-            self._selected_id = user_input["target_id"]
-            return await self.async_step_zone_edit_form()
-        return self.async_show_form(
-            step_id="zone_edit",
-            data_schema=target_picker_schema(named_item_options(zones)),
+        return await self._step_pick_edit(
+            "zone_edit",
+            named_item_options(self._get_draft()[CONF_ZONES]),
+            self.async_step_zone_edit_form,
+            self.async_step_manage_zones,
+            user_input,
         )
 
     async def async_step_zone_edit_form(self, user_input: dict[str, Any] | None = None) -> Any:
         draft = self._get_draft()
-        idx = next((i for i, z in enumerate(draft[CONF_ZONES]) if z["id"] == self._selected_id), None)
+        idx = self._find_selected_index(CONF_ZONES)
         if idx is None:
             return await self.async_step_manage_zones()
         cur = draft[CONF_ZONES][idx]
@@ -299,30 +338,28 @@ class HydronicMPCOptionsFlow(OptionsFlow):
 
     async def async_step_zone_remove(self, user_input: dict[str, Any] | None = None) -> Any:
         draft = self._get_draft()
-        zones = draft[CONF_ZONES]
-        if not zones:
-            return await self.async_step_manage_zones()
-        if user_input is not None:
-            rid = user_input["target_id"]
-            draft[CONF_ZONES] = [z for z in zones if z["id"] != rid]
+
+        def _remove(rid: str) -> None:
+            draft[CONF_ZONES] = [z for z in draft[CONF_ZONES] if z["id"] != rid]
             draft[CONF_WINDOWS] = [w for w in draft[CONF_WINDOWS] if w["zone_id"] != rid]
             draft[CONF_GAINS] = [g for g in draft[CONF_GAINS] if g["zone_id"] != rid]
             draft[CONF_COUPLINGS] = [
                 c for c in draft[CONF_COUPLINGS] if c["zone_a"] != rid and c["zone_b"] != rid
             ]
-            for z in draft[CONF_ZONES]:
-                z["pass_through_links"] = [
-                    l for l in z.get("pass_through_links", []) if l.get("source") != rid
-                ]
+            self._prune_pass_through_source(draft, rid)
             if rid not in self._removed_zone_ids:
                 self._removed_zone_ids.append(rid)
-            return await self.async_step_manage_zones()
-        return self.async_show_form(
-            step_id="zone_remove",
-            data_schema=target_picker_schema(named_item_options(zones)),
+
+        return await self._step_pick_remove(
+            "zone_remove",
+            named_item_options(draft[CONF_ZONES]),
+            _remove,
+            self.async_step_manage_zones,
+            user_input,
         )
 
     # ---------------- PASS-THROUGH PIPES ----------------
+
     async def async_step_manage_pass_through(
         self, user_input: dict[str, Any] | None = None
     ) -> Any:
@@ -373,16 +410,12 @@ class HydronicMPCOptionsFlow(OptionsFlow):
     async def async_step_pass_through_edit(
         self, user_input: dict[str, Any] | None = None
     ) -> Any:
-        draft = self._get_draft()
-        opts = pass_through_link_options(draft)
-        if not opts:
-            return await self.async_step_manage_pass_through()
-        if user_input is not None:
-            self._selected_id = user_input["target_id"]
-            return await self.async_step_pass_through_edit_form()
-        return self.async_show_form(
-            step_id="pass_through_edit",
-            data_schema=target_picker_schema(opts),
+        return await self._step_pick_edit(
+            "pass_through_edit",
+            pass_through_link_options(self._get_draft()),
+            self.async_step_pass_through_edit_form,
+            self.async_step_manage_pass_through,
+            user_input,
         )
 
     async def async_step_pass_through_edit_form(
@@ -410,24 +443,26 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> Any:
         draft = self._get_draft()
-        opts = pass_through_link_options(draft)
-        if not opts:
-            return await self.async_step_manage_pass_through()
-        if user_input is not None:
-            zid, src = user_input["target_id"].split("::", 1)
+
+        def _remove(target_id: str) -> None:
+            zid, src = target_id.split("::", 1)
             for z in draft[CONF_ZONES]:
                 if z["id"] == zid:
                     z["pass_through_links"] = [
                         l for l in z.get("pass_through_links", []) if l.get("source") != src
                     ]
                     break
-            return await self.async_step_manage_pass_through()
-        return self.async_show_form(
-            step_id="pass_through_remove",
-            data_schema=target_picker_schema(opts),
+
+        return await self._step_pick_remove(
+            "pass_through_remove",
+            pass_through_link_options(draft),
+            _remove,
+            self.async_step_manage_pass_through,
+            user_input,
         )
 
     # ---------------- UNCONTROLLED ZONES ----------------
+
     async def async_step_manage_uncontrolled_zones(
         self, user_input: dict[str, Any] | None = None
     ) -> Any:
@@ -446,16 +481,16 @@ class HydronicMPCOptionsFlow(OptionsFlow):
     ) -> Any:
         draft = self._get_draft()
         if user_input is not None:
-            entities = [str(e) for e in (user_input.get("state_entities") or []) if str(e).strip()]
-            if not entities:
+            payload = uncontrolled_zone_payload("", user_input)
+            if not payload["state_entities"]:
                 return self.async_show_form(
                     step_id="uncontrolled_zone_add",
                     data_schema=uncontrolled_zone_schema(user_input),
                     errors={"base": "missing_state_entities"},
                 )
             existing_ids = {u["id"] for u in draft[CONF_UNCONTROLLED_ZONES]}
-            uz_id = unique_id(user_input["name"], existing_ids)
-            draft[CONF_UNCONTROLLED_ZONES].append(uncontrolled_zone_payload(uz_id, user_input))
+            payload["id"] = unique_id(user_input["name"], existing_ids)
+            draft[CONF_UNCONTROLLED_ZONES].append(payload)
             return await self.async_step_manage_uncontrolled_zones()
         return self.async_show_form(
             step_id="uncontrolled_zone_add",
@@ -465,38 +500,31 @@ class HydronicMPCOptionsFlow(OptionsFlow):
     async def async_step_uncontrolled_zone_edit(
         self, user_input: dict[str, Any] | None = None
     ) -> Any:
-        draft = self._get_draft()
-        uzones = draft[CONF_UNCONTROLLED_ZONES]
-        if not uzones:
-            return await self.async_step_manage_uncontrolled_zones()
-        if user_input is not None:
-            self._selected_id = user_input["target_id"]
-            return await self.async_step_uncontrolled_zone_edit_form()
-        return self.async_show_form(
-            step_id="uncontrolled_zone_edit",
-            data_schema=target_picker_schema(named_item_options(uzones)),
+        return await self._step_pick_edit(
+            "uncontrolled_zone_edit",
+            named_item_options(self._get_draft()[CONF_UNCONTROLLED_ZONES]),
+            self.async_step_uncontrolled_zone_edit_form,
+            self.async_step_manage_uncontrolled_zones,
+            user_input,
         )
 
     async def async_step_uncontrolled_zone_edit_form(
         self, user_input: dict[str, Any] | None = None
     ) -> Any:
         draft = self._get_draft()
-        idx = next(
-            (i for i, u in enumerate(draft[CONF_UNCONTROLLED_ZONES]) if u["id"] == self._selected_id),
-            None,
-        )
+        idx = self._find_selected_index(CONF_UNCONTROLLED_ZONES)
         if idx is None:
             return await self.async_step_manage_uncontrolled_zones()
         cur = draft[CONF_UNCONTROLLED_ZONES][idx]
         if user_input is not None:
-            entities = [str(e) for e in (user_input.get("state_entities") or []) if str(e).strip()]
-            if not entities:
+            payload = uncontrolled_zone_payload(cur["id"], user_input)
+            if not payload["state_entities"]:
                 return self.async_show_form(
                     step_id="uncontrolled_zone_edit_form",
                     data_schema=uncontrolled_zone_schema(user_input),
                     errors={"base": "missing_state_entities"},
                 )
-            draft[CONF_UNCONTROLLED_ZONES][idx] = uncontrolled_zone_payload(cur["id"], user_input)
+            draft[CONF_UNCONTROLLED_ZONES][idx] = payload
             return await self.async_step_manage_uncontrolled_zones()
         return self.async_show_form(
             step_id="uncontrolled_zone_edit_form",
@@ -507,23 +535,23 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> Any:
         draft = self._get_draft()
-        uzones = draft[CONF_UNCONTROLLED_ZONES]
-        if not uzones:
-            return await self.async_step_manage_uncontrolled_zones()
-        if user_input is not None:
-            rid = user_input["target_id"]
-            draft[CONF_UNCONTROLLED_ZONES] = [u for u in uzones if u["id"] != rid]
-            for z in draft[CONF_ZONES]:
-                z["pass_through_links"] = [
-                    l for l in z.get("pass_through_links", []) if l.get("source") != rid
-                ]
-            return await self.async_step_manage_uncontrolled_zones()
-        return self.async_show_form(
-            step_id="uncontrolled_zone_remove",
-            data_schema=target_picker_schema(named_item_options(uzones)),
+
+        def _remove(rid: str) -> None:
+            draft[CONF_UNCONTROLLED_ZONES] = [
+                u for u in draft[CONF_UNCONTROLLED_ZONES] if u["id"] != rid
+            ]
+            self._prune_pass_through_source(draft, rid)
+
+        return await self._step_pick_remove(
+            "uncontrolled_zone_remove",
+            named_item_options(draft[CONF_UNCONTROLLED_ZONES]),
+            _remove,
+            self.async_step_manage_uncontrolled_zones,
+            user_input,
         )
 
     # ---------------- WINDOWS ----------------
+
     async def async_step_manage_windows(self, user_input: dict[str, Any] | None = None) -> Any:
         return self.async_show_menu(
             step_id="manage_windows",
@@ -551,21 +579,17 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         )
 
     async def async_step_window_edit(self, user_input: dict[str, Any] | None = None) -> Any:
-        draft = self._get_draft()
-        wins = draft[CONF_WINDOWS]
-        if not wins:
-            return await self.async_step_manage_windows()
-        if user_input is not None:
-            self._selected_id = user_input["target_id"]
-            return await self.async_step_window_edit_form()
-        return self.async_show_form(
-            step_id="window_edit",
-            data_schema=target_picker_schema(named_item_options(wins)),
+        return await self._step_pick_edit(
+            "window_edit",
+            named_item_options(self._get_draft()[CONF_WINDOWS]),
+            self.async_step_window_edit_form,
+            self.async_step_manage_windows,
+            user_input,
         )
 
     async def async_step_window_edit_form(self, user_input: dict[str, Any] | None = None) -> Any:
         draft = self._get_draft()
-        idx = next((i for i, w in enumerate(draft[CONF_WINDOWS]) if w["id"] == self._selected_id), None)
+        idx = self._find_selected_index(CONF_WINDOWS)
         if idx is None:
             return await self.async_step_manage_windows()
         cur = draft[CONF_WINDOWS][idx]
@@ -586,19 +610,18 @@ class HydronicMPCOptionsFlow(OptionsFlow):
 
     async def async_step_window_remove(self, user_input: dict[str, Any] | None = None) -> Any:
         draft = self._get_draft()
-        wins = draft[CONF_WINDOWS]
-        if not wins:
-            return await self.async_step_manage_windows()
-        if user_input is not None:
-            rid = user_input["target_id"]
-            draft[CONF_WINDOWS] = [w for w in wins if w["id"] != rid]
-            return await self.async_step_manage_windows()
-        return self.async_show_form(
-            step_id="window_remove",
-            data_schema=target_picker_schema(named_item_options(wins)),
+        return await self._step_pick_remove(
+            "window_remove",
+            named_item_options(draft[CONF_WINDOWS]),
+            lambda rid: draft.__setitem__(
+                CONF_WINDOWS, [w for w in draft[CONF_WINDOWS] if w["id"] != rid]
+            ),
+            self.async_step_manage_windows,
+            user_input,
         )
 
     # ---------------- INTERNAL GAINS ----------------
+
     async def async_step_manage_gains(self, user_input: dict[str, Any] | None = None) -> Any:
         return self.async_show_menu(
             step_id="manage_gains",
@@ -628,21 +651,17 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         )
 
     async def async_step_gain_edit(self, user_input: dict[str, Any] | None = None) -> Any:
-        draft = self._get_draft()
-        gains = draft[CONF_GAINS]
-        if not gains:
-            return await self.async_step_manage_gains()
-        if user_input is not None:
-            self._selected_id = user_input["target_id"]
-            return await self.async_step_gain_edit_form()
-        return self.async_show_form(
-            step_id="gain_edit",
-            data_schema=target_picker_schema(named_item_options(gains)),
+        return await self._step_pick_edit(
+            "gain_edit",
+            named_item_options(self._get_draft()[CONF_GAINS]),
+            self.async_step_gain_edit_form,
+            self.async_step_manage_gains,
+            user_input,
         )
 
     async def async_step_gain_edit_form(self, user_input: dict[str, Any] | None = None) -> Any:
         draft = self._get_draft()
-        idx = next((i for i, g in enumerate(draft[CONF_GAINS]) if g["id"] == self._selected_id), None)
+        idx = self._find_selected_index(CONF_GAINS)
         if idx is None:
             return await self.async_step_manage_gains()
         cur = draft[CONF_GAINS][idx]
@@ -657,19 +676,18 @@ class HydronicMPCOptionsFlow(OptionsFlow):
 
     async def async_step_gain_remove(self, user_input: dict[str, Any] | None = None) -> Any:
         draft = self._get_draft()
-        gains = draft[CONF_GAINS]
-        if not gains:
-            return await self.async_step_manage_gains()
-        if user_input is not None:
-            rid = user_input["target_id"]
-            draft[CONF_GAINS] = [g for g in gains if g["id"] != rid]
-            return await self.async_step_manage_gains()
-        return self.async_show_form(
-            step_id="gain_remove",
-            data_schema=target_picker_schema(named_item_options(gains)),
+        return await self._step_pick_remove(
+            "gain_remove",
+            named_item_options(draft[CONF_GAINS]),
+            lambda rid: draft.__setitem__(
+                CONF_GAINS, [g for g in draft[CONF_GAINS] if g["id"] != rid]
+            ),
+            self.async_step_manage_gains,
+            user_input,
         )
 
     # ---------------- COUPLINGS ----------------
+
     async def async_step_manage_couplings(self, user_input: dict[str, Any] | None = None) -> Any:
         return self.async_show_menu(
             step_id="manage_couplings",
@@ -707,20 +725,17 @@ class HydronicMPCOptionsFlow(OptionsFlow):
 
     async def async_step_coupling_edit(self, user_input: dict[str, Any] | None = None) -> Any:
         draft = self._get_draft()
-        couplings = draft[CONF_COUPLINGS]
-        if not couplings:
-            return await self.async_step_manage_couplings()
-        if user_input is not None:
-            self._selected_id = user_input["target_id"]
-            return await self.async_step_coupling_edit_form()
-        return self.async_show_form(
-            step_id="coupling_edit",
-            data_schema=target_picker_schema(coupling_options(couplings, draft[CONF_ZONES])),
+        return await self._step_pick_edit(
+            "coupling_edit",
+            coupling_options(draft[CONF_COUPLINGS], draft[CONF_ZONES]),
+            self.async_step_coupling_edit_form,
+            self.async_step_manage_couplings,
+            user_input,
         )
 
     async def async_step_coupling_edit_form(self, user_input: dict[str, Any] | None = None) -> Any:
         draft = self._get_draft()
-        idx = next((i for i, c in enumerate(draft[CONF_COUPLINGS]) if c["id"] == self._selected_id), None)
+        idx = self._find_selected_index(CONF_COUPLINGS)
         if idx is None:
             return await self.async_step_manage_couplings()
         cur = draft[CONF_COUPLINGS][idx]
@@ -745,19 +760,18 @@ class HydronicMPCOptionsFlow(OptionsFlow):
 
     async def async_step_coupling_remove(self, user_input: dict[str, Any] | None = None) -> Any:
         draft = self._get_draft()
-        couplings = draft[CONF_COUPLINGS]
-        if not couplings:
-            return await self.async_step_manage_couplings()
-        if user_input is not None:
-            rid = user_input["target_id"]
-            draft[CONF_COUPLINGS] = [c for c in couplings if c["id"] != rid]
-            return await self.async_step_manage_couplings()
-        return self.async_show_form(
-            step_id="coupling_remove",
-            data_schema=target_picker_schema(coupling_options(couplings, draft[CONF_ZONES])),
+        return await self._step_pick_remove(
+            "coupling_remove",
+            coupling_options(draft[CONF_COUPLINGS], draft[CONF_ZONES]),
+            lambda rid: draft.__setitem__(
+                CONF_COUPLINGS, [c for c in draft[CONF_COUPLINGS] if c["id"] != rid]
+            ),
+            self.async_step_manage_couplings,
+            user_input,
         )
 
     # ---------------- SCHEDULE & PV ----------------
+
     async def async_step_schedule_pv(self, user_input: dict[str, Any] | None = None) -> Any:
         draft = self._get_draft()
         t = TuningConfig.from_dict(draft.get(CONF_TUNING)).to_dict()
@@ -785,6 +799,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         )
 
     # ---------------- TUNING ----------------
+
     async def async_step_tuning(self, user_input: dict[str, Any] | None = None) -> Any:
         draft = self._get_draft()
         t = TuningConfig.from_dict(draft.get(CONF_TUNING)).to_dict()
