@@ -612,3 +612,93 @@ def test_zero_aoz_min_safe_flow_hold_proportional_suppression():
     assert res.reason == "min_safe_flow_suppress"
     assert res.recommended_offset_k is not None
     assert -3.0 <= res.recommended_offset_k <= -1.5
+
+
+def test_cycle_trim_never_raises_offset_when_already_suppressed():
+    """Soft cycle trim (-2.0 K) must never raise cur_offset when Layer 1 already suppressed to -3.0 K."""
+    from datetime import datetime, timezone
+    from engine.models import SystemConfig, TelemetrySnapshot, TuningConfig, ZoneConfig
+    from engine.mpc.hp_control import compute_hp_offset_control
+
+    cfg = SystemConfig(
+        latitude=52.0,
+        longitude=21.0,
+        zones=[ZoneConfig(id="living", name="Living", temp_entity="sensor.t", valve_entities=["switch.v"], target_heat_c=22.0)],
+        tuning=TuningConfig(
+            hp_suppress_offset_k=-4.0,
+            cycle_trim_enabled=True,
+            cycle_soft_trim_minutes=60,
+            cycle_soft_trim_offset_k=-2.0,
+            cycle_hard_trim_minutes=75,
+            cycle_hard_trim_offset_k=-3.0,
+        ),
+    )
+    t0 = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 22.0},
+        zone_humidities={},
+        valve_open={"living": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=9000.0,
+        flow_in_temp=29.0,
+        flow_out_temp=25.0,
+        outdoor_temp=6.0,
+        hp_offset_k=-3.0,
+        hp_target_temp=25.0,
+        compressor_cycle_age_s=65 * 60.0,
+        cycle_fatigue_min=65.0,
+    )
+    res_enter = compute_hp_offset_control(
+        cfg,
+        tel,
+        [22.3],
+        [21.85],
+        [22.15],
+        t0.timestamp(),
+        [],
+        all_open_valves={"living": True},
+        demand_open_valves={"living": True},
+        required_water_temp_c=24.0,
+        demand_open_w=2.0,
+        is_heating_now=True,
+    )
+    assert res_enter.cycle_trim_active is True
+    assert res_enter.recommended_offset_k is None
+    assert res_enter.cycle_trim_offset_k == -3.0
+
+    # Active hold with a warmer stored trim (-2.0 K) also must never raise cur_offset (-3.0 K)
+    res_hold = compute_hp_offset_control(
+        cfg,
+        tel,
+        [22.3],
+        [21.85],
+        [22.15],
+        t0.timestamp(),
+        [],
+        all_open_valves={"living": True},
+        demand_open_valves={"living": True},
+        required_water_temp_c=24.0,
+        demand_open_w=2.0,
+        is_heating_now=True,
+        cycle_trim_active=True,
+        cycle_trim_offset_k=-2.0,
+    )
+    assert res_hold.recommended_offset_k is None
+    assert res_hold.cycle_trim_offset_k == -3.0
+
+
+def test_tuning_config_normalizes_inverted_legacy_trim_thresholds():
+    """Legacy migration with smaller min_minutes or weaker max_offset stays normalized."""
+    from engine.models import TuningConfig
+
+    t = TuningConfig.from_dict(
+        {
+            "brine_cycle_trim_enabled": True,
+            "brine_trim_min_minutes": 50,
+            "brine_trim_max_offset_k": -1.5,
+        }
+    )
+    assert t.cycle_soft_trim_minutes <= t.cycle_hard_trim_minutes
+    assert t.cycle_hard_trim_offset_k <= t.cycle_soft_trim_offset_k

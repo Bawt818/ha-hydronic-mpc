@@ -1199,7 +1199,7 @@ def test_required_water_temp_physics_and_small_zone_cap():
     dec_even = _run(2.0, [0.0, 0.0], liv_temp=21.6)
     assert dec_gain.required_water_temp_c < dec_even.required_water_temp_c
 
-    # A single small cold zone (hydraulic_weight < 1.5) pulls required_water_temp up by at most +0.5 K
+    # A single small cold zone (hydraulic_weight < 1.5) pulls required_water_temp up by at most +1.0 K
     # when both Living (primary) and Office (small) are calling together.
     obs_pair = CoupledThermalObserver(cfg, {"living": 21.6, "office": 22.0})
     obs_pair.t_slab = [21.9, 22.2]

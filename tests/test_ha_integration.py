@@ -611,6 +611,7 @@ def test_device_grouping_precision_and_zone_edit_recompute():
         flow = cf_mod.HydronicMPCOptionsFlow()
         flow.hass = hass
         flow.config_entry = entry
+        flow.async_show_menu = lambda **kw: kw
         flow.async_show_menu = lambda **kw: {"type": "menu", **kw}
         flow.async_create_entry = lambda title, data: {"title": title, "data": data}
         menu = await flow.async_step_zone_remove({"target_id": "living_room"})
@@ -829,7 +830,6 @@ def test_brine_baseline_stagnant_guard_shadow_safety_and_new_sensors():
                 "tuning": {
                     "cycle_trim_enabled": True,
                     "cycle_hard_trim_minutes": 75,
-                    "brine_trim_drop_k": 2.2,
                     "cycle_hard_trim_offset_k": -2.0,
                     "cycle_trim_hold_minutes": 60,
                 },
@@ -1262,7 +1262,6 @@ def test_unavailable_entities_preserve_dwell_timers_brine_trim_and_luxtronik():
                 "tuning": {
                     "cycle_trim_enabled": True,
                     "cycle_hard_trim_minutes": 75,
-                    "brine_trim_drop_k": 2.2,
                     "cycle_hard_trim_offset_k": -2.0,
                     "cycle_trim_hold_minutes": 60,
                 },
@@ -2279,3 +2278,109 @@ def test_no_aoz_config_flow_uncontrolled_zones_and_hub_thermal_demand():
 
 
 
+
+
+def test_clearing_optional_hub_entities_and_legacy_offset_in_options_flow():
+    """Clearing optional hub entities (including legacy luxtronik_correction_entity) must not resurrect entry.data."""
+    states_map = {
+        "binary_sensor.comp": ("off", {}),
+        "sensor.hp_status": ("no_request", {}),
+        "sensor.t_out": ("4.0", {}),
+        "sensor.t_liv": ("21.5", {}),
+        "switch.liv_1": ("off", {}),
+        "number.lux_corr": ("0.0", {}),
+        "sensor.brine_in": ("6.0", {}),
+    }
+
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        cf_mod = importlib.import_module("custom_components.hydronic_mpc.config_flow")
+        init_mod = importlib.import_module("custom_components.hydronic_mpc")
+
+        hass = HomeAssistant(states_map)
+        entry = ConfigEntry(
+            "entry_clear_hub",
+            {
+                "hub_name": "Clear Hub",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "outdoor_temp_entity": "sensor.t_out",
+                "luxtronik_correction_entity": "number.lux_corr",
+                "brine_in_entity": "sensor.brine_in",
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.t_liv",
+                        "valve_entities": ["switch.liv_1"],
+                        "hydraulic_weight": 4.0,
+                        "target_heat_c": 21.5,
+                    }
+                ],
+            },
+        )
+
+        # Before clearing: legacy luxtronik_correction_entity resolves via _hub_val
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        assert coord._hub_val("hp_offset_entity") == "number.lux_corr"
+        assert coord._hub_val("brine_in_entity") == "sensor.brine_in"
+
+        # Clear both optional entities in Options Flow -> hub_settings
+        flow = cf_mod.HydronicMPCOptionsFlow()
+        flow.hass = hass
+        flow.config_entry = entry
+        flow.async_show_menu = lambda **kw: kw
+        await flow.async_step_hub_settings(
+            {
+                "hub_name": "Clear Hub",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "outdoor_temp_entity": "sensor.t_out",
+                "optional_hp_sensors": {},
+                "weather_overrides": {},
+                "hp_curve_control": {},
+            }
+        )
+        merged = flow._merged_hub(flow._get_draft())
+        assert merged.get("hp_offset_entity") is None
+        assert merged.get("brine_in_entity") is None
+
+        # Persist options to entry and verify coordinator respects cleared None
+        entry.options = flow._get_draft()
+        coord2 = coord_mod.HydronicMPCCoordinator(hass, entry)
+        assert coord2._hub_val("hp_offset_entity") is None
+        assert coord2._hub_val("brine_in_entity") is None
+
+        # Verify entity registry migration helper updates all 3 legacy unique_ids
+        migrated: list[tuple[str, str]] = []
+
+        class _FakeEntReg:
+            def __init__(self) -> None:
+                self.by_uid = {
+                    ("sensor", "hydronic_mpc", "entry_clear_hub_hub_required_return_temp"): "sensor.req",
+                    ("sensor", "hydronic_mpc", "entry_clear_hub_hub_luxtronik_writes_today"): "sensor.writes",
+                    ("switch", "hydronic_mpc", "entry_clear_hub_luxtronik_nudge_enabled"): "switch.nudge",
+                }
+
+            def async_get_entity_id(self, platform: str, domain: str, uid: str):
+                return self.by_uid.get((platform, domain, uid))
+
+            def async_update_entity(self, entity_id: str, *, new_unique_id: str):
+                migrated.append((entity_id, new_unique_id))
+
+        fake_reg = _FakeEntReg()
+        orig_er = init_mod.er
+        init_mod.er = type("FakeERMod", (), {"async_get": staticmethod(lambda _h: fake_reg)})()
+        try:
+            init_mod._async_migrate_legacy_unique_ids(hass, entry)
+        finally:
+            init_mod.er = orig_er
+
+        assert migrated == [
+            ("sensor.req", "entry_clear_hub_hub_required_water_temp"),
+            ("sensor.writes", "entry_clear_hub_hub_hp_writes_today"),
+            ("switch.nudge", "entry_clear_hub_hp_curve_control_enabled"),
+        ]
+
+    asyncio.run(_run())
