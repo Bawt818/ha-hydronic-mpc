@@ -730,3 +730,158 @@ def test_negative_hp_water_temp_margin_k_shifts_required_temp_down():
     )
     assert req_zero is not None and req_neg is not None
     assert abs((req_zero - req_neg) - 1.5) < 0.02
+
+
+def test_precomputed_thermal_passthrough_and_comfort_equivalence():
+    """Prepared thermal steps, compiled pass-through rules, and operative coeffs match reference functions."""
+    import math
+    from engine.comfort import prepare_operative_temp_coeffs
+    from engine.models import (
+        CouplingConfig,
+        PassThroughLink,
+        SystemConfig,
+        TuningConfig,
+        UncontrolledZoneConfig,
+        ZoneConfig,
+    )
+    from engine.mpc.horizon import zone_operative_temp
+    from engine.thermal import (
+        compile_pass_through_plan,
+        compute_ufh_power_w,
+        eval_pass_through_weight,
+        prepare_thermal_step_params,
+        resolve_zone_pass_through_weight,
+        step_thermal_model,
+        step_thermal_model_prepared,
+    )
+
+    zones = [
+        ZoneConfig(
+            id="z0",
+            name="Z0",
+            temp_entity="sensor.t0",
+            valve_entities=["switch.v0"],
+            hydraulic_weight=2.0,
+            pass_through_links=[
+                PassThroughLink(source="z1", weight=0.3),
+                PassThroughLink(source="__aoz__", weight=0.15),
+                PassThroughLink(source="bath", weight=0.2),
+            ],
+        ),
+        ZoneConfig(
+            id="z1",
+            name="Z1",
+            temp_entity="sensor.t1",
+            valve_entities=["switch.v1"],
+            hydraulic_weight=1.5,
+            pass_through_links=[PassThroughLink(source="__any__", weight=0.25)],
+        ),
+        ZoneConfig(
+            id="z2",
+            name="Z2",
+            temp_entity="sensor.t2",
+            valve_entities=["switch.v2"],
+            hydraulic_weight=2.5,
+            pass_through_weight=0.2,
+        ),
+    ]
+    uz = [UncontrolledZoneConfig(id="bath", name="Bath", state_entities=["switch.bath"], hydraulic_weight=1.0)]
+    couplings = [CouplingConfig(id="c0", zone_a="z0", zone_b="z1", conductance_wk=25.0)]
+
+    for ao_w in (0.0, 4.0):
+        for unctrl_open in (frozenset(), frozenset({"bath"})):
+            unctrl_w = 1.0 if "bath" in unctrl_open else 0.0
+            cfg = SystemConfig(
+                latitude=52.0,
+                longitude=21.0,
+                zones=zones,
+                uncontrolled_zones=uz,
+                couplings=couplings,
+                tuning=TuningConfig(always_on_weight=ao_w),
+            )
+            plan = compile_pass_through_plan(
+                cfg,
+                open_uncontrolled_ids=unctrl_open,
+                open_uncontrolled_weight=unctrl_w,
+            )
+            for mask in range(1 << len(zones)):
+                vec = [bool((mask >> i) & 1) for i in range(len(zones))]
+                open_w = sum(z.hydraulic_weight for z, u in zip(zones, vec) if u)
+                for i, z in enumerate(zones):
+                    ref_w = resolve_zone_pass_through_weight(
+                        cfg,
+                        i,
+                        vec,
+                        open_uncontrolled_ids=unctrl_open,
+                        open_uncontrolled_weight=unctrl_w,
+                    )
+                    fast_w = eval_pass_through_weight(plan[i], i, vec, open_w, z.hydraulic_weight)
+                    assert abs(fast_w - ref_w) < 1e-12
+                q_ref = compute_ufh_power_w(
+                    cfg, vec, 6000.0, open_uncontrolled_weight=unctrl_w, open_uncontrolled_ids=unctrl_open
+                )
+                q_fast = compute_ufh_power_w(
+                    cfg,
+                    vec,
+                    6000.0,
+                    open_uncontrolled_weight=unctrl_w,
+                    open_uncontrolled_ids=unctrl_open,
+                    pass_through_plan=plan,
+                )
+                assert all(abs(a - b) < 1e-12 for a, b in zip(q_ref, q_fast))
+
+    # Thermal prepared vs un-prepared (with and without couplings)
+    for cpls in (couplings, []):
+        cfg = SystemConfig(latitude=52.0, longitude=21.0, zones=zones, couplings=cpls)
+        params = prepare_thermal_step_params(cfg, 1800.0, u_out_scales=[1.1, 0.9, 1.0])
+        ta0, ts0, db0 = [20.5, 21.0, 19.8], [23.0, 22.5, 21.5], [100.0, -50.0, 0.0]
+        q_ufh, q_sol, q_int = [1200.0, 0.0, 800.0], [150.0, 50.0, 0.0], [100.0, 50.0, 20.0]
+        ref_out = step_thermal_model(cfg, ta0, ts0, db0, 1800.0, q_ufh, q_sol, q_int, 1.5, u_out_scales=[1.1, 0.9, 1.0])
+        fast_out = step_thermal_model_prepared(params, ta0, ts0, db0, q_ufh, q_sol, q_int, 1.5)
+        for r_vec, f_vec in zip(ref_out, fast_out):
+            assert all(abs(a - b) < 1e-12 for a, b in zip(r_vec, f_vec))
+
+    # Operative temperature coefficients vs reference (finite and non-finite inputs)
+    tuning = TuningConfig()
+    z0 = zones[0]
+    for rh in (None, 35.0, 60.0):
+        coeffs = prepare_operative_temp_coeffs(
+            alpha=z0.operative_alpha,
+            rh_pct=rh,
+            rh_coeff=tuning.rh_comfort_coeff,
+            u_out_eff_wk=z0.u_out_wk,
+            c_slab_mj_k=z0.c_slab_mj_k,
+            window_eff_u_wk=2.1,
+            coeff=tuning.envelope_radiant_coeff,
+            window_base_u_wk=3.0,
+        )
+        for t_win, t_wall in ((-5.0, 0.0), (15.0, 12.0), (math.nan, 2.0), (2.0, math.inf)):
+            ref_op = zone_operative_temp(z0, 21.0, 23.0, t_win, t_wall, z0.u_out_wk, rh, 3.0, 2.1, tuning)
+            fast_op = coeffs.compute(21.0, 23.0, t_win, t_wall)
+            assert abs(fast_op - ref_op) < 1e-12
+
+
+def test_compute_future_valves_pre_ops_matches_fallback():
+    """Passing precomputed operative temperatures matches computing them inline."""
+    from datetime import datetime, timezone
+    from engine.mpc.rollout import compute_future_valves
+
+    ts = datetime(2026, 1, 15, 10, 0, tzinfo=timezone.utc)
+    config, obs = _make_two_zone_system(
+        always_on_weight=0.0, min_safe_flow_weight=3.0, min_safe_flow_mode="always"
+    )
+    tel = _make_telemetry(ts, outdoor_temp=2.0, living_temp=21.0, office_temp=21.3)
+    for sched in (False, True):
+        ctx = _make_ctx(config, obs, tel, schedule_enabled=sched)
+        bounds = build_comfort_bounds(ctx)
+        ta, ts_s = [21.1, 21.4], [22.5, 22.0]
+        k = ctx.commit_steps + 1
+        t_win_pre = ctx.t_out_h[k - 1]
+        t_wall_pre = ctx.t_out_wall_h[k - 1]
+        pre_ops = [ctx.zone_t_op(i, ta[i], ts_s[i], t_win_pre, t_wall_pre) for i in range(2)]
+        for cand in ([False, False], [True, False], [True, True]):
+            u_inline = compute_future_valves(ctx, bounds, cand, ta, ts_s, k, t_win_pre, t_wall_pre)
+            u_pre = compute_future_valves(
+                ctx, bounds, cand, ta, ts_s, k, t_win_pre, t_wall_pre, pre_ops=pre_ops
+            )
+            assert u_pre == u_inline

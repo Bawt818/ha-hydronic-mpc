@@ -4,15 +4,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 
-from ..comfort import clamp, zone_window_u_pair
+from ..comfort import OperativeTempCoeffs, clamp, prepare_operative_temp_coeffs, zone_window_u_pair
 from ..models import SystemConfig, TelemetrySnapshot
 from ..observer import CoupledThermalObserver
 from ..schedule import ZoneScheduleStep
+from ..thermal import (
+    CompiledPassThroughZone,
+    ThermalStepParams,
+    compile_pass_through_plan,
+    prepare_thermal_step_params,
+)
 from .horizon import (
     DHW_STATUSES,
     compute_safe_flow_bounds,
     schedule_phase,
-    zone_operative_temp,
 )
 
 
@@ -68,24 +73,26 @@ class HeatingContext:
     mid_cycle_mature: bool
     eff_ctrl_safe_w: float
     force_safe_always: bool
+    thermal_params: ThermalStepParams
+    pass_through_plan: tuple[CompiledPassThroughZone, ...]
+    op_temp_coeffs: tuple[OperativeTempCoeffs, ...]
+    hyd_weights: tuple[float, ...]
+    is_heat_zone: tuple[bool, ...]
+    pv_precharge_pos: tuple[bool, ...]
+    target_heat_c: tuple[float, ...]
+    night_setback_pos: tuple[bool, ...]
+    zone_w_frac: tuple[float, ...]
+    disc_h: tuple[float, ...]
+    hp_per_w_nom: float
+    q_per_w_h: tuple[float, ...]
+    ts_eq_h: tuple[tuple[float, ...], ...]
+    active_actual_w: float
 
     def zone_t_op(
         self, i: int, ta_i: float, ts_i: float, t_win: float, t_wall: float
     ) -> float:
         """Compute operative temperature for zone index i at a horizon step."""
-        win_base_u, win_eff_u = self.win_u_pairs[i]
-        return zone_operative_temp(
-            self.config.zones[i],
-            ta_i,
-            ts_i,
-            t_win,
-            t_wall,
-            self.u_ctrl_eff[i],
-            self.rhs[i],
-            win_base_u,
-            win_eff_u,
-            self.config.tuning,
-        )
+        return self.op_temp_coeffs[i].compute(ta_i, ts_i, t_win, t_wall)
 
 
 @dataclass
@@ -168,18 +175,25 @@ def build_heating_context(
         tw = tw + wall_step_alpha * (t_out_h[k] - tw)
         t_out_wall_h.append(tw)
 
+    op_temp_coeffs = tuple(
+        prepare_operative_temp_coeffs(
+            alpha=config.zones[i].operative_alpha,
+            rh_pct=rhs[i],
+            rh_coeff=tuning.rh_comfort_coeff,
+            u_out_eff_wk=u_ctrl_eff[i],
+            c_slab_mj_k=config.zones[i].c_slab_mj_k,
+            window_eff_u_wk=win_u_pairs[i][1],
+            coeff=tuning.envelope_radiant_coeff,
+            window_base_u_wk=win_u_pairs[i][0],
+        )
+        for i in range(n)
+    )
     cur_ops = [
-        zone_operative_temp(
-            config.zones[i],
+        op_temp_coeffs[i].compute(
             observer.t_air[i],
             observer.t_slab[i],
             telemetry.outdoor_temp,
             t_out_wall_0,
-            u_ctrl_eff[i],
-            rhs[i],
-            win_u_pairs[i][0],
-            win_u_pairs[i][1],
-            tuning,
         )
         for i in range(n)
     ]
@@ -236,6 +250,40 @@ def build_heating_context(
     )
     use_zone_sched = zone_schedule_h is not None and len(zone_schedule_h) == n_steps
 
+    thermal_params = prepare_thermal_step_params(config, step_s, u_out_scales=u_scales)
+    pass_through_plan = compile_pass_through_plan(
+        config,
+        open_uncontrolled_ids=open_unctrl_ids,
+        open_uncontrolled_weight=open_unctrl_w,
+    )
+    hyd_weights = tuple(z.hydraulic_weight for z in config.zones)
+    is_heat_zone = tuple(z.hvac_mode == "heat" for z in config.zones)
+    pv_precharge_pos = tuple(z.pv_precharge_max_c > 0.0 for z in config.zones)
+    target_heat_c = tuple(z.target_heat_c for z in config.zones)
+    night_setback_pos = tuple(z.night_setback_c > 0.0 for z in config.zones)
+    zone_w_frac = tuple(zone_weights[i] / total_zone_w for i in range(n))
+    disc_h = tuple(0.94 ** k for k in range(n_steps))
+    inv_total_house_w = 1.0 / max(1.0, total_house_w)
+    hp_per_w_nom = tuning.nominal_hp_power_w * inv_total_house_w
+    u_house_per_w = (u_always + u_ctrl_sum) * inv_total_house_w
+    q_per_w_h = tuple(
+        max(0.0, u_house_per_w * (t_curve_ref - t_out_h[k]))
+        for k in range(n_steps)
+    )
+    inv_g_sa = tuple(1.0 / max(10.0, z.g_sa_wk) for z in config.zones)
+    ts_eq_h = tuple(
+        tuple(
+            t_curve_ref + max(0.0, u_ctrl_eff[i] * (t_curve_ref - t_out_h[k])) * inv_g_sa[i]
+            for i in range(n)
+        )
+        for k in range(n_steps)
+    )
+    active_actual_w = (
+        float(telemetry.hp_heat_output_w)
+        if (telemetry.hp_heat_output_w and telemetry.hp_heat_output_w > 500.0)
+        else tuning.nominal_hp_power_w
+    )
+
     return HeatingContext(
         config=config,
         observer=observer,
@@ -285,6 +333,20 @@ def build_heating_context(
         mid_cycle_mature=mid_cycle_mature,
         eff_ctrl_safe_w=eff_ctrl_safe_w,
         force_safe_always=force_safe_always,
+        thermal_params=thermal_params,
+        pass_through_plan=pass_through_plan,
+        op_temp_coeffs=op_temp_coeffs,
+        hyd_weights=hyd_weights,
+        is_heat_zone=is_heat_zone,
+        pv_precharge_pos=pv_precharge_pos,
+        target_heat_c=target_heat_c,
+        night_setback_pos=night_setback_pos,
+        zone_w_frac=zone_w_frac,
+        disc_h=disc_h,
+        hp_per_w_nom=hp_per_w_nom,
+        q_per_w_h=q_per_w_h,
+        ts_eq_h=ts_eq_h,
+        active_actual_w=active_actual_w,
     )
 
 

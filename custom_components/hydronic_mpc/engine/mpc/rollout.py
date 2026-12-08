@@ -3,8 +3,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..comfort import clamp
-from ..thermal import compute_ufh_power_w, resolve_zone_pass_through_weight, step_thermal_model
+from ..thermal import (
+    compute_ufh_power_w,
+    eval_pass_through_weight,
+    step_thermal_model_prepared,
+)
 from .bounds import ComfortBounds, HeatingContext
 from .horizon import pad_to_safe_flow
 
@@ -30,72 +33,87 @@ def compute_future_valves(
     k: int,
     t_win_pre: float,
     t_wall_pre: float,
+    pre_ops: list[float] | None = None,
 ) -> list[bool]:
     """Determine valve vector u_k for rollout step k (committed for k < commit_steps, closed-loop after)."""
-    config = ctx.config
-    n = len(config.zones)
     if k < ctx.commit_steps:
         return cand
 
-    if not ctx.schedule_enabled:
-        u_k = [
-            cand[i]
-            and (
-                ctx.zone_t_op(i, ta[i], ts[i], t_win_pre, t_wall_pre)
-                < bounds.high_h[k][i]
-            )
-            for i in range(n)
-        ]
-    else:
-        u_k = []
-        hrs_to_ev_k = bounds.hrs_to_ev_h[k]
-        phase_k = bounds.phase_h[k]
-        for i, z in enumerate(config.zones):
-            if not ctx.eligible[i]:
-                u_k.append(False)
-                continue
-            t_op_cur = ctx.zone_t_op(i, ta[i], ts[i], t_win_pre, t_wall_pre)
-            if ctx.use_zone_sched:
-                assert ctx.zone_schedule_h is not None
-                sk = ctx.zone_schedule_h[k][i]
-                if sk.mode == "eco" and not bounds.is_ramp_h[k][i] and bounds.pv_cov_h[k] <= 0.25:
-                    u_k.append(t_op_cur < bounds.low_h[k][i] + 0.08)
-                elif sk.mode == "eco" and bounds.is_ramp_h[k][i]:
-                    u_k.append(
-                        (t_op_cur < bounds.low_h[k][i])
-                        or (t_op_cur < bounds.comfort_h[k][i])
-                    )
-                elif bounds.pv_cov_h[k] > 0.25 and z.pv_precharge_max_c > 0.0:
-                    u_k.append(
-                        (t_op_cur < bounds.low_h[k][i])
-                        or (cand[i] and t_op_cur < bounds.high_h[k][i])
-                    )
-                else:
-                    u_k.append(t_op_cur < bounds.comfort_h[k][i])
-            elif phase_k == "night":
-                u_k.append(t_op_cur < bounds.low_h[k][i] + 0.08)
-            elif phase_k == "day":
-                u_k.append(
-                    (t_op_cur < bounds.low_h[k][i])
-                    or (hrs_to_ev_k <= bounds.sync_ramp_h and t_op_cur < z.target_heat_c)
-                    or (
-                        cand[i]
-                        and bounds.pv_cov_h[k] > 0.25
-                        and z.pv_precharge_max_c > 0.0
-                        and t_op_cur < bounds.high_h[k][i]
-                    )
-                )
-            else:  # "evening"
-                u_k.append(t_op_cur < bounds.comfort_h[k][i])
+    config = ctx.config
+    n = len(config.zones)
+    high_k = bounds.high_h[k]
+    ops = (
+        pre_ops
+        if pre_ops is not None
+        else [ctx.op_temp_coeffs[i].compute(ta[i], ts[i], t_win_pre, t_wall_pre) for i in range(n)]
+    )
 
-    if ctx.eff_ctrl_safe_w > 1e-6 and (
-        config.tuning.min_safe_flow_mode == "always" or any(u_k)
-    ):
-        prios_k = [
-            bounds.high_h[k][i] - ctx.zone_t_op(i, ta[i], ts[i], t_win_pre, t_wall_pre)
-            for i in range(n)
-        ]
-        u_k = pad_to_safe_flow(u_k, config, ctx.eligible, ctx.eff_ctrl_safe_w, prios_k)
+    if not ctx.schedule_enabled:
+        u_k = [cand[i] and (ops[i] < high_k[i]) for i in range(n)]
+    else:
+        u_k = [False] * n
+        low_k = bounds.low_h[k]
+        comfort_k = bounds.comfort_h[k]
+        eligible = ctx.eligible
+        pv_high = bounds.pv_cov_h[k] > 0.25
+        pv_pos = ctx.pv_precharge_pos
+        if ctx.use_zone_sched:
+            assert ctx.zone_schedule_h is not None
+            sched_k = ctx.zone_schedule_h[k]
+            is_ramp_k = bounds.is_ramp_h[k]
+            for i in range(n):
+                if not eligible[i]:
+                    continue
+                t_op_cur = ops[i]
+                sk = sched_k[i]
+                if sk.mode == "eco":
+                    if not is_ramp_k[i] and not pv_high:
+                        u_k[i] = t_op_cur < low_k[i] + 0.08
+                    elif is_ramp_k[i]:
+                        u_k[i] = (t_op_cur < low_k[i]) or (t_op_cur < comfort_k[i])
+                    elif pv_high and pv_pos[i]:
+                        u_k[i] = (t_op_cur < low_k[i]) or (cand[i] and t_op_cur < high_k[i])
+                    else:
+                        u_k[i] = t_op_cur < comfort_k[i]
+                elif pv_high and pv_pos[i]:
+                    u_k[i] = (t_op_cur < low_k[i]) or (cand[i] and t_op_cur < high_k[i])
+                else:
+                    u_k[i] = t_op_cur < comfort_k[i]
+        else:
+            phase_k = bounds.phase_h[k]
+            if phase_k == "night":
+                for i in range(n):
+                    if eligible[i]:
+                        u_k[i] = ops[i] < low_k[i] + 0.08
+            elif phase_k == "day":
+                in_sync_ramp = bounds.hrs_to_ev_h[k] <= bounds.sync_ramp_h
+                targets = ctx.target_heat_c
+                for i in range(n):
+                    if not eligible[i]:
+                        continue
+                    t_op_cur = ops[i]
+                    u_k[i] = (
+                        (t_op_cur < low_k[i])
+                        or (in_sync_ramp and t_op_cur < targets[i])
+                        or (cand[i] and pv_high and pv_pos[i] and t_op_cur < high_k[i])
+                    )
+            else:  # "evening"
+                for i in range(n):
+                    if eligible[i]:
+                        u_k[i] = ops[i] < comfort_k[i]
+
+    eff_safe = ctx.eff_ctrl_safe_w
+    if eff_safe > 1e-6:
+        hyd_w = ctx.hyd_weights
+        open_w = 0.0
+        any_u = False
+        for i in range(n):
+            if u_k[i]:
+                open_w += hyd_w[i]
+                any_u = True
+        if (config.tuning.min_safe_flow_mode == "always" or any_u) and (open_w + 1e-6 < eff_safe):
+            prios_k = [high_k[i] - ops[i] for i in range(n)]
+            u_k = pad_to_safe_flow(u_k, config, ctx.eligible, eff_safe, prios_k)
     return u_k
 
 
@@ -116,80 +134,82 @@ def compute_step_ufh_power(
     """
     config = ctx.config
     tuning = config.tuning
-    n = len(config.zones)
+    hyd_w = ctx.hyd_weights
+    n = len(hyd_w)
 
-    open_w_k = sum(z.hydraulic_weight for z, u in zip(config.zones, u_k) if u)
-    cand_total_w = ctx.ao_w + open_w_k + ctx.open_unctrl_w
-    q_per_w = max(
-        0.0,
-        ((ctx.u_always + ctx.u_ctrl_sum) / max(1.0, ctx.total_house_w))
-        * (ctx.t_curve_ref - ctx.t_out_h[k]),
-    )
+    open_w_k = 0.0
+    any_u = False
+    for i in range(n):
+        if u_k[i]:
+            open_w_k += hyd_w[i]
+            any_u = True
+
+    ao_unctrl_w = ctx.ao_w + ctx.open_unctrl_w
+    cand_total_w = ao_unctrl_w + open_w_k
+    q_per_w = ctx.q_per_w_h[k]
+
     active_per_w = 0.0
     if include_active_floor and k == 0 and ctx.is_heating_now:
-        actual_w = (
-            float(ctx.telemetry.hp_heat_output_w)
-            if (ctx.telemetry.hp_heat_output_w and ctx.telemetry.hp_heat_output_w > 500.0)
-            else tuning.nominal_hp_power_w
-        )
-        cur_total_w = ctx.ao_w + ctx.cur_open_w + ctx.open_unctrl_w
-        eff_denom = max(cur_total_w, cand_total_w)
-        active_per_w = (0.40 * actual_w / eff_denom) if eff_denom > 1e-6 else 0.0
+        cur_total_w = ao_unctrl_w + ctx.cur_open_w
+        eff_denom = cur_total_w if cur_total_w >= cand_total_w else cand_total_w
+        if eff_denom > 1e-6:
+            active_per_w = 0.40 * ctx.active_actual_w / eff_denom
 
-    if any(u_k):
-        base_per_w = max(q_per_w, active_per_w)
-        hp_per_w_nom = tuning.nominal_hp_power_w / max(1.0, ctx.total_house_w)
-        zone_per_w: list[float] = []
+    pt_plan = ctx.pass_through_plan
+    nom_hp_w = tuning.nominal_hp_power_w
+
+    if any_u:
+        base_per_w = q_per_w if q_per_w >= active_per_w else active_per_w
+        min_z_pw = 0.55 * q_per_w
+        slope = 0.15 * ctx.hp_per_w_nom
+        ts_eq_k = ctx.ts_eq_h[k]
+        zone_per_w = [base_per_w] * n
         ctrl_heat_sum = 0.0
-        for i, z in enumerate(config.zones):
+        for i in range(n):
             if u_k[i]:
-                q_loss_i = max(0.0, ctx.u_ctrl_eff[i] * (ctx.t_curve_ref - ctx.t_out_h[k]))
-                ts_eq_i = ctx.t_curve_ref + q_loss_i / max(10.0, z.g_sa_wk)
-                def_i = clamp(ts_eq_i - ts[i], -0.8, 2.0)
-                z_pw = max(0.55 * q_per_w, q_per_w + 0.15 * hp_per_w_nom * def_i)
-                z_pw = max(z_pw, active_per_w)
-                zone_per_w.append(z_pw)
-                ctrl_heat_sum += z.hydraulic_weight * z_pw
-            else:
-                zone_per_w.append(base_per_w)
+                def_i = ts_eq_k[i] - ts[i]
+                if def_i < -0.8:
+                    def_i = -0.8
+                elif def_i > 2.0:
+                    def_i = 2.0
+                z_pw = q_per_w + slope * def_i
+                if z_pw < min_z_pw:
+                    z_pw = min_z_pw
+                if z_pw < active_per_w:
+                    z_pw = active_per_w
+                zone_per_w[i] = z_pw
+                ctrl_heat_sum += hyd_w[i] * z_pw
 
-        ao_heat = (ctx.ao_w + ctx.open_unctrl_w) * base_per_w
-        total_raw_heat = ao_heat + ctrl_heat_sum
-        cap_scale = (
-            tuning.nominal_hp_power_w / total_raw_heat
-            if total_raw_heat > tuning.nominal_hp_power_w
-            else 1.0
-        )
-        q_ufh: list[float] = []
-        for i, z in enumerate(config.zones):
-            pass_w_k = resolve_zone_pass_through_weight(
-                config,
-                i,
-                u_k,
-                open_uncontrolled_ids=ctx.open_unctrl_ids,
-                open_uncontrolled_weight=ctx.open_unctrl_w,
-            )
-            q_ufh.append(
-                (
-                    (z.hydraulic_weight * zone_per_w[i] if u_k[i] else 0.0)
-                    + pass_w_k * base_per_w
-                )
-                * cap_scale
-            )
+        total_raw_heat = ao_unctrl_w * base_per_w + ctrl_heat_sum
+        cap_scale = nom_hp_w / total_raw_heat if total_raw_heat > nom_hp_w else 1.0
+        q_ufh = [0.0] * n
+        for i in range(n):
+            hw = hyd_w[i]
+            pass_w_k = eval_pass_through_weight(pt_plan[i], i, u_k, open_w_k, hw)
+            own_heat = hw * zone_per_w[i] if u_k[i] else 0.0
+            q_ufh[i] = (own_heat + pass_w_k * base_per_w) * cap_scale
         return q_ufh
 
     if cand_total_w <= 1e-6:
         return [0.0] * n
 
     q_curve = q_per_w * cand_total_w
-    hp_w_fb = clamp(q_curve, 0.0, 0.35 * tuning.nominal_hp_power_w)
-    hp_w = max(hp_w_fb, active_per_w * cand_total_w)
+    max_fb = 0.35 * nom_hp_w
+    if q_curve < 0.0:
+        hp_w_fb = 0.0
+    elif q_curve > max_fb:
+        hp_w_fb = max_fb
+    else:
+        hp_w_fb = q_curve
+    act_total = active_per_w * cand_total_w
+    hp_w = hp_w_fb if hp_w_fb >= act_total else act_total
     return compute_ufh_power_w(
         config,
         u_k,
         hp_w,
         open_uncontrolled_weight=ctx.open_unctrl_w,
         open_uncontrolled_ids=ctx.open_unctrl_ids,
+        pass_through_plan=pt_plan,
     )
 
 
@@ -435,98 +455,139 @@ def evaluate_candidates(
     best_overheats = [ctx.cur_ops[i] > bounds.high_h[0][i] for i in range(n)]
     coast_overheats: list[bool] | None = None
 
+    thermal_params = ctx.thermal_params
+    op_coeffs = ctx.op_temp_coeffs
+    disc_h = ctx.disc_h
+    zone_w_frac = ctx.zone_w_frac
+    is_heat = ctx.is_heat_zone
+    hyd_w = ctx.hyd_weights
+    night_sb_pos = ctx.night_setback_pos
+    t_out_h = ctx.t_out_h
+    t_out_wall_h = ctx.t_out_wall_h
+    q_sol_h = ctx.q_sol_h
+    q_int_h = ctx.q_int_h
+    high_h = bounds.high_h
+    low_h = bounds.low_h
+    has_setback_i = bounds.has_setback_i
+    is_eco_hold_h = bounds.is_eco_hold_h
+    phase_h = bounds.phase_h
+    pv_cov_h = bounds.pv_cov_h
+    hrs_to_ev_h = bounds.hrs_to_ev_h
+    sync_ramp_h = bounds.sync_ramp_h
+    has_pv_in_horizon = bounds.has_pv_in_horizon
+    schedule_enabled = ctx.schedule_enabled
+    use_zone_sched = ctx.use_zone_sched
+    n_steps = ctx.n_steps
+    steps_6h = ctx.steps_6h
+    guard_cutoff = ctx.commit_steps + 2
+    overheat_w = tuning.overheat_weight
+    underheat_w = tuning.underheat_weight
+    underheat_w_guard = underheat_w * 2.5
+    inv_nom_hp = 1.0 / max(1000.0, tuning.nominal_hp_power_w)
+    inv_max_ctrl_w = 1.0 / ctx.max_ctrl_w
+    t_out_0 = ctx.telemetry.outdoor_temp
+    t_wall_0 = ctx.t_out_wall_0
+    init_ta = ctx.observer.t_air
+    init_ts = ctx.observer.t_slab
+    init_db = ctx.observer.d_bias
+    cur_ops = ctx.cur_ops
+    init_overheats = [cur_ops[i] > high_h[0][i] for i in range(n)]
+
     for cand in cands:
-        ta = ctx.observer.t_air[:]
-        ts = ctx.observer.t_slab[:]
-        db = ctx.observer.d_bias[:]
+        ta = init_ta[:]
+        ts = init_ts[:]
+        db = init_db[:]
         any_open = any(cand)
 
         cost = 0.0
-        peaks = ctx.cur_ops[:]
-        overheats_6h = [ctx.cur_ops[i] > bounds.high_h[0][i] for i in range(n)]
+        peaks = cur_ops[:]
+        overheats_6h = init_overheats[:]
+        prev_ops = cur_ops
 
-        for k in range(ctx.n_steps):
-            t_win_pre = ctx.telemetry.outdoor_temp if k == 0 else ctx.t_out_h[k - 1]
-            t_wall_pre = ctx.t_out_wall_0 if k == 0 else ctx.t_out_wall_h[k - 1]
-            u_k = compute_future_valves(ctx, bounds, cand, ta, ts, k, t_win_pre, t_wall_pre)
+        for k in range(n_steps):
+            t_win_pre = t_out_0 if k == 0 else t_out_h[k - 1]
+            t_wall_pre = t_wall_0 if k == 0 else t_out_wall_h[k - 1]
+            u_k = compute_future_valves(
+                ctx, bounds, cand, ta, ts, k, t_win_pre, t_wall_pre, pre_ops=prev_ops
+            )
             q_ufh = compute_step_ufh_power(ctx, u_k, ts, k, include_active_floor=True)
-            ta, ts, db = step_thermal_model(
-                config,
+            t_out_k = t_out_h[k]
+            t_wall_k = t_out_wall_h[k]
+            ta, ts, db = step_thermal_model_prepared(
+                thermal_params,
                 ta,
                 ts,
                 db,
-                ctx.step_s,
                 q_ufh,
-                ctx.q_sol_h[k],
-                ctx.q_int_h[k],
-                ctx.t_out_h[k],
-                u_out_scales=ctx.u_scales,
+                q_sol_h[k],
+                q_int_h[k],
+                t_out_k,
             )
 
-            # Later steps slightly discounted
-            disc = 0.94 ** k
-            for i, z in enumerate(config.zones):
-                if z.hvac_mode != "heat":
+            disc = disc_h[k]
+            high_k = high_h[k]
+            low_k = low_h[k]
+            in_6h = k < steps_6h
+            in_guard = schedule_enabled and k < guard_cutoff
+            eco_hold_k = is_eco_hold_h[k] if use_zone_sched else None
+            is_night_k = (not use_zone_sched) and (phase_h[k] == "night")
+            step_ops = [0.0] * n
+
+            for i in range(n):
+                if not is_heat[i]:
                     continue
-                t_op = ctx.zone_t_op(i, ta[i], ts[i], ctx.t_out_h[k], ctx.t_out_wall_h[k])
-                if k < ctx.steps_6h and t_op > peaks[i]:
-                    peaks[i] = t_op
-                if k < ctx.steps_6h and t_op > bounds.high_h[k][i]:
-                    overheats_6h[i] = True
+                t_op = op_coeffs[i].compute(ta[i], ts[i], t_out_k, t_wall_k)
+                step_ops[i] = t_op
+                hi_i = high_k[i]
+                if in_6h:
+                    if t_op > peaks[i]:
+                        peaks[i] = t_op
+                    if t_op > hi_i:
+                        overheats_6h[i] = True
 
-                if t_op > bounds.high_h[k][i]:
-                    cost += (
-                        disc
-                        * (ctx.zone_weights[i] / ctx.total_zone_w)
-                        * tuning.overheat_weight
-                        * ((t_op - bounds.high_h[k][i]) ** 2)
-                    )
-                elif t_op < bounds.low_h[k][i]:
-                    if ctx.use_zone_sched:
-                        floor_guard = bounds.is_eco_hold_h[k][i] and bounds.has_setback_i[i]
+                if t_op > hi_i:
+                    diff = t_op - hi_i
+                    cost += disc * zone_w_frac[i] * overheat_w * (diff * diff)
+                elif t_op < low_k[i]:
+                    if in_guard:
+                        if use_zone_sched:
+                            floor_guard = eco_hold_k[i] and has_setback_i[i]  # type: ignore[index]
+                        else:
+                            floor_guard = is_night_k and night_sb_pos[i]
+                        under_w = underheat_w_guard if floor_guard else underheat_w
                     else:
-                        floor_guard = bounds.phase_h[k] == "night" and z.night_setback_c > 0.0
-                    under_w = (
-                        tuning.underheat_weight * 2.5
-                        if (ctx.schedule_enabled and floor_guard and k < ctx.commit_steps + 2)
-                        else tuning.underheat_weight
-                    )
-                    cost += (
-                        disc
-                        * (ctx.zone_weights[i] / ctx.total_zone_w)
-                        * under_w
-                        * ((bounds.low_h[k][i] - t_op) ** 2)
-                    )
+                        under_w = underheat_w
+                    diff = low_k[i] - t_op
+                    cost += disc * zone_w_frac[i] * under_w * (diff * diff)
 
-            if ctx.schedule_enabled:
-                if bounds.has_pv_in_horizon:
-                    q_ctrl_k = sum(
-                        q_ufh[i]
-                        for i, z in enumerate(config.zones)
-                        if z.hvac_mode == "heat"
-                    )
-                    p_frac_k = q_ctrl_k / max(1000.0, tuning.nominal_hp_power_w)
-                    elec_price_k = 1.0 - 0.20 * bounds.pv_cov_h[k]
+            prev_ops = step_ops
+
+            if schedule_enabled:
+                if has_pv_in_horizon:
+                    q_ctrl_k = 0.0
+                    for i in range(n):
+                        if is_heat[i]:
+                            q_ctrl_k += q_ufh[i]
+                    p_frac_k = q_ctrl_k * inv_nom_hp
+                    elec_price_k = 1.0 - 0.20 * pv_cov_h[k]
                     cost += 0.04 * elec_price_k * p_frac_k
-                if ctx.use_zone_sched:
-                    open_setback_w_k = sum(
-                        z.hydraulic_weight
-                        for i, (z, u) in enumerate(zip(config.zones, u_k))
-                        if u and bounds.is_eco_hold_h[k][i] and bounds.has_setback_i[i]
-                    )
+                if use_zone_sched:
+                    open_setback_w_k = 0.0
+                    for i in range(n):
+                        if u_k[i] and eco_hold_k[i] and has_setback_i[i]:  # type: ignore[index]
+                            open_setback_w_k += hyd_w[i]
                     if open_setback_w_k > 0.0:
-                        cost += 0.012 * (open_setback_w_k / ctx.max_ctrl_w)
+                        cost += 0.012 * (open_setback_w_k * inv_max_ctrl_w)
                 elif (
-                    bounds.phase_h[k] == "day"
-                    and bounds.pv_cov_h[k] < 0.25
-                    and bounds.hrs_to_ev_h[k] > bounds.sync_ramp_h
+                    phase_h[k] == "day"
+                    and pv_cov_h[k] < 0.25
+                    and hrs_to_ev_h[k] > sync_ramp_h
                 ):
-                    open_setback_w_k = sum(
-                        z.hydraulic_weight
-                        for i, (z, u) in enumerate(zip(config.zones, u_k))
-                        if u and z.night_setback_c > 0.0
-                    )
-                    cost += 0.012 * (open_setback_w_k / ctx.max_ctrl_w)
+                    open_setback_w_k = 0.0
+                    for i in range(n):
+                        if u_k[i] and night_sb_pos[i]:
+                            open_setback_w_k += hyd_w[i]
+                    cost += 0.012 * (open_setback_w_k * inv_max_ctrl_w)
 
         cost += _score_candidate_terminal(ctx, bounds, cand, peaks, any_open)
 
@@ -554,34 +615,37 @@ def run_coast_rollout(
     bounds: ComfortBounds,
 ) -> tuple[list[float], list[bool]]:
     """Run a pure 6h coasting rollout (all controlled valves closed) for overheat diagnostics."""
-    config = ctx.config
-    n = len(config.zones)
+    n = len(ctx.config.zones)
     ta_c = ctx.observer.t_air[:]
     ts_c = ctx.observer.t_slab[:]
     db_c = ctx.observer.d_bias[:]
     coast_peaks = ctx.cur_ops[:]
     coast_overheats = [ctx.cur_ops[i] > bounds.high_h[0][i] for i in range(n)]
     coast_u = [False] * n
+    thermal_params = ctx.thermal_params
+    op_coeffs = ctx.op_temp_coeffs
+    is_heat = ctx.is_heat_zone
     for k in range(ctx.steps_6h):
         q_ufh_c = compute_step_ufh_power(ctx, coast_u, ts_c, k, include_active_floor=False)
-        ta_c, ts_c, db_c = step_thermal_model(
-            config,
+        t_out_k = ctx.t_out_h[k]
+        t_wall_k = ctx.t_out_wall_h[k]
+        ta_c, ts_c, db_c = step_thermal_model_prepared(
+            thermal_params,
             ta_c,
             ts_c,
             db_c,
-            ctx.step_s,
             q_ufh_c,
             ctx.q_sol_h[k],
             ctx.q_int_h[k],
-            ctx.t_out_h[k],
-            u_out_scales=ctx.u_scales,
+            t_out_k,
         )
-        for i, z in enumerate(config.zones):
-            if z.hvac_mode != "heat":
+        high_k = bounds.high_h[k]
+        for i in range(n):
+            if not is_heat[i]:
                 continue
-            t_op_c = ctx.zone_t_op(i, ta_c[i], ts_c[i], ctx.t_out_h[k], ctx.t_out_wall_h[k])
+            t_op_c = op_coeffs[i].compute(ta_c[i], ts_c[i], t_out_k, t_wall_k)
             if t_op_c > coast_peaks[i]:
                 coast_peaks[i] = t_op_c
-            if t_op_c > bounds.high_h[k][i]:
+            if t_op_c > high_k[i]:
                 coast_overheats[i] = True
     return coast_peaks, coast_overheats
