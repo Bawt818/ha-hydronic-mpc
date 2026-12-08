@@ -8,11 +8,59 @@ from .models import SystemConfig
 SOLAR_SLAB_FRACTION = 0.35
 
 
+def resolve_zone_pass_through_weight(
+    config: SystemConfig,
+    zone_idx: int,
+    valve_open: list[bool],
+    open_uncontrolled_ids: set[str] | frozenset[str] | None = None,
+    open_uncontrolled_weight: float = 0.0,
+) -> float:
+    """Return active pass-through pipe weight for zone_idx given current open sources."""
+    z = config.zones[zone_idx]
+    ao_w = max(0.0, config.tuning.always_on_weight)
+    if z.pass_through_links:
+        total = 0.0
+        for link in z.pass_through_links:
+            if link.weight <= 0.0:
+                continue
+            src = link.source
+            if src == "__aoz__":
+                if ao_w > 1e-6:
+                    total += link.weight
+            elif src == "__any__":
+                other_ctrl = sum(
+                    oz.hydraulic_weight
+                    for j, (oz, is_open) in enumerate(zip(config.zones, valve_open))
+                    if j != zone_idx and is_open
+                )
+                if ao_w + max(0.0, float(open_uncontrolled_weight)) + other_ctrl > 1e-6:
+                    total += link.weight
+            elif open_uncontrolled_ids is not None and src in open_uncontrolled_ids:
+                total += link.weight
+            else:
+                for j, (oz, is_open) in enumerate(zip(config.zones, valve_open)):
+                    if j != zone_idx and oz.id == src and is_open:
+                        total += link.weight
+                        break
+        return total
+
+    if z.pass_through_weight <= 0.0:
+        return 0.0
+    other_ctrl = sum(
+        oz.hydraulic_weight
+        for j, (oz, is_open) in enumerate(zip(config.zones, valve_open))
+        if j != zone_idx and is_open
+    )
+    other_flow = ao_w + max(0.0, float(open_uncontrolled_weight)) + other_ctrl
+    return z.pass_through_weight if other_flow > 1e-6 else 0.0
+
+
 def compute_ufh_power_w(
     config: SystemConfig,
     valve_open: list[bool],
     hp_heat_w: float,
     open_uncontrolled_weight: float = 0.0,
+    open_uncontrolled_ids: set[str] | frozenset[str] | None = None,
 ) -> list[float]:
     """Distribute heat pump thermal power across always-on + uncontrolled + open controlled zones."""
     n = len(config.zones)
@@ -31,8 +79,13 @@ def compute_ufh_power_w(
     out = [0.0] * n
     for i, (z, is_open) in enumerate(zip(config.zones, valve_open)):
         own_w = z.hydraulic_weight if is_open else 0.0
-        other_flow = total_open - own_w
-        pass_w = z.pass_through_weight if other_flow > 1e-6 else 0.0
+        pass_w = resolve_zone_pass_through_weight(
+            config,
+            i,
+            valve_open,
+            open_uncontrolled_ids=open_uncontrolled_ids,
+            open_uncontrolled_weight=unctrl_w,
+        )
         eff_w = own_w + pass_w
         out[i] = hp_heat_w * min(1.0, eff_w / total_open)
     return out

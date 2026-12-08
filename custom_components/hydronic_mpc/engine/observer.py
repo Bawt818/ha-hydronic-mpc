@@ -207,13 +207,22 @@ class CoupledThermalObserver:
         else:
             hp_heat_w = 0.0
 
+        open_unctrl_ids = {
+            u.id
+            for u in self.config.uncontrolled_zones
+            if telemetry.uncontrolled_valve_open.get(u.id, False)
+        }
         open_unctrl_w = sum(
             u.hydraulic_weight
             for u in self.config.uncontrolled_zones
-            if telemetry.uncontrolled_valve_open.get(u.id, False)
+            if u.id in open_unctrl_ids
         )
         q_ufh = compute_ufh_power_w(
-            self.config, valves, hp_heat_w, open_uncontrolled_weight=open_unctrl_w
+            self.config,
+            valves,
+            hp_heat_w,
+            open_uncontrolled_weight=open_unctrl_w,
+            open_uncontrolled_ids=open_unctrl_ids,
         )
         q_sol_list = [float(q_sol.get(z.id, 0.0)) for z in self.config.zones]
         q_int_list = [float(q_int.get(z.id, 0.0)) for z in self.config.zones]

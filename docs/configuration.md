@@ -69,7 +69,7 @@ Add, edit, or remove controlled UFH zones, or open **Manage Uncontrolled Zones**
 | Field | Key | Default | Description |
 | :--- | :--- | :---: | :--- |
 | **Normally Closed Actuators (ON = Open)** | `normally_closed` | `true` | Uncheck if your thermal actuators are Normally Open (`ON` = closed). |
-| **Pass-Through Pipe Weight** | `pass_through_weight` | `0.0` | Effective weight of transit pipes crossing this room toward always-open or distant loops (e.g., `0.3–0.5`). Contributes slab heat even when this zone's valve is closed. Leave at `0.0` if unsure (can be tricky to estimate by hand; planned model fitting will also estimate this). |
+| **Pass-Through Pipes** *(Manage Zones → Manage Pass-Through Pipes)* | `pass_through_links` | `[]` | Configure transit pipe heat gain in a zone triggered by flow to a specific source (**Always-Open Zones**, another controlled zone, or an uncontrolled zone)—works even with `0` AOZ. |
 | **Floor Covered by Rugs / Furniture (%)** | `covered_floor_pct` | `0` | `0–90%`. Reduces slab-to-air conductance and shifts operative temperature slightly more toward air temperature. |
 | **Room Envelope Exposure** | `envelope_exposure` (`envelope_loss_factor`) | `normal` (`1.0`) | Preset for initial heat-loss prior: `interior` (`0.75`), `normal` (`1.0`), `exposed` (`1.3` — attic, skylight, 3+ exterior walls), or `poorly_insulated` (`1.6` — conservatory). |
 

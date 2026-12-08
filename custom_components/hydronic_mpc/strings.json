@@ -171,6 +171,7 @@
       "invalid_cycle_trim": "Soft trim trigger must be <= hard trim trigger, and hard trim offset must be <= soft trim offset.",
       "invalid_azimuth_range": "Unobstructed azimuth min must be strictly less than azimuth max.",
       "same_coupling_zones": "Zone A and Zone B must be different rooms.",
+      "same_pass_through_zone": "Receiving zone and active flow source must be different.",
       "missing_state_entities": "Select at least one switch, binary sensor, or climate entity that indicates when this zone is open."
     },
     "step": {
@@ -236,6 +237,7 @@
           "zone_add": "Add Controlled Zone",
           "zone_edit": "Edit Controlled Zone",
           "zone_remove": "Remove Controlled Zone",
+          "manage_pass_through": "Manage Pass-Through Pipes",
           "manage_uncontrolled_zones": "Manage Uncontrolled Zones",
           "init": "Back"
         }
@@ -336,6 +338,45 @@
         "title": "Remove Zone",
         "data": {
           "target_id": "Zone"
+        }
+      },
+      "manage_pass_through": {
+        "title": "Manage Pass-Through Pipes",
+        "description": "Configure transit pipe heat gain in a zone when flow is active to another zone or Always-Open Zones (AOZ).",
+        "menu_options": {
+          "pass_through_add": "Add Pass-Through Link",
+          "pass_through_edit": "Edit Pass-Through Link",
+          "pass_through_remove": "Remove Pass-Through Link",
+          "manage_zones": "Back"
+        }
+      },
+      "pass_through_add": {
+        "title": "Add Pass-Through Link",
+        "data": {
+          "zone_id": "Zone Receiving Transit Heat",
+          "source": "Active Flow Source",
+          "weight": "Pass-Through Pipe Weight"
+        },
+        "data_description": {
+          "weight": "Effective hydraulic weight of transit pipes crossing this zone toward the selected source (e.g., 0.25)."
+        }
+      },
+      "pass_through_edit": {
+        "title": "Select Pass-Through Link to Edit",
+        "data": {
+          "target_id": "Pass-Through Link"
+        }
+      },
+      "pass_through_edit_form": {
+        "title": "Edit Pass-Through Link",
+        "data": {
+          "weight": "Pass-Through Pipe Weight"
+        }
+      },
+      "pass_through_remove": {
+        "title": "Remove Pass-Through Link",
+        "data": {
+          "target_id": "Pass-Through Link"
         }
       },
       "manage_uncontrolled_zones": {

@@ -118,6 +118,24 @@ class CouplingConfig:
 
 
 @dataclass
+class PassThroughLink:
+    """Transit pipe heat gain in a zone triggered by flow to a specific downstream source."""
+
+    source: str  # "__aoz__", controlled zone id, uncontrolled zone id, or "__any__"
+    weight: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PassThroughLink:
+        return cls(
+            source=str(data.get("source", "")).strip(),
+            weight=max(0.0, float(data.get("weight", 0.0))),
+        )
+
+
+@dataclass
 class ZoneConfig:
     """Thermal and hydraulic parameters for one controlled UFH zone."""
 
@@ -129,6 +147,7 @@ class ZoneConfig:
     normally_closed: bool = True
     hydraulic_weight: float = 2.0
     pass_through_weight: float = 0.0
+    pass_through_links: list[PassThroughLink] = field(default_factory=list)
     c_slab_mj_k: float = 7.5
     c_air_mj_k: float = 1.2
     g_sa_wk: float = 190.0
@@ -164,6 +183,15 @@ class ZoneConfig:
             normally_closed=bool(data.get("normally_closed", True)),
             hydraulic_weight=max(0.05, float(data.get("hydraulic_weight", 2.0))),
             pass_through_weight=max(0.0, float(data.get("pass_through_weight", 0.0))),
+            pass_through_links=[
+                link
+                for link in (
+                    PassThroughLink.from_dict(item)
+                    for item in (data.get("pass_through_links") or [])
+                    if isinstance(item, dict)
+                )
+                if link.source and link.weight > 0.0
+            ],
             c_slab_mj_k=max(0.5, float(data.get("c_slab_mj_k", 7.5))),
             c_air_mj_k=max(0.1, float(data.get("c_air_mj_k", 1.2))),
             g_sa_wk=max(10.0, float(data.get("g_sa_wk", 190.0))),

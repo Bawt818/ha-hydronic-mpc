@@ -711,3 +711,89 @@ def test_zero_aoz_closed_valves_and_uncontrolled_power_sharing():
 
 
 
+
+
+def test_zone_triggered_pass_through_weights():
+    from custom_components.hydronic_mpc.const import PASS_THROUGH_SOURCE_AOZ
+    from custom_components.hydronic_mpc.engine.models import (
+        PassThroughLink,
+        SystemConfig,
+        TuningConfig,
+        UncontrolledZoneConfig,
+        ZoneConfig,
+    )
+    from custom_components.hydronic_mpc.engine.thermal import compute_ufh_power_w
+
+    zones = [
+        ZoneConfig(
+            id="living",
+            name="Living",
+            temp_entity="sensor.t_liv",
+            valve_entities=["switch.v_liv"],
+            hydraulic_weight=4.0,
+            pass_through_links=[
+                PassThroughLink(source=PASS_THROUGH_SOURCE_AOZ, weight=0.5),
+                PassThroughLink(source="bedroom", weight=1.0),
+                PassThroughLink(source="bath_uctrl", weight=0.5),
+            ],
+        ),
+        ZoneConfig(
+            id="bedroom",
+            name="Bedroom",
+            temp_entity="sensor.t_bed",
+            valve_entities=["switch.v_bed"],
+            hydraulic_weight=2.0,
+        ),
+        ZoneConfig(
+            id="office",
+            name="Office",
+            temp_entity="sensor.t_off",
+            valve_entities=["switch.v_off"],
+            hydraulic_weight=2.0,
+        ),
+    ]
+    uctrl = [
+        UncontrolledZoneConfig(
+            id="bath_uctrl",
+            name="Bath",
+            state_entities=["switch.v_bath"],
+            hydraulic_weight=2.0,
+        )
+    ]
+
+    # 1) 0 AOZ: only Office open -> Living gets 0.0 pass-through
+    cfg_no_aoz = SystemConfig(
+        latitude=52.0,
+        longitude=21.0,
+        zones=zones,
+        uncontrolled_zones=uctrl,
+        tuning=TuningConfig(always_on_weight=0.0),
+    )
+    p_office = compute_ufh_power_w(cfg_no_aoz, [False, False, True], 4000.0)
+    assert p_office[0] == 0.0
+    assert p_office[2] == 4000.0
+
+    # 2) 0 AOZ: Bedroom open -> Living gets 1.0 / 2.0 = 50% of 4000 W = 2000 W
+    p_bed = compute_ufh_power_w(cfg_no_aoz, [False, True, False], 4000.0)
+    assert abs(p_bed[0] - 2000.0) < 1e-6
+
+    # 3) 0 AOZ: Bedroom + uncontrolled Bath open -> Living gets (1.0 + 0.5) / (2.0 + 2.0) = 37.5%
+    p_bed_bath = compute_ufh_power_w(
+        cfg_no_aoz,
+        [False, True, False],
+        4000.0,
+        open_uncontrolled_weight=2.0,
+        open_uncontrolled_ids={"bath_uctrl"},
+    )
+    assert abs(p_bed_bath[0] - 1500.0) < 1e-6
+
+    # 4) With AOZ > 0: __aoz__ link activates even when all controlled valves are closed
+    cfg_aoz = SystemConfig(
+        latitude=52.0,
+        longitude=21.0,
+        zones=zones,
+        uncontrolled_zones=uctrl,
+        tuning=TuningConfig(always_on_weight=2.0),
+    )
+    p_aoz = compute_ufh_power_w(cfg_aoz, [False, False, False], 4000.0)
+    assert abs(p_aoz[0] - 1000.0) < 1e-6

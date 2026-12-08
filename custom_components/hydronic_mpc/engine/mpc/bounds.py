@@ -59,6 +59,7 @@ class HeatingContext:
     max_ctrl_w: float
     total_unctrl_w: float
     open_unctrl_w: float
+    open_unctrl_ids: frozenset[str]
     total_house_w: float
     u_ctrl_sum: float
     u_always: float
@@ -212,10 +213,15 @@ def build_heating_context(
     )
     max_ctrl_w = sum(z.hydraulic_weight for z in config.zones) or 1.0
     total_unctrl_w = sum(u.hydraulic_weight for u in config.uncontrolled_zones)
+    open_unctrl_ids = frozenset(
+        u.id
+        for u in config.uncontrolled_zones
+        if telemetry.uncontrolled_valve_open.get(u.id, False)
+    )
     open_unctrl_w = sum(
         u.hydraulic_weight
         for u in config.uncontrolled_zones
-        if telemetry.uncontrolled_valve_open.get(u.id, False)
+        if u.id in open_unctrl_ids
     )
     total_house_w = ao_w + max_ctrl_w + total_unctrl_w
     u_ctrl_sum = sum(u_ctrl_eff)
@@ -270,6 +276,7 @@ def build_heating_context(
         max_ctrl_w=max_ctrl_w,
         total_unctrl_w=total_unctrl_w,
         open_unctrl_w=open_unctrl_w,
+        open_unctrl_ids=open_unctrl_ids,
         total_house_w=total_house_w,
         u_ctrl_sum=u_ctrl_sum,
         u_always=u_always,

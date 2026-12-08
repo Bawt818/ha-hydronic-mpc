@@ -67,6 +67,7 @@ from .const import (
     HP_TARGET_REF_MODES,
     HP_TARGET_REF_RETURN,
     MIN_SAFE_FLOW_ALWAYS,
+    PASS_THROUGH_SOURCE_AOZ,
     MIN_SAFE_FLOW_MODES,
     compute_zone_thermal_params,
 )
@@ -211,9 +212,6 @@ def _zone_form_schema(
                 {
                     vol.Required("normally_closed", default=d.get("normally_closed", True)): BooleanSelector(),
                     vol.Required(
-                        "pass_through_weight", default=float(d.get("pass_through_weight", 0.0))
-                    ): NumberSelector(NumberSelectorConfig(min=0.0, max=5.0, step=0.05, mode=NumberSelectorMode.BOX)),
-                    vol.Required(
                         "covered_floor_pct", default=float(d.get("covered_floor_pct", 0.0))
                     ): NumberSelector(NumberSelectorConfig(min=0, max=90, step=1, mode=NumberSelectorMode.BOX)),
                     vol.Required(
@@ -286,7 +284,8 @@ def _zone_payload_from_input(
             "valve_entities": list(flat.get("valve_entities", [])),
             "normally_closed": bool(flat.get("normally_closed", True)),
             "hydraulic_weight": float(flat["hydraulic_weight"]),
-            "pass_through_weight": float(flat.get("pass_through_weight", 0.0)),
+            "pass_through_weight": float(flat.get("pass_through_weight", base.get("pass_through_weight", 0.0))),
+            "pass_through_links": list(base.get("pass_through_links", [])),
             "floor_area_m2": floor_area,
             "floor_type": floor_type,
             "covered_floor_pct": covered_pct,
@@ -576,6 +575,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                 "zone_add",
                 "zone_edit",
                 "zone_remove",
+                "manage_pass_through",
                 "manage_uncontrolled_zones",
                 "init",
             ],
@@ -632,6 +632,10 @@ class HydronicMPCOptionsFlow(OptionsFlow):
             draft[CONF_COUPLINGS] = [
                 c for c in draft[CONF_COUPLINGS] if c["zone_a"] != rid and c["zone_b"] != rid
             ]
+            for z in draft[CONF_ZONES]:
+                z["pass_through_links"] = [
+                    l for l in z.get("pass_through_links", []) if l.get("source") != rid
+                ]
             if rid not in self._removed_zone_ids:
                 self._removed_zone_ids.append(rid)
             return await self.async_step_manage_zones()
@@ -643,6 +647,172 @@ class HydronicMPCOptionsFlow(OptionsFlow):
             }
         )
         return self.async_show_form(step_id="zone_remove", data_schema=schema)
+
+    # ---------------- PASS-THROUGH PIPES ----------------
+    def _pass_through_source_options(self, draft: dict[str, Any]) -> list[dict[str, str]]:
+        opts = [{"value": PASS_THROUGH_SOURCE_AOZ, "label": "Always-Open Zones (AOZ)"}]
+        for z in draft.get(CONF_ZONES, []):
+            opts.append({"value": z["id"], "label": z["name"]})
+        for u in draft.get(CONF_UNCONTROLLED_ZONES, []):
+            opts.append({"value": u["id"], "label": f"{u['name']} (Uncontrolled)"})
+        return opts
+
+    def _pass_through_link_options(self, draft: dict[str, Any]) -> list[dict[str, str]]:
+        name_map = {PASS_THROUGH_SOURCE_AOZ: "Always-Open Zones (AOZ)"}
+        for z in draft.get(CONF_ZONES, []):
+            name_map[z["id"]] = z["name"]
+        for u in draft.get(CONF_UNCONTROLLED_ZONES, []):
+            name_map[u["id"]] = f"{u['name']} (Uncontrolled)"
+        opts: list[dict[str, str]] = []
+        for z in draft.get(CONF_ZONES, []):
+            for link in z.get("pass_through_links", []):
+                src = link.get("source", "")
+                w = link.get("weight", 0.0)
+                if src and w > 0.0:
+                    opts.append(
+                        {
+                            "value": f"{z['id']}::{src}",
+                            "label": f"{z['name']} <- {name_map.get(src, src)} ({w})",
+                        }
+                    )
+        return opts
+
+    async def async_step_manage_pass_through(
+        self, user_input: dict[str, Any] | None = None
+    ) -> Any:
+        return self.async_show_menu(
+            step_id="manage_pass_through",
+            menu_options=[
+                "pass_through_add",
+                "pass_through_edit",
+                "pass_through_remove",
+                "manage_zones",
+            ],
+        )
+
+    async def async_step_pass_through_add(
+        self, user_input: dict[str, Any] | None = None
+    ) -> Any:
+        draft = self._get_draft()
+        zones = draft[CONF_ZONES]
+        if not zones:
+            return await self.async_step_manage_zones()
+        source_opts = self._pass_through_source_options(draft)
+        if user_input is not None:
+            zid = user_input["zone_id"]
+            src = user_input["source"]
+            weight = float(user_input["weight"])
+            if zid == src:
+                schema = vol.Schema(
+                    {
+                        vol.Required("zone_id", default=zid): SelectSelector(
+                            SelectSelectorConfig(options=self._zone_options(zones), mode=SelectSelectorMode.DROPDOWN)
+                        ),
+                        vol.Required("source", default=src): SelectSelector(
+                            SelectSelectorConfig(options=source_opts, mode=SelectSelectorMode.DROPDOWN)
+                        ),
+                        vol.Required("weight", default=weight): NumberSelector(
+                            NumberSelectorConfig(min=0.05, max=5.0, step=0.05, mode=NumberSelectorMode.BOX)
+                        ),
+                    }
+                )
+                return self.async_show_form(
+                    step_id="pass_through_add",
+                    data_schema=schema,
+                    errors={"base": "same_pass_through_zone"},
+                )
+            for z in zones:
+                if z["id"] == zid:
+                    links = [l for l in z.get("pass_through_links", []) if l.get("source") != src]
+                    links.append({"source": src, "weight": weight})
+                    z["pass_through_links"] = links
+                    z["pass_through_weight"] = 0.0
+                    break
+            return await self.async_step_manage_pass_through()
+
+        schema = vol.Schema(
+            {
+                vol.Required("zone_id", default=zones[0]["id"]): SelectSelector(
+                    SelectSelectorConfig(options=self._zone_options(zones), mode=SelectSelectorMode.DROPDOWN)
+                ),
+                vol.Required("source", default=source_opts[0]["value"]): SelectSelector(
+                    SelectSelectorConfig(options=source_opts, mode=SelectSelectorMode.DROPDOWN)
+                ),
+                vol.Required("weight", default=0.25): NumberSelector(
+                    NumberSelectorConfig(min=0.05, max=5.0, step=0.05, mode=NumberSelectorMode.BOX)
+                ),
+            }
+        )
+        return self.async_show_form(step_id="pass_through_add", data_schema=schema)
+
+    async def async_step_pass_through_edit(
+        self, user_input: dict[str, Any] | None = None
+    ) -> Any:
+        draft = self._get_draft()
+        opts = self._pass_through_link_options(draft)
+        if not opts:
+            return await self.async_step_manage_pass_through()
+        if user_input is not None:
+            self._selected_id = user_input["target_id"]
+            return await self.async_step_pass_through_edit_form()
+        schema = vol.Schema(
+            {
+                vol.Required("target_id"): SelectSelector(
+                    SelectSelectorConfig(options=opts, mode=SelectSelectorMode.DROPDOWN)
+                )
+            }
+        )
+        return self.async_show_form(step_id="pass_through_edit", data_schema=schema)
+
+    async def async_step_pass_through_edit_form(
+        self, user_input: dict[str, Any] | None = None
+    ) -> Any:
+        draft = self._get_draft()
+        if not self._selected_id or "::" not in self._selected_id:
+            return await self.async_step_manage_pass_through()
+        zid, src = self._selected_id.split("::", 1)
+        zone = next((z for z in draft[CONF_ZONES] if z["id"] == zid), None)
+        if zone is None:
+            return await self.async_step_manage_pass_through()
+        link = next((l for l in zone.get("pass_through_links", []) if l.get("source") == src), None)
+        if link is None:
+            return await self.async_step_manage_pass_through()
+        if user_input is not None:
+            link["weight"] = float(user_input["weight"])
+            return await self.async_step_manage_pass_through()
+        schema = vol.Schema(
+            {
+                vol.Required("weight", default=float(link.get("weight", 0.25))): NumberSelector(
+                    NumberSelectorConfig(min=0.05, max=5.0, step=0.05, mode=NumberSelectorMode.BOX)
+                )
+            }
+        )
+        return self.async_show_form(step_id="pass_through_edit_form", data_schema=schema)
+
+    async def async_step_pass_through_remove(
+        self, user_input: dict[str, Any] | None = None
+    ) -> Any:
+        draft = self._get_draft()
+        opts = self._pass_through_link_options(draft)
+        if not opts:
+            return await self.async_step_manage_pass_through()
+        if user_input is not None:
+            zid, src = user_input["target_id"].split("::", 1)
+            for z in draft[CONF_ZONES]:
+                if z["id"] == zid:
+                    z["pass_through_links"] = [
+                        l for l in z.get("pass_through_links", []) if l.get("source") != src
+                    ]
+                    break
+            return await self.async_step_manage_pass_through()
+        schema = vol.Schema(
+            {
+                vol.Required("target_id"): SelectSelector(
+                    SelectSelectorConfig(options=opts, mode=SelectSelectorMode.DROPDOWN)
+                )
+            }
+        )
+        return self.async_show_form(step_id="pass_through_remove", data_schema=schema)
 
     # ---------------- UNCONTROLLED ZONES ----------------
     def _uncontrolled_zone_schema(self, d: dict[str, Any] | None = None) -> vol.Schema:
@@ -776,6 +946,10 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         if user_input is not None:
             rid = user_input["target_id"]
             draft[CONF_UNCONTROLLED_ZONES] = [u for u in uzones if u["id"] != rid]
+            for z in draft[CONF_ZONES]:
+                z["pass_through_links"] = [
+                    l for l in z.get("pass_through_links", []) if l.get("source") != rid
+                ]
             return await self.async_step_manage_uncontrolled_zones()
         schema = vol.Schema(
             {

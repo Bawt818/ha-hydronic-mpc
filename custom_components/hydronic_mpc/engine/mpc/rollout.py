@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from ..comfort import clamp
-from ..thermal import compute_ufh_power_w, step_thermal_model
+from ..thermal import compute_ufh_power_w, resolve_zone_pass_through_weight, step_thermal_model
 from .bounds import ComfortBounds, HeatingContext
 from .horizon import pad_to_safe_flow
 
@@ -162,9 +162,13 @@ def compute_step_ufh_power(
         )
         q_ufh: list[float] = []
         for i, z in enumerate(config.zones):
-            own_w_k = z.hydraulic_weight if u_k[i] else 0.0
-            other_flow_k = cand_total_w - own_w_k
-            pass_w_k = z.pass_through_weight if other_flow_k > 1e-6 else 0.0
+            pass_w_k = resolve_zone_pass_through_weight(
+                config,
+                i,
+                u_k,
+                open_uncontrolled_ids=ctx.open_unctrl_ids,
+                open_uncontrolled_weight=ctx.open_unctrl_w,
+            )
             q_ufh.append(
                 (
                     (z.hydraulic_weight * zone_per_w[i] if u_k[i] else 0.0)
@@ -181,7 +185,11 @@ def compute_step_ufh_power(
     hp_w_fb = clamp(q_curve, 0.0, 0.35 * tuning.nominal_hp_power_w)
     hp_w = max(hp_w_fb, active_per_w * cand_total_w)
     return compute_ufh_power_w(
-        config, u_k, hp_w, open_uncontrolled_weight=ctx.open_unctrl_w
+        config,
+        u_k,
+        hp_w,
+        open_uncontrolled_weight=ctx.open_unctrl_w,
+        open_uncontrolled_ids=ctx.open_unctrl_ids,
     )
 
 

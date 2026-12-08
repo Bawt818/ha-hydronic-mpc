@@ -2423,6 +2423,8 @@ def test_shutter_and_envelope_presets_mapping_and_payload():
     assert z_payload["u_out_wk"] == 13.5
 
     flow = HydronicMPCOptionsFlow()
+    flow.async_show_form = lambda **kwargs: {"type": "form", **kwargs}
+    flow.async_show_menu = lambda **kwargs: {"type": "menu", **kwargs}
     w_payload = flow._window_payload_from_input(
         "win_1",
         {
@@ -2437,3 +2439,66 @@ def test_shutter_and_envelope_presets_mapping_and_payload():
     )
     assert w_payload["shutter_attenuation"] == 0.75
     assert "shutter_type" not in w_payload
+
+
+def test_options_flow_pass_through_add_edit_remove_and_cleanup():
+    import asyncio
+    from custom_components.hydronic_mpc.config_flow import HydronicMPCOptionsFlow
+    from custom_components.hydronic_mpc.const import (
+        CONF_TUNING,
+        CONF_UNCONTROLLED_ZONES,
+        CONF_ZONES,
+        PASS_THROUGH_SOURCE_AOZ,
+    )
+
+    flow = HydronicMPCOptionsFlow()
+    flow.async_show_form = lambda **kwargs: {"type": "form", **kwargs}
+    flow.async_show_menu = lambda **kwargs: {"type": "menu", **kwargs}
+    flow._draft = {
+        CONF_ZONES: [
+            {"id": "living", "name": "Living", "pass_through_links": [], "pass_through_weight": 0.4},
+            {"id": "bedroom", "name": "Bedroom", "pass_through_links": [], "pass_through_weight": 0.0},
+        ],
+        CONF_UNCONTROLLED_ZONES: [
+            {"id": "bath", "name": "Bath", "state_entities": ["switch.v_bath"], "hydraulic_weight": 1.5}
+        ],
+        CONF_TUNING: {},
+        "windows": [],
+        "gains": [],
+        "couplings": [],
+    }
+    flow._removed_zone_ids = []
+
+    async def _run():
+        # Self-link rejected
+        res_err = await flow.async_step_pass_through_add(
+            {"zone_id": "living", "source": "living", "weight": 0.25}
+        )
+        assert res_err["errors"] == {"base": "same_pass_through_zone"}
+
+        # Add link living <- bedroom (clears legacy pass_through_weight)
+        await flow.async_step_pass_through_add(
+            {"zone_id": "living", "source": "bedroom", "weight": 0.3}
+        )
+        await flow.async_step_pass_through_add(
+            {"zone_id": "living", "source": PASS_THROUGH_SOURCE_AOZ, "weight": 0.1}
+        )
+        liv = flow._draft[CONF_ZONES][0]
+        assert liv["pass_through_weight"] == 0.0
+        assert len(liv["pass_through_links"]) == 2
+
+        # Edit link weight
+        await flow.async_step_pass_through_edit({"target_id": "living::bedroom"})
+        await flow.async_step_pass_through_edit_form({"weight": 0.45})
+        bed_link = next(l for l in liv["pass_through_links"] if l["source"] == "bedroom")
+        assert bed_link["weight"] == 0.45
+
+        # Removing bedroom cleans up living's pass_through_links
+        await flow.async_step_zone_remove({"target_id": "bedroom"})
+        assert [l["source"] for l in liv["pass_through_links"]] == [PASS_THROUGH_SOURCE_AOZ]
+
+        # Remove remaining link
+        await flow.async_step_pass_through_remove({"target_id": f"living::{PASS_THROUGH_SOURCE_AOZ}"})
+        assert liv["pass_through_links"] == []
+
+    asyncio.run(_run())
