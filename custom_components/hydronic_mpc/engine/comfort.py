@@ -1,6 +1,7 @@
 """Comfort temperature and passive-cooling dew-point protection."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 from typing import Any
 
@@ -118,6 +119,101 @@ def operative_temperature(
     if rh_pct is not None and math.isfinite(rh_pct):
         t_op += rh_coeff * clamp(rh_pct - 45.0, -20.0, 25.0)
     return t_op
+
+
+@dataclass(frozen=True, slots=True)
+class OperativeTempCoeffs:
+    """Precomputed per-zone operative-temperature coefficients for fast rollout evaluation."""
+
+    alpha: float
+    one_minus_alpha: float
+    rh_offset_c: float
+    env_win_coeff: float
+    env_wall_coeff: float
+    has_env: bool
+
+    def compute(
+        self,
+        t_air: float,
+        t_slab: float,
+        t_out_win: float,
+        t_out_wall: float,
+    ) -> float:
+        """Compute operative temperature using precomputed envelope and humidity terms."""
+        t_op = self.alpha * t_air + self.one_minus_alpha * t_slab + self.rh_offset_c
+        if self.has_env and (
+            -1e308 < t_air < 1e308
+            and -1e308 < t_out_win < 1e308
+            and -1e308 < t_out_wall < 1e308
+        ):
+            raw_shift = (
+                self.env_win_coeff * (t_air - t_out_win)
+                + self.env_wall_coeff * (t_air - t_out_wall)
+            )
+            if -1e308 < raw_shift < 1e308:
+                if raw_shift < -1.0:
+                    raw_shift = -1.0
+                elif raw_shift > 0.5:
+                    raw_shift = 0.5
+                t_op += raw_shift
+        return t_op
+
+
+def prepare_operative_temp_coeffs(
+    *,
+    alpha: float,
+    rh_pct: float | None,
+    rh_coeff: float,
+    u_out_eff_wk: float,
+    c_slab_mj_k: float,
+    window_eff_u_wk: float = 0.0,
+    coeff: float = 1.0,
+    window_base_u_wk: float | None = None,
+) -> OperativeTempCoeffs:
+    """Precompute tick-invariant operative-temperature coefficients for one zone."""
+    rh_offset = (
+        rh_coeff * clamp(rh_pct - 45.0, -20.0, 25.0)
+        if (rh_pct is not None and math.isfinite(rh_pct))
+        else 0.0
+    )
+    env_win_coeff = 0.0
+    env_wall_coeff = 0.0
+    if (
+        math.isfinite(u_out_eff_wk)
+        and math.isfinite(c_slab_mj_k)
+        and math.isfinite(window_eff_u_wk)
+        and math.isfinite(coeff)
+        and (window_base_u_wk is None or math.isfinite(window_base_u_wk))
+        and coeff > 0.0
+        and u_out_eff_wk > 0.0
+    ):
+        area_m2 = max(6.0, float(c_slab_mj_k) / 0.42)
+        a_tot = 2.0 * area_m2 + 4.0 * math.sqrt(area_m2) * 2.7
+        u_surf_total = 0.75 * float(u_out_eff_wk)
+        raw_base = (
+            max(0.0, float(window_eff_u_wk))
+            if window_base_u_wk is None
+            else max(0.0, float(window_base_u_wk))
+        )
+        u_win_base = min(0.80 * u_surf_total, raw_base)
+        u_wall = max(0.0, u_surf_total - u_win_base)
+        if raw_base > 0.0:
+            shutter_ratio = clamp(max(0.0, float(window_eff_u_wk)) / raw_base, 0.0, 1.0)
+            u_win_eff = u_win_base * shutter_ratio
+        else:
+            u_win_eff = 0.0
+        scale = -0.50 * float(coeff) / (7.7 * a_tot)
+        if math.isfinite(scale):
+            env_win_coeff = scale * u_win_eff
+            env_wall_coeff = scale * u_wall
+    return OperativeTempCoeffs(
+        alpha=alpha,
+        one_minus_alpha=1.0 - alpha,
+        rh_offset_c=rh_offset,
+        env_win_coeff=env_win_coeff,
+        env_wall_coeff=env_wall_coeff,
+        has_env=(env_win_coeff != 0.0 or env_wall_coeff != 0.0),
+    )
 
 
 def dew_point_c(t_air: float, rh_pct: float) -> float:
