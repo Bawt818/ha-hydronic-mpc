@@ -8,7 +8,12 @@ Hydronic Coupled MPC is implemented in **pure Python with zero external runtime 
 
 ## 5-Minute Control Loop & Event Triggers
 
-The `HydronicMPCCoordinator` (`coordinator.py`) runs every **5 minutes** (`UPDATE_INTERVAL_MINUTES = 5`) and also subscribes to state-change listeners on `compressor_entity` and `hp_status_entity` for prompt cycle-edge reactions. Persistent state (EKF state vector, covariance, learned `u_out_scale` / `solar_mult`, valve dwell timestamps, brine-trim hold state, preset temperatures, and daily curve-write timestamps) is stored atomically in Home Assistant `.storage/hydronic_mpc_state_*`.
+The `HydronicMPCCoordinator` (`coordinator.py`) runs every **5 minutes** (`UPDATE_INTERVAL_MINUTES = 5`) and also subscribes to state-change listeners on `compressor_entity`, `hp_status_entity`, and `cooling_active_entity` for prompt cycle-edge reactions. Home Assistant I/O bridges are split cleanly from the pure-Python `engine/` package:
+- `telemetry.py` — live HA state readers (temperatures, valves, shutters, internal gains, solar pyranometer scaling)
+- `weather.py` — `WeatherForecastFetcher` caching `weather.get_forecasts` for 15 minutes (with preferred forecast-type memory, 60-second failure retry backoff, and 1-hour stale-grace fallback) while still reading live outdoor temperature, cloud cover, and weather condition every tick
+- `schedule_bridge.py` — Scheduler Card switch auto-discovery and native HA `schedule.*` horizon resolution
+
+Persistent state (EKF state vector, covariance, learned `u_out_scale` / `solar_mult`, valve dwell timestamps, cycle-trim hold state, preset temperatures, and daily curve-write timestamps) is stored atomically in Home Assistant `.storage/hydronic_mpc_state_*`.
 
 ```mermaid
 sequenceDiagram

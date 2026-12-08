@@ -5,11 +5,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import logging
 from typing import Any, Callable
-from zoneinfo import ZoneInfo
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import Event, HomeAssistant, callback
-from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.storage import Store
@@ -67,12 +65,8 @@ from .engine.models import (
 from .engine.mpc.horizon import DHW_STATUSES as _DHW_STATUSES
 from .engine.observer import CoupledThermalObserver
 from .engine.optimizer import HydronicMPCOptimizer
-from .engine.schedule import (
-    ZoneScheduleStep,
-    build_zone_schedule_horizon,
-    evaluate_ha_schedule_at,
-    make_scheduler_card_evaluator,
-)
+from .engine.schedule import ZoneScheduleStep
+from .schedule_bridge import async_build_zone_schedule_horizon
 from .telemetry import (
     UNAVAILABLE_STATES as _UNAVAILABLE,
     compute_live_solar_gains,
@@ -435,165 +429,25 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
     def _read_cooling_active_opt(self, entity_id: str | None) -> bool | None:
         return read_cooling_active_opt(self.hass, entity_id)
 
-    def _resolve_zone_climate_entity_ids(self) -> dict[str, str]:
-        """Map each zone id to its HA climate entity_id for Scheduler Card auto-discovery."""
-        resolved: dict[str, str] = {}
-        try:
-            ent_reg = er.async_get(self.hass)
-        except Exception:
-            ent_reg = None
-        for z in self.system_config.zones:
-            eid = None
-            if ent_reg is not None and hasattr(ent_reg, "async_get_entity_id"):
-                eid = ent_reg.async_get_entity_id(
-                    "climate", DOMAIN, f"{self.entry.entry_id}_{z.id}_climate"
-                )
-            resolved[z.id] = eid or f"climate.hydronic_coupled_mpc_{z.id}"
-        return resolved
-
     async def _build_zone_schedule_horizon(
         self, now_utc: datetime
     ) -> list[list[ZoneScheduleStep]] | None:
         """Build per-(step, zone) schedule lookahead from Scheduler Card & HA schedules."""
-        zones = self.system_config.zones
-        if not zones:
-            return None
-
-        tuning = self.system_config.tuning
-        step_min = max(10, tuning.step_minutes)
-        n_steps = max(2, int((tuning.horizon_hours * 60) // step_min))
-        dt_s = step_min * 60.0
-
-        tz_name = getattr(self.hass.config, "time_zone", None)
-        try:
-            local_tz: Any = ZoneInfo(tz_name) if tz_name else timezone.utc
-        except Exception:
-            local_tz = timezone.utc
-
-        base_tz = now_utc.tzinfo or timezone.utc
-        step_dts_local = [
-            (
-                now_utc
-                if k == 0
-                else datetime.fromtimestamp(now_utc.timestamp() + (k + 0.5) * dt_s, tz=base_tz)
-            ).astimezone(local_tz)
-            for k in range(n_steps)
-        ]
-
-        # 1. Discover enabled Scheduler Card switches targeting our zone climate entities
-        climate_ids = self._resolve_zone_climate_entity_ids()
-        scheduler_cards_by_zone: dict[str, list[dict[str, Any]]] = {z.id: [] for z in zones}
-        scheduler_card_eids: dict[str, list[str]] = {z.id: [] for z in zones}
-        states_obj = getattr(self.hass, "states", None)
-        all_switches = states_obj.async_all("switch") if states_obj is not None and hasattr(states_obj, "async_all") else []
-        for st in all_switches:
-            eid = getattr(st, "entity_id", "")
-            if not eid.startswith("switch.schedule_") or str(getattr(st, "state", "")).lower() not in ("on", "triggered"):
-                continue
-            attrs = getattr(st, "attributes", None) or {}
-            targets = attrs.get("entities") or []
-            if isinstance(targets, str):
-                targets = [targets]
-            target_set = {str(t) for t in targets}
-            for z in zones:
-                if climate_ids[z.id] in target_set:
-                    scheduler_cards_by_zone[z.id].append(attrs)
-                    scheduler_card_eids[z.id].append(eid)
-
-        # 2. Fetch any linked native HA schedule.* blocks once per tick
-        hub_sched_ent = self._hub_val(CONF_SCHEDULE_ENTITY) or None
-        ha_sched_entities: list[str] = []
-        for z in zones:
-            if scheduler_cards_by_zone[z.id]:
-                continue
-            sched_ent = z.schedule_entity or hub_sched_ent
-            if sched_ent and sched_ent not in ha_sched_entities:
-                ha_sched_entities.append(sched_ent)
-
-        ha_schedules: dict[str, dict[str, Any]] = {}
-        if ha_sched_entities and hasattr(self.hass, "services") and hasattr(self.hass.services, "async_call"):
-            try:
-                resp = await self.hass.services.async_call(
-                    "schedule",
-                    "get_schedule",
-                    {"entity_id": ha_sched_entities},
-                    blocking=True,
-                    return_response=True,
-                )
-                if isinstance(resp, dict):
-                    ha_schedules = resp
-            except Exception as err:
-                _LOGGER.debug("Failed reading HA schedule helpers (%s): %s", ha_sched_entities, err)
-
-        # If no Scheduler Card AND no HA schedule entity exists anywhere, preserve legacy 3-phase fallback when night_setback_c > 0
-        any_external = any(scheduler_cards_by_zone.values()) or bool(ha_sched_entities)
-        any_legacy_sb = any(z.night_setback_c > 0.0 for z in zones)
-        if (
-            not any_external
-            and any_legacy_sb
-            and all(self.zone_preset_modes.get(z.id, PRESET_COMFORT) == PRESET_COMFORT for z in zones)
-        ):
-            for z in zones:
-                self.zone_schedule_sources[z.id] = (
-                    "legacy_hours" if z.night_setback_c > 0.0 else "none (24/7 preset)"
-                )
-                self.zone_next_schedule_change[z.id] = None
-            return None
-
-        # 3. Build per-zone horizon column, then transpose to [step][zone]
-        per_zone_steps: list[list[ZoneScheduleStep]] = []
-        now_local = step_dts_local[0]
-        for z in zones:
-            comfort_c = self.zone_targets_heat.get(z.id, z.target_heat_c)
-            eco_c = self.zone_eco_targets_heat.get(z.id, round(max(15.0, comfort_c - z.night_setback_c), 1))
-
-            eval_fn = None
-            sc_list = scheduler_cards_by_zone.get(z.id) or []
-            if sc_list:
-                self.zone_schedule_sources[z.id] = f"scheduler_card ({', '.join(scheduler_card_eids[z.id])})"
-                eval_fn = make_scheduler_card_evaluator(sc_list, comfort_c, eco_c)
-                if self.night_setback_enabled:
-                    _, sched_mode0 = eval_fn(now_local)
-                    if self._last_sched_mode.get(z.id) != sched_mode0:
-                        self._last_sched_mode[z.id] = sched_mode0
-                        self.zone_preset_modes[z.id] = sched_mode0
-            else:
-                sched_ent = z.schedule_entity or hub_sched_ent
-                week_blocks = ha_schedules.get(sched_ent) if sched_ent else None
-                if isinstance(week_blocks, dict):
-                    self.zone_schedule_sources[z.id] = f"ha_schedule ({sched_ent})"
-                    eval_fn = lambda dt_l, wb=week_blocks, cc=comfort_c, ec=eco_c: evaluate_ha_schedule_at(wb, dt_l, cc, ec)
-                    if self.night_setback_enabled:
-                        _, sched_mode0 = eval_fn(now_local)
-                        if self._last_sched_mode.get(z.id) != sched_mode0:
-                            self._last_sched_mode[z.id] = sched_mode0
-                            self.zone_preset_modes[z.id] = sched_mode0
-                elif sched_ent:
-                    self.zone_schedule_sources[z.id] = f"ha_schedule_unavailable ({sched_ent})"
-                else:
-                    self.zone_schedule_sources[z.id] = "none (24/7 preset)"
-
-            cur_preset = self.zone_preset_modes.get(z.id, PRESET_COMFORT)
-            z_steps = build_zone_schedule_horizon(
-                step_dts_local,
-                eval_fn,
-                comfort_c,
-                eco_c,
-                cur_preset,
-                step_minutes=step_min,
-            )
-            s0 = z_steps[0]
-            if s0.next_change_dt is not None and s0.next_change_mode is not None:
-                hrs = max(0.0, (s0.next_change_dt - now_local).total_seconds() / 3600.0)
-                suffix = ", comfort == eco" if s0.next_change_is_flat else ""
-                self.zone_next_schedule_change[z.id] = (
-                    f"{s0.next_change_dt.strftime('%H:%M')} (in {hrs:.1f}h -> {s0.next_change_mode}{suffix})"
-                )
-            else:
-                self.zone_next_schedule_change[z.id] = None
-            per_zone_steps.append(z_steps)
-
-        return [[per_zone_steps[i][k] for i in range(len(zones))] for k in range(n_steps)]
+        res = await async_build_zone_schedule_horizon(
+            self.hass,
+            self.entry.entry_id,
+            self.system_config,
+            hub_schedule_entity=self._hub_val(CONF_SCHEDULE_ENTITY) or None,
+            night_setback_enabled=self.night_setback_enabled,
+            zone_targets_heat=self.zone_targets_heat,
+            zone_eco_targets_heat=self.zone_eco_targets_heat,
+            zone_preset_modes=self.zone_preset_modes,
+            last_sched_mode=self._last_sched_mode,
+            now_utc=now_utc,
+        )
+        self.zone_schedule_sources.update(res.zone_schedule_sources)
+        self.zone_next_schedule_change.update(res.zone_next_schedule_change)
+        return res.horizon
 
     def _read_internal_gains_split(self) -> tuple[dict[str, float], dict[str, float]]:
         return read_internal_gains_split(
