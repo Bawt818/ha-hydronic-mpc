@@ -2565,3 +2565,144 @@ def test_hub_settings_merges_without_leaking_collections():
             assert excluded not in hub
 
     asyncio.run(_run())
+
+
+def test_weather_forecast_cache_live_overlay_preferred_type_and_backoff():
+    states_map = {
+        "weather.home": ("partlycloudy", {"cloud_coverage": 40}),
+        "weather.backup": ("cloudy", {"cloud_coverage": 80}),
+        "sensor.cloud_pct": ("25", {}),
+    }
+
+    async def _run():
+        HomeAssistant, _ = _install_ha_mocks(states_map)
+        weather_mod = importlib.import_module("custom_components.hydronic_mpc.weather")
+        hass = HomeAssistant(states_map)
+
+        mode = {"hourly_ok": False, "daily_ok": True, "raise_err": False}
+
+        async def _call(domain, service, data, blocking=False, return_response=False):
+            hass.services.calls.append((domain, service, dict(data)))
+            if domain == "weather" and service == "get_forecasts":
+                if mode["raise_err"]:
+                    raise RuntimeError("weather API timeout")
+                ftype = data.get("type")
+                if ftype == "hourly" and mode["hourly_ok"]:
+                    return {
+                        data["entity_id"]: {
+                            "forecast": [
+                                {
+                                    "datetime": "2026-11-20T13:00:00Z",
+                                    "temperature": 6.5,
+                                    "cloud_coverage": 15,
+                                    "condition": "sunny",
+                                }
+                            ]
+                        }
+                    }
+                if ftype == "daily" and mode["daily_ok"]:
+                    return {
+                        data["entity_id"]: {
+                            "forecast": [
+                                {
+                                    "datetime": "2026-11-20T12:00:00Z",
+                                    "temperature": 4.0,
+                                    # No cloud_coverage or condition -> must overlay live values
+                                }
+                            ]
+                        }
+                    }
+                return {data["entity_id"]: {"forecast": []}}
+            return {}
+
+        hass.services.async_call = _call
+        fetcher = weather_mod.WeatherForecastFetcher(
+            cache_ttl_s=900.0,
+            failure_retry_s=60.0,
+            stale_grace_s=3600.0,
+            reprobe_hourly_s=3600.0,
+        )
+
+        # 1. Cold fetch: probes hourly -> twice_daily -> daily
+        steps, cur_cloud, cur_cond, meta = await fetcher.async_fetch(
+            hass, "weather.home", "sensor.cloud_pct", fallback_temp=2.0, now_ts=1000.0
+        )
+        assert [c[2]["type"] for c in hass.services.calls] == ["hourly", "twice_daily", "daily"]
+        assert meta["status"] == "ok_daily"
+        assert meta["forecast_cached"] is False
+        assert meta["forecast_age_s"] == 0.0
+        assert len(steps) == 1
+        assert steps[0].cloud_coverage_pct == 25.0
+        assert steps[0].weather_condition == "partlycloudy"
+
+        # 2. Within TTL (5 min later): cache hit with zero service calls, but live cloud & cond overlay updates
+        hass.services.calls.clear()
+        states_map["sensor.cloud_pct"] = ("75", {})
+        states_map["weather.home"] = ("rainy", {"cloud_coverage": 90})
+        steps2, cur_cloud2, cur_cond2, meta2 = await fetcher.async_fetch(
+            hass, "weather.home", "sensor.cloud_pct", fallback_temp=2.0, now_ts=1300.0
+        )
+        assert hass.services.calls == []
+        assert meta2["forecast_cached"] is True
+        assert meta2["forecast_age_s"] == 300.0
+        assert cur_cloud2 == 75.0
+        assert cur_cond2 == "rainy"
+        assert steps2[0].cloud_coverage_pct == 75.0
+        assert steps2[0].weather_condition == "rainy"
+
+        # 3. After TTL (15 min): remembers 'daily' as preferred type -> single service call
+        hass.services.calls.clear()
+        steps3, _, _, meta3 = await fetcher.async_fetch(
+            hass, "weather.home", "sensor.cloud_pct", fallback_temp=2.0, now_ts=1900.0
+        )
+        assert [c[2]["type"] for c in hass.services.calls] == ["daily"]
+        assert meta3["forecast_cached"] is False
+        assert meta3["forecast_type"] == "daily"
+        assert len(steps3) == 1
+
+        # 4. Transient API error after TTL: retains stale cached steps within grace window & backs off 60s
+        hass.services.calls.clear()
+        mode["raise_err"] = True
+        steps4, _, _, meta4 = await fetcher.async_fetch(
+            hass, "weather.home", "sensor.cloud_pct", fallback_temp=2.0, now_ts=2800.0
+        )
+        assert len(hass.services.calls) == 3  # tried daily, hourly, twice_daily
+        assert meta4["status"] == "ok_daily"
+        assert meta4["forecast_cached"] is True
+        assert meta4["forecast_age_s"] == 900.0
+        assert "weather API timeout" in (meta4["last_error"] or "")
+        assert len(steps4) == 1
+
+        # 10s later (inside 60s failure backoff): no service calls, still serves stale grace cache
+        hass.services.calls.clear()
+        steps4b, _, _, meta4b = await fetcher.async_fetch(
+            hass, "weather.home", "sensor.cloud_pct", fallback_temp=2.0, now_ts=2810.0
+        )
+        assert hass.services.calls == []
+        assert meta4b["forecast_cached"] is True
+        assert len(steps4b) == 1
+
+        # 5. After reprobe_hourly_s (1h since full probe at t=1000): re-probes hourly and upgrades
+        hass.services.calls.clear()
+        mode["raise_err"] = False
+        mode["hourly_ok"] = True
+        steps5, _, _, meta5 = await fetcher.async_fetch(
+            hass, "weather.home", "sensor.cloud_pct", fallback_temp=2.0, now_ts=4650.0
+        )
+        assert [c[2]["type"] for c in hass.services.calls] == ["hourly"]
+        assert meta5["status"] == "ok_hourly"
+        assert meta5["forecast_cached"] is False
+        assert steps5[0].outdoor_temp == 6.5
+        assert steps5[0].cloud_coverage_pct == 15.0
+
+        # 6. Changing weather_entity invalidates cache immediately
+        hass.services.calls.clear()
+        steps6, _, _, meta6 = await fetcher.async_fetch(
+            hass, "weather.backup", None, fallback_temp=2.0, now_ts=4660.0
+        )
+        assert len(hass.services.calls) == 1
+        assert hass.services.calls[0][2]["entity_id"] == "weather.backup"
+        assert meta6["forecast_cached"] is False
+        assert len(steps6) == 1
+
+    asyncio.run(_run())

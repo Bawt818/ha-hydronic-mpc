@@ -320,5 +320,9 @@ class HubDiagnosticSensor(CoordinatorEntity[HydronicMPCCoordinator], SensorEntit
             "solar_override_wm2": (
                 round(w.solar_override_wm2, 1) if w.solar_override_wm2 is not None else None
             ),
+            "forecast_cached": w.forecast_cached,
+            "forecast_age_min": (
+                round(w.forecast_age_s / 60.0, 1) if w.forecast_age_s is not None else None
+            ),
             "last_error": w.last_error,
         }
