@@ -71,7 +71,7 @@ Add, edit, or remove controlled UFH zones, or open **Manage Uncontrolled Zones**
 | **Normally Closed Actuators (ON = Open)** | `normally_closed` | `true` | Uncheck if your thermal actuators are Normally Open (`ON` = closed). |
 | **Pass-Through Pipe Weight** | `pass_through_weight` | `0.0` | Effective weight of transit pipes crossing this room toward always-open or distant loops (e.g., `0.3–0.5`). Contributes slab heat even when this zone's valve is closed. Leave at `0.0` if unsure (can be tricky to estimate by hand; planned model fitting will also estimate this). |
 | **Floor Covered by Rugs / Furniture (%)** | `covered_floor_pct` | `0` | `0–90%`. Reduces slab-to-air conductance and shifts operative temperature slightly more toward air temperature. |
-| **Envelope Heat-Loss Multiplier** | `envelope_loss_factor` | `1.0` | `0.5–2.5`. Use `1.0` for typical rooms, `>1.0` (e.g., `1.3`) for attics/corner rooms with large exposed walls, `<1.0` (e.g., `0.8`) for sheltered interior rooms. |
+| **Room Envelope Exposure** | `envelope_exposure` (`envelope_loss_factor`) | `normal` (`1.0`) | Preset for initial heat-loss prior: `interior` (`0.75`), `normal` (`1.0`), `exposed` (`1.3` — attic, skylight, 3+ exterior walls), or `poorly_insulated` (`1.6` — conservatory). |
 
 ### Schedule, Cooling & PV (Optional)
 
@@ -125,7 +125,7 @@ Adding south/east/west glazing lets the observer and 8-hour MPC predict solar he
 | Field | Key | Default | Guidance |
 | :--- | :--- | :---: | :--- |
 | **Shutter Cover Entity** | `shutter_entity` | *(none)* | Motorized `cover.*` entity. Closed shutters both attenuate solar gain and reduce cold-window radiant chill by up to 30%. |
-| **Shutter Solar Attenuation (0–1)** | `shutter_attenuation` | `0.88` | Fraction of solar gain blocked when the shutter is fully closed (`0.88` ≈ exterior roller shutter, `0.5–0.7` ≈ interior blind). |
+| **Shutter / Blind Type** | `shutter_type` (`shutter_attenuation`) | `blackout_shutters` (`0.90`) | Preset for solar gain blocked when closed: `interior_blinds` (`0.55`), `exterior_blinds` (`0.75`), or `blackout_shutters` (`0.90`). |
 | **Expected Daytime Closure (0–1)** | `daytime_expected_closure` | `0.0` | Assumed daytime shutter closure when forecasting tomorrow's sun at night (e.g., `0.0` if shutters open every morning). |
 
 ---

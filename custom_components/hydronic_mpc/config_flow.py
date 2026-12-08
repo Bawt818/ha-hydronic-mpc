@@ -56,7 +56,11 @@ from .const import (
     DEFAULT_MIN_SAFE_FLOW,
     DEFAULT_NOMINAL_HP_POWER_W,
     DOMAIN,
+    ENVELOPE_EXPOSURE_PRESETS,
     FLOOR_TYPES,
+    SHUTTER_TYPE_PRESETS,
+    envelope_preset_from_factor,
+    shutter_preset_from_attenuation,
     LEGACY_PRESET_AREA_M2,
     HP_MODULATION_FIXED,
     HP_MODULATION_MODES,
@@ -213,8 +217,15 @@ def _zone_form_schema(
                         "covered_floor_pct", default=float(d.get("covered_floor_pct", 0.0))
                     ): NumberSelector(NumberSelectorConfig(min=0, max=90, step=1, mode=NumberSelectorMode.BOX)),
                     vol.Required(
-                        "envelope_loss_factor", default=float(d.get("envelope_loss_factor", 1.0))
-                    ): NumberSelector(NumberSelectorConfig(min=0.5, max=2.5, step=0.05, mode=NumberSelectorMode.BOX)),
+                        "envelope_exposure",
+                        default=envelope_preset_from_factor(float(d.get("envelope_loss_factor", 1.0))),
+                    ): SelectSelector(
+                        SelectSelectorConfig(
+                            options=list(ENVELOPE_EXPOSURE_PRESETS),
+                            mode=SelectSelectorMode.DROPDOWN,
+                            translation_key="envelope_exposure",
+                        )
+                    ),
                 }
             ),
             {"collapsed": True},
@@ -257,7 +268,11 @@ def _zone_payload_from_input(
     floor_area = float(flat["floor_area_m2"])
     floor_type = str(flat.get("floor_type", "hardwood"))
     covered_pct = float(flat.get("covered_floor_pct", 0.0))
-    env_factor = float(flat.get("envelope_loss_factor", 1.0))
+    env_preset = flat.get("envelope_exposure")
+    if env_preset in ENVELOPE_EXPOSURE_PRESETS:
+        env_factor = ENVELOPE_EXPOSURE_PRESETS[env_preset]
+    else:
+        env_factor = float(flat.get("envelope_loss_factor", 1.0))
     thermal = compute_zone_thermal_params(
         floor_area, floor_type, covered_pct, envelope_loss_factor=env_factor
     )
@@ -836,8 +851,15 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                         _opt_entity_key("shutter_entity", d.get("shutter_entity")): EntitySelector(
                             EntitySelectorConfig(domain="cover")
                         ),
-                        vol.Required("shutter_attenuation", default=float(d.get("shutter_attenuation", 0.88))): NumberSelector(
-                            NumberSelectorConfig(min=0.0, max=1.0, step=0.02, mode=NumberSelectorMode.BOX)
+                        vol.Required(
+                            "shutter_type",
+                            default=shutter_preset_from_attenuation(float(d.get("shutter_attenuation", 0.90))),
+                        ): SelectSelector(
+                            SelectSelectorConfig(
+                                options=list(SHUTTER_TYPE_PRESETS),
+                                mode=SelectSelectorMode.DROPDOWN,
+                                translation_key="shutter_type",
+                            )
                         ),
                         vol.Required("daytime_expected_closure", default=float(d.get("daytime_expected_closure", 0.0))): NumberSelector(
                             NumberSelectorConfig(min=0.0, max=1.0, step=0.05, mode=NumberSelectorMode.BOX)
@@ -870,6 +892,11 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                 old_preset = _glazing_preset_from_shgc(old_shgc)
                 if preset != old_preset and abs(add_shgc - old_shgc) < 1e-3:
                     add_shgc = GLAZING_PRESETS[preset]
+        shutter_type = payload.pop("shutter_type", None)
+        if shutter_type in SHUTTER_TYPE_PRESETS:
+            payload["shutter_attenuation"] = SHUTTER_TYPE_PRESETS[shutter_type]
+        else:
+            payload["shutter_attenuation"] = float(payload.get("shutter_attenuation", 0.90))
         payload["id"] = wid
         payload["shgc"] = add_shgc
         payload["shutter_entity"] = payload.get("shutter_entity") or None

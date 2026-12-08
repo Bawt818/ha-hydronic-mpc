@@ -34,6 +34,21 @@
         "custom": "Custom SHGC"
       }
     },
+    "envelope_exposure": {
+      "options": {
+        "interior": "Interior / sheltered (no or minimal exterior walls)",
+        "normal": "Normal (typical room, 1–2 exterior walls)",
+        "exposed": "Exposed / corner / roof (attic, skylight, 3+ exterior walls)",
+        "poorly_insulated": "Poorly insulated / conservatory"
+      }
+    },
+    "shutter_type": {
+      "options": {
+        "interior_blinds": "Interior blinds / curtains",
+        "exterior_blinds": "Exterior blinds / screens",
+        "blackout_shutters": "Exterior roller / blackout shutters"
+      }
+    },
     "min_safe_flow_mode": {
       "options": {
         "always": "Always maintain minimum flow (even when idle)",
@@ -125,11 +140,11 @@
               "normally_closed": "Normally Closed Actuators (ON = Open)",
               "pass_through_weight": "Pass-Through Pipe Weight",
               "covered_floor_pct": "Floor Covered by Rugs / Furniture (%)",
-              "envelope_loss_factor": "Envelope Heat-Loss Multiplier"
+              "envelope_exposure": "Room Envelope Exposure"
             },
             "data_description": {
               "pass_through_weight": "Weight of transit pipes crossing this zone toward other rooms (e.g., 0.5).",
-              "envelope_loss_factor": "1.0 = typical room; >1.0 = attic/corner (e.g., 1.3); <1.0 = interior room (e.g., 0.8)."
+              "envelope_exposure": "Initial heat-loss prior based on room exposure (the online observer adapts it automatically over time)."
             }
           },
           "schedule_cooling_pv": {
@@ -245,11 +260,11 @@
               "normally_closed": "Normally Closed Actuators (ON = Open)",
               "pass_through_weight": "Pass-Through Pipe Weight",
               "covered_floor_pct": "Floor Covered by Rugs / Furniture (%)",
-              "envelope_loss_factor": "Envelope Heat-Loss Multiplier"
+              "envelope_exposure": "Room Envelope Exposure"
             },
             "data_description": {
               "pass_through_weight": "Weight of transit pipes crossing this zone toward other rooms (e.g., 0.5).",
-              "envelope_loss_factor": "1.0 = typical room; >1.0 = attic/corner (e.g., 1.3); <1.0 = interior room (e.g., 0.8)."
+              "envelope_exposure": "Initial heat-loss prior based on room exposure (the online observer adapts it automatically over time)."
             }
           },
           "schedule_cooling_pv": {
@@ -294,11 +309,11 @@
               "normally_closed": "Normally Closed Actuators (ON = Open)",
               "pass_through_weight": "Pass-Through Pipe Weight",
               "covered_floor_pct": "Floor Covered by Rugs / Furniture (%)",
-              "envelope_loss_factor": "Envelope Heat-Loss Multiplier"
+              "envelope_exposure": "Room Envelope Exposure"
             },
             "data_description": {
               "pass_through_weight": "Weight of transit pipes crossing this zone toward other rooms (e.g., 0.5).",
-              "envelope_loss_factor": "1.0 = typical room; >1.0 = attic/corner (e.g., 1.3); <1.0 = interior room (e.g., 0.8)."
+              "envelope_exposure": "Initial heat-loss prior based on room exposure (the online observer adapts it automatically over time)."
             }
           },
           "schedule_cooling_pv": {
@@ -415,7 +430,7 @@
             "name": "Shutters & Blinds",
             "data": {
               "shutter_entity": "Shutter Cover Entity",
-              "shutter_attenuation": "Shutter Solar Attenuation (0–1)",
+              "shutter_type": "Shutter / Blind Type",
               "daytime_expected_closure": "Expected Daytime Closure (0–1)"
             }
           }
@@ -460,7 +475,7 @@
             "name": "Shutters & Blinds",
             "data": {
               "shutter_entity": "Shutter Cover Entity",
-              "shutter_attenuation": "Shutter Solar Attenuation (0–1)",
+              "shutter_type": "Shutter / Blind Type",
               "daytime_expected_closure": "Expected Daytime Closure (0–1)"
             }
           }

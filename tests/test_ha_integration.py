@@ -2384,3 +2384,56 @@ def test_clearing_optional_hub_entities_and_legacy_offset_in_options_flow():
         ]
 
     asyncio.run(_run())
+
+
+def test_shutter_and_envelope_presets_mapping_and_payload():
+    from types import SimpleNamespace
+    from custom_components.hydronic_mpc.config_flow import (
+        HydronicMPCOptionsFlow,
+        _zone_payload_from_input,
+    )
+    from custom_components.hydronic_mpc.const import (
+        envelope_preset_from_factor,
+        shutter_preset_from_attenuation,
+    )
+
+    assert envelope_preset_from_factor(0.8) == "interior"
+    assert envelope_preset_from_factor(1.0) == "normal"
+    assert envelope_preset_from_factor(1.25) == "exposed"
+    assert envelope_preset_from_factor(1.7) == "poorly_insulated"
+
+    assert shutter_preset_from_attenuation(0.50) == "interior_blinds"
+    assert shutter_preset_from_attenuation(0.70) == "exterior_blinds"
+    assert shutter_preset_from_attenuation(0.96) == "blackout_shutters"
+
+    z_payload = _zone_payload_from_input(
+        "attic",
+        {
+            "name": "Attic",
+            "temp_entity": "sensor.t_attic",
+            "valve_entities": ["switch.v_attic"],
+            "floor_area_m2": 20.0,
+            "floor_type": "hardwood",
+            "hydraulic_weight": 2.0,
+            "thermal_hydraulic": {"envelope_exposure": "exposed"},
+        },
+    )
+    assert z_payload["envelope_loss_factor"] == 1.3
+    assert "envelope_exposure" not in z_payload
+    assert z_payload["u_out_wk"] == 13.5
+
+    flow = HydronicMPCOptionsFlow()
+    w_payload = flow._window_payload_from_input(
+        "win_1",
+        {
+            "name": "West",
+            "zone_id": "attic",
+            "width_cm": 100.0,
+            "height_cm": 120.0,
+            "azimuth_deg": 270.0,
+            "tilt_deg": 90.0,
+            "shutter_type": "exterior_blinds",
+        },
+    )
+    assert w_payload["shutter_attenuation"] == 0.75
+    assert "shutter_type" not in w_payload

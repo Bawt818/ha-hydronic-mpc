@@ -73,6 +73,29 @@ SEASON_MODES = [SEASON_AUTO, SEASON_HEATING, SEASON_COOLING, SEASON_OFF]
 
 # Floor finishes & thermal parameter estimation
 FLOOR_TYPES = ["tile", "mixed", "hardwood", "carpet"]
+
+SHUTTER_TYPE_PRESETS: dict[str, float] = {
+    "interior_blinds": 0.55,
+    "exterior_blinds": 0.75,
+    "blackout_shutters": 0.90,
+}
+
+ENVELOPE_EXPOSURE_PRESETS: dict[str, float] = {
+    "interior": 0.75,
+    "normal": 1.0,
+    "exposed": 1.3,
+    "poorly_insulated": 1.6,
+}
+
+
+def shutter_preset_from_attenuation(val: float) -> str:
+    """Return the nearest shutter preset key for a stored attenuation factor."""
+    return min(SHUTTER_TYPE_PRESETS, key=lambda k: abs(SHUTTER_TYPE_PRESETS[k] - float(val)))
+
+
+def envelope_preset_from_factor(val: float) -> str:
+    """Return the nearest envelope exposure preset key for a stored loss multiplier."""
+    return min(ENVELOPE_EXPOSURE_PRESETS, key=lambda k: abs(ENVELOPE_EXPOSURE_PRESETS[k] - float(val)))
 FLOOR_G_SA_PER_M2: dict[str, float] = {
     "tile": 10.5,
     "mixed": 9.0,

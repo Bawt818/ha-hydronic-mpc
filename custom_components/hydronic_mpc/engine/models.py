@@ -23,7 +23,7 @@ class WindowConfig:
     azimuth_min_deg: float = 0.0  # Clockwise azimuth where side-wall/building shadow clears (0 = none)
     azimuth_max_deg: float = 360.0  # Clockwise azimuth where side-wall/building shadow begins (360 = none)
     shutter_entity: str | None = None
-    shutter_attenuation: float = 0.88  # Fraction of solar gain blocked when shutter closed
+    shutter_attenuation: float = 0.90  # Fraction of solar gain blocked when shutter closed
     daytime_expected_closure: float = 0.0  # Used at night when forecasting daytime sun
 
     @property
@@ -49,7 +49,7 @@ class WindowConfig:
             azimuth_min_deg=float(data.get("azimuth_min_deg", 0.0)),
             azimuth_max_deg=float(data.get("azimuth_max_deg", 360.0)),
             shutter_entity=data.get("shutter_entity") or None,
-            shutter_attenuation=float(data.get("shutter_attenuation", 0.88)),
+            shutter_attenuation=float(data.get("shutter_attenuation", 0.90)),
             daytime_expected_closure=float(data.get("daytime_expected_closure", 0.0)),
         )
 
