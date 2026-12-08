@@ -148,7 +148,7 @@ class WeatherForecastFetcher:
         self._cached_type: str = "none"
         self._cached_has_cloud_pct: bool = False
         self._fetched_ts: float | None = None
-        self._last_attempt_ts: float | None = None
+        self._last_failure_ts: float | None = None
         self._last_full_probe_ts: float | None = None
         self._last_error: str | None = None
 
@@ -159,7 +159,7 @@ class WeatherForecastFetcher:
         self._cached_type = "none"
         self._cached_has_cloud_pct = False
         self._fetched_ts = None
-        self._last_attempt_ts = None
+        self._last_failure_ts = None
         self._last_full_probe_ts = None
         self._last_error = None
 
@@ -179,8 +179,8 @@ class WeatherForecastFetcher:
 
     def _in_failure_backoff(self, now_ts: float) -> bool:
         return (
-            self._last_attempt_ts is not None
-            and 0.0 <= (now_ts - self._last_attempt_ts) < self._failure_retry_s
+            self._last_failure_ts is not None
+            and 0.0 <= (now_ts - self._last_failure_ts) < self._failure_retry_s
         )
 
     def _select_probe_order(self, now_ts: float) -> tuple[tuple[str, ...], bool]:
@@ -298,7 +298,6 @@ class WeatherForecastFetcher:
                         fetch_err = str(err)
                         _LOGGER.debug("Weather %s forecast fetch failed (%s)", ftype, err)
 
-                self._last_attempt_ts = ts
                 if did_full_probe:
                     self._last_full_probe_ts = ts
 
@@ -307,6 +306,7 @@ class WeatherForecastFetcher:
                     self._cached_type = fetched_type
                     self._cached_has_cloud_pct = fetched_has_cc
                     self._fetched_ts = ts
+                    self._last_failure_ts = None
                     self._last_error = None
 
                     steps = _materialize_steps(
@@ -318,6 +318,7 @@ class WeatherForecastFetcher:
                     forecast_cached = False
                     forecast_age_s = 0.0
                 else:
+                    self._last_failure_ts = ts
                     self._last_error = fetch_err
                     last_error = fetch_err
                     if not w_unavail and self._has_stale_grace_cache(ts):
