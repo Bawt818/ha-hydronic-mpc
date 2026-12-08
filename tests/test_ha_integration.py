@@ -2522,6 +2522,10 @@ def test_hub_settings_merges_without_leaking_collections():
             "hp_status_entity": "sensor.hp_status",
             "outdoor_temp_entity": "sensor.t_out",
             "brine_in_entity": "sensor.brine_in",
+            "always_on_weight": 6.0,
+            "nominal_hp_power_w": 10500.0,
+            "min_safe_flow_weight": 2.0,
+            "min_safe_flow_mode": "always",
             CONF_ZONES: [{"id": "living", "name": "Living"}],
             CONF_TUNING: {"always_on_weight": 6.0},
         },
@@ -2550,7 +2554,14 @@ def test_hub_settings_merges_without_leaking_collections():
         assert hub["brine_in_entity"] is None
         assert hub["pv_power_entity"] == "sensor.pv_power"
         assert hub["schedule_entity"] == "schedule.home"
-        assert CONF_ZONES not in hub
-        assert CONF_TUNING not in hub
+        for excluded in (
+            CONF_ZONES,
+            CONF_TUNING,
+            "always_on_weight",
+            "nominal_hp_power_w",
+            "min_safe_flow_weight",
+            "min_safe_flow_mode",
+        ):
+            assert excluded not in hub
 
     asyncio.run(_run())

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from functools import partial
 from typing import Any, Awaitable, Callable
 
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, OptionsFlow
@@ -74,6 +75,10 @@ _NON_HUB_DATA_KEYS: frozenset[str] = frozenset(
         CONF_GAINS,
         CONF_COUPLINGS,
         CONF_TUNING,
+        "always_on_weight",
+        "nominal_hp_power_w",
+        "min_safe_flow_weight",
+        "min_safe_flow_mode",
     }
 )
 
@@ -198,6 +203,10 @@ class HydronicMPCOptionsFlow(OptionsFlow):
     def _find_selected_index(self, collection_key: str) -> int | None:
         items = self._get_draft()[collection_key]
         return next((i for i, item in enumerate(items) if item["id"] == self._selected_id), None)
+
+    def _remove_by_id(self, collection_key: str, item_id: str) -> None:
+        draft = self._get_draft()
+        draft[collection_key] = [item for item in draft[collection_key] if item["id"] != item_id]
 
     @staticmethod
     def _prune_pass_through_source(draft: dict[str, Any], source_id: str) -> None:
@@ -340,7 +349,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         draft = self._get_draft()
 
         def _remove(rid: str) -> None:
-            draft[CONF_ZONES] = [z for z in draft[CONF_ZONES] if z["id"] != rid]
+            self._remove_by_id(CONF_ZONES, rid)
             draft[CONF_WINDOWS] = [w for w in draft[CONF_WINDOWS] if w["zone_id"] != rid]
             draft[CONF_GAINS] = [g for g in draft[CONF_GAINS] if g["zone_id"] != rid]
             draft[CONF_COUPLINGS] = [
@@ -537,9 +546,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         draft = self._get_draft()
 
         def _remove(rid: str) -> None:
-            draft[CONF_UNCONTROLLED_ZONES] = [
-                u for u in draft[CONF_UNCONTROLLED_ZONES] if u["id"] != rid
-            ]
+            self._remove_by_id(CONF_UNCONTROLLED_ZONES, rid)
             self._prune_pass_through_source(draft, rid)
 
         return await self._step_pick_remove(
@@ -613,9 +620,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         return await self._step_pick_remove(
             "window_remove",
             named_item_options(draft[CONF_WINDOWS]),
-            lambda rid: draft.__setitem__(
-                CONF_WINDOWS, [w for w in draft[CONF_WINDOWS] if w["id"] != rid]
-            ),
+            partial(self._remove_by_id, CONF_WINDOWS),
             self.async_step_manage_windows,
             user_input,
         )
@@ -679,9 +684,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         return await self._step_pick_remove(
             "gain_remove",
             named_item_options(draft[CONF_GAINS]),
-            lambda rid: draft.__setitem__(
-                CONF_GAINS, [g for g in draft[CONF_GAINS] if g["id"] != rid]
-            ),
+            partial(self._remove_by_id, CONF_GAINS),
             self.async_step_manage_gains,
             user_input,
         )
@@ -763,9 +766,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         return await self._step_pick_remove(
             "coupling_remove",
             coupling_options(draft[CONF_COUPLINGS], draft[CONF_ZONES]),
-            lambda rid: draft.__setitem__(
-                CONF_COUPLINGS, [c for c in draft[CONF_COUPLINGS] if c["id"] != rid]
-            ),
+            partial(self._remove_by_id, CONF_COUPLINGS),
             self.async_step_manage_couplings,
             user_input,
         )
