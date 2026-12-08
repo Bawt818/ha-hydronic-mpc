@@ -18,6 +18,10 @@ from engine.models import (  # noqa: E402
     WindowConfig,
     ZoneConfig,
 )
+from engine.mpc.hp_control import (  # noqa: E402
+    compute_hp_offset_control,
+    compute_required_water_temp,
+)
 from engine.observer import CoupledThermalObserver  # noqa: E402
 from engine.optimizer import HydronicMPCOptimizer  # noqa: E402
 
@@ -240,21 +244,21 @@ def test_luxtronik_nudge_budget_enforced():
         flow_in_temp=23.0,
         flow_out_temp=23.0,
         outdoor_temp=8.0,
-        luxtronik_offset_k=0.0,
+        hp_offset_k=0.0,
     )
     # Within cooldown -> suppressed
     dec_cd = opt.decide(
         cfg, obs, tel, [], {"living": False, "office": False, "pola": False}, {}, now_ts,
-        season_mode="heating", luxtronik_write_history=[now_ts - 600.0]
+        season_mode="heating", hp_write_history=[now_ts - 600.0]
     )
-    assert dec_cd.recommended_luxtronik_offset_k is None
+    assert dec_cd.recommended_hp_offset_k is None
 
     # No recent writes -> emits -0.5 K default pre-suppression
     dec_ok = opt.decide(
         cfg, obs, tel, [], {"living": False, "office": False, "pola": False}, {}, now_ts,
-        season_mode="heating", luxtronik_write_history=[]
+        season_mode="heating", hp_write_history=[]
     )
-    assert dec_ok.recommended_luxtronik_offset_k == -0.5
+    assert dec_ok.recommended_hp_offset_k == -0.5
 
 
 def test_min_flow_avoids_solo_small_zone():
@@ -976,8 +980,8 @@ def test_pv_grid_export_compensation_when_compressor_on():
 
 def test_luxtronik_configurable_offsets_and_pv_boost():
     cfg = _build_schedule_cfg()
-    assert cfg.tuning.luxtronik_suppress_offset_k == -0.5
-    assert cfg.tuning.luxtronik_boost_offset_k == 0.5
+    assert cfg.tuning.hp_suppress_offset_k == -0.5
+    assert cfg.tuning.hp_boost_offset_k == 0.5
     opt = HydronicMPCOptimizer()
     t0 = datetime(2026, 11, 21, 9, 30, tzinfo=timezone.utc)
     fc = [ForecastStep(t0 + timedelta(hours=h), 3.0, 50.0, "partlycloudy") for h in range(1, 9)]
@@ -996,7 +1000,7 @@ def test_luxtronik_configurable_offsets_and_pv_boost():
         flow_in_temp=22.0,
         flow_out_temp=22.0,
         outdoor_temp=3.0,
-        luxtronik_offset_k=0.0,
+        hp_offset_k=0.0,
         pv_power_w=2500.0,
         grid_export_w=2000.0,
     )
@@ -1012,10 +1016,10 @@ def test_luxtronik_configurable_offsets_and_pv_boost():
         schedule_enabled=True,
         local_tz_name="Europe/Warsaw",
     )
-    assert dec_pv.recommended_luxtronik_offset_k == 0.5
+    assert dec_pv.recommended_hp_offset_k == 0.5
 
     # Custom suppress & boost offsets are honored
-    cfg.tuning.luxtronik_suppress_offset_k = -0.7
+    cfg.tuning.hp_suppress_offset_k = -0.7
     obs_hot = CoupledThermalObserver(cfg, {"living": 23.4, "bedroom": 20.6, "pola": 22.6})
     obs_hot.t_slab = [23.6, 20.7, 22.8]
     tel_hot = TelemetrySnapshot(
@@ -1029,13 +1033,13 @@ def test_luxtronik_configurable_offsets_and_pv_boost():
         flow_in_temp=22.0,
         flow_out_temp=22.0,
         outdoor_temp=8.0,
-        luxtronik_offset_k=0.0,
+        hp_offset_k=0.0,
     )
     dec_hot = opt.decide(
         cfg, obs_hot, tel_hot, [], {"living": False, "bedroom": False, "pola": False}, {}, t0.timestamp(),
-        season_mode="heating", luxtronik_write_history=[],
+        season_mode="heating", hp_write_history=[],
     )
-    assert dec_hot.recommended_luxtronik_offset_k == -0.7
+    assert dec_hot.recommended_hp_offset_k == -0.7
 
 
 def test_overheated_large_zone_not_drafted_as_flow_buddy_for_small_zone():
@@ -1116,7 +1120,7 @@ def test_overheated_large_zone_not_drafted_as_flow_buddy_for_small_zone():
     assert dec.recommended_valves["living_room"] is False
 
 
-def test_required_return_temp_physics_and_small_zone_cap():
+def test_required_water_temp_physics_and_small_zone_cap():
     zones = [
         ZoneConfig(
             id="living",
@@ -1187,19 +1191,19 @@ def test_required_return_temp_physics_and_small_zone_cap():
 
     dec_mild = _run(10.0, [0.0, 0.0])
     dec_cold = _run(-5.0, [0.0, 0.0])
-    assert dec_mild.required_return_temp_c is not None
-    assert dec_cold.required_return_temp_c is not None
-    assert dec_cold.required_return_temp_c > dec_mild.required_return_temp_c
+    assert dec_mild.required_water_temp_c is not None
+    assert dec_cold.required_water_temp_c is not None
+    assert dec_cold.required_water_temp_c > dec_mild.required_water_temp_c
 
     dec_gain = _run(2.0, [600.0, 200.0])
     dec_even = _run(2.0, [0.0, 0.0], liv_temp=21.6)
-    assert dec_gain.required_return_temp_c < dec_even.required_return_temp_c
+    assert dec_gain.required_water_temp_c < dec_even.required_water_temp_c
 
-    # A single small cold zone (hydraulic_weight < 1.5) pulls required_return_temp up by at most +0.5 K
+    # A single small cold zone (hydraulic_weight < 1.5) pulls required_water_temp up by at most +0.5 K
     # when both Living (primary) and Office (small) are calling together.
     obs_pair = CoupledThermalObserver(cfg, {"living": 21.6, "office": 22.0})
     obs_pair.t_slab = [21.9, 22.2]
-    req_pair_even = opt._compute_required_return_temp(
+    req_pair_even = compute_required_water_temp(
         cfg,
         obs_pair,
         [2.0] * 8,
@@ -1212,7 +1216,7 @@ def test_required_return_temp_physics_and_small_zone_cap():
     )
     obs_pair_cold = CoupledThermalObserver(cfg, {"living": 21.6, "office": 18.5})
     obs_pair_cold.t_slab = [21.9, 18.7]
-    req_pair_cold_small = opt._compute_required_return_temp(
+    req_pair_cold_small = compute_required_water_temp(
         cfg,
         obs_pair_cold,
         [2.0] * 8,
@@ -1249,7 +1253,7 @@ def test_luxtronik_return_temp_tracking_and_no_oscillation():
         flow_in_temp=24.0,
         flow_out_temp=23.5,
         outdoor_temp=8.0,
-        luxtronik_offset_k=0.0,
+        hp_offset_k=0.0,
         hp_target_temp=27.5,
     )
     dec1 = opt.decide(
@@ -1263,7 +1267,7 @@ def test_luxtronik_return_temp_tracking_and_no_oscillation():
         season_mode="heating",
     )
     assert dec1.recommended_valves["living"] is True
-    assert dec1.recommended_luxtronik_offset_k == -0.5
+    assert dec1.recommended_hp_offset_k == -0.5
 
     # Tick 2 (after cooldown): Luxtronik now reflects offset=-0.5 so hp_target_temp=27.0
     # base_curve_temp remains 27.5 -> should hold -0.5 and NOT oscillate back to 0.0
@@ -1280,7 +1284,7 @@ def test_luxtronik_return_temp_tracking_and_no_oscillation():
         flow_in_temp=24.0,
         flow_out_temp=23.5,
         outdoor_temp=8.0,
-        luxtronik_offset_k=-0.5,
+        hp_offset_k=-0.5,
         hp_target_temp=27.0,
     )
     dec2 = opt.decide(
@@ -1292,9 +1296,9 @@ def test_luxtronik_return_temp_tracking_and_no_oscillation():
         {"living": 0.0, "office": 0.0, "pola": 0.0},
         t1.timestamp(),
         season_mode="heating",
-        luxtronik_write_history=[t0.timestamp()],
+        hp_write_history=[t0.timestamp()],
     )
-    assert dec2.recommended_luxtronik_offset_k is None
+    assert dec2.recommended_hp_offset_k is None
 
     # Cold non-PV deficit with hp_target_temp: suppress-only curve tracking does NOT boost above 0.0
     obs_cold = CoupledThermalObserver(cfg, {"living": 20.8, "office": 20.8, "pola": 20.6})
@@ -1310,7 +1314,7 @@ def test_luxtronik_return_temp_tracking_and_no_oscillation():
         flow_in_temp=30.0,
         flow_out_temp=25.0,
         outdoor_temp=0.0,
-        luxtronik_offset_k=0.0,
+        hp_offset_k=0.0,
         hp_target_temp=24.0,
     )
     dec_heating = opt.decide(
@@ -1323,7 +1327,7 @@ def test_luxtronik_return_temp_tracking_and_no_oscillation():
         t1.timestamp(),
         season_mode="heating",
     )
-    assert dec_heating.recommended_luxtronik_offset_k is None
+    assert dec_heating.recommended_hp_offset_k is None
 
     tel_idle = TelemetrySnapshot(
         timestamp_utc=t1,
@@ -1336,7 +1340,7 @@ def test_luxtronik_return_temp_tracking_and_no_oscillation():
         flow_in_temp=24.0,
         flow_out_temp=23.5,
         outdoor_temp=0.0,
-        luxtronik_offset_k=0.0,
+        hp_offset_k=0.0,
         hp_target_temp=24.0,
     )
     dec_idle = opt.decide(
@@ -1349,7 +1353,7 @@ def test_luxtronik_return_temp_tracking_and_no_oscillation():
         t1.timestamp(),
         season_mode="heating",
     )
-    assert dec_idle.recommended_luxtronik_offset_k is None
+    assert dec_idle.recommended_hp_offset_k is None
 
     # Daytime PV surplus while idle STILL boosts to +0.5 K even when hp_target_temp is linked
     t_pv = datetime(2026, 11, 21, 10, 0, tzinfo=timezone.utc)
@@ -1367,7 +1371,7 @@ def test_luxtronik_return_temp_tracking_and_no_oscillation():
         flow_in_temp=24.0,
         flow_out_temp=23.5,
         outdoor_temp=6.0,
-        luxtronik_offset_k=0.0,
+        hp_offset_k=0.0,
         hp_target_temp=25.0,
         pv_power_w=3000.0,
         grid_export_w=2200.0,
@@ -1384,12 +1388,12 @@ def test_luxtronik_return_temp_tracking_and_no_oscillation():
         schedule_enabled=True,
         local_tz_name="Europe/Warsaw",
     )
-    assert dec_pv.recommended_luxtronik_offset_k == 0.5
+    assert dec_pv.recommended_hp_offset_k == 0.5
 
 
 def test_brine_drop_trim_trigger_hold_and_release_modes():
     cfg_off = _build_test_cfg()
-    cfg_off.tuning.brine_cycle_trim_enabled = False
+    cfg_off.tuning.cycle_trim_enabled = False
     obs = CoupledThermalObserver(cfg_off, {"living": 21.8, "office": 21.8, "pola": 21.6})
     obs.t_slab = [22.5, 22.3, 22.1]
     opt = HydronicMPCOptimizer()
@@ -1407,10 +1411,10 @@ def test_brine_drop_trim_trigger_hold_and_release_modes():
         flow_in_temp=32.0,
         flow_out_temp=27.0,
         outdoor_temp=2.0,
-        luxtronik_offset_k=0.0,
+        hp_offset_k=0.0,
         heating_cycle_age_s=90 * 60.0,
         brine_in_temp=3.5,
-        brine_drop_k=3.0,
+        cycle_fatigue_min=85.0,
     )
     dec_off = opt.decide(
         cfg_off,
@@ -1422,11 +1426,11 @@ def test_brine_drop_trim_trigger_hold_and_release_modes():
         t0.timestamp(),
         season_mode="heating",
     )
-    assert dec_off.brine_trim_active is False
+    assert dec_off.cycle_trim_active is False
 
     # Enabled: too young (60 min) does NOT trigger
     cfg = _build_test_cfg()
-    cfg.tuning.brine_cycle_trim_enabled = True
+    cfg.tuning.cycle_trim_enabled = True
     tel_young = TelemetrySnapshot(
         timestamp_utc=t0,
         zone_temps={"living": 21.8, "office": 21.8, "pola": 21.6},
@@ -1438,10 +1442,10 @@ def test_brine_drop_trim_trigger_hold_and_release_modes():
         flow_in_temp=32.0,
         flow_out_temp=27.0,
         outdoor_temp=2.0,
-        luxtronik_offset_k=0.0,
-        heating_cycle_age_s=60 * 60.0,
+        hp_offset_k=0.0,
+        heating_cycle_age_s=45 * 60.0,
         brine_in_temp=3.5,
-        brine_drop_k=3.0,
+        cycle_fatigue_min=30.0,
     )
     dec_young = opt.decide(
         cfg,
@@ -1453,7 +1457,7 @@ def test_brine_drop_trim_trigger_hold_and_release_modes():
         t0.timestamp(),
         season_mode="heating",
     )
-    assert dec_young.brine_trim_active is False
+    assert dec_young.cycle_trim_active is False
 
     # Triggers at >=75 min & >=2.2 K drop (even if a Priority 2 nudge ran 2h earlier within cooldown)
     dec_trig = opt.decide(
@@ -1465,11 +1469,11 @@ def test_brine_drop_trim_trigger_hold_and_release_modes():
         {"living": 0.0, "office": 0.0, "pola": 0.0},
         t0.timestamp(),
         season_mode="heating",
-        luxtronik_write_history=[t0.timestamp() - 7200.0],
+        hp_write_history=[t0.timestamp() - 7200.0],
     )
-    assert dec_trig.brine_trim_active is True
-    assert dec_trig.recommended_luxtronik_offset_k == -2.0
-    assert dec_trig.brine_trim_offset_k == -2.0
+    assert dec_trig.cycle_trim_active is True
+    assert dec_trig.recommended_hp_offset_k == -3.0
+    assert dec_trig.cycle_trim_offset_k == -3.0
 
     # Post-stop hold (30 min rest, flow unchanged at 11.0 -> holds -2.0)
     tel_hold = TelemetrySnapshot(
@@ -1483,9 +1487,9 @@ def test_brine_drop_trim_trigger_hold_and_release_modes():
         flow_in_temp=25.0,
         flow_out_temp=24.0,
         outdoor_temp=2.0,
-        luxtronik_offset_k=-2.0,
+        hp_offset_k=-2.0,
         brine_in_temp=9.0,  # stagnant warm basement temp must be ignored
-        brine_drop_k=None,
+        cycle_fatigue_min=None,
     )
     dec_hold = opt.decide(
         cfg,
@@ -1496,14 +1500,13 @@ def test_brine_drop_trim_trigger_hold_and_release_modes():
         {"living": 0.0, "office": 0.0, "pola": 0.0},
         t0.timestamp(),
         season_mode="heating",
-        luxtronik_write_history=[t0.timestamp() - 2400.0],
-        brine_trim_active=True,
-        brine_trim_offset_k=-2.0,
-        brine_trim_open_w=11.0,
+        hp_write_history=[t0.timestamp() - 2400.0],
+        cycle_trim_active=True,
+        cycle_trim_offset_k=-2.0,
         comp_stopped_ts=t0.timestamp() - 1800.0,
     )
-    assert dec_hold.brine_trim_active is True
-    assert dec_hold.recommended_luxtronik_offset_k is None
+    assert dec_hold.cycle_trim_active is True
+    assert dec_hold.recommended_hp_offset_k is None
 
     # Release on >= 60 min post-compressor rest even inside 4h write cooldown (bypass_cooldown=True)
     tel_dhw_after_rest = TelemetrySnapshot(
@@ -1517,7 +1520,7 @@ def test_brine_drop_trim_trigger_hold_and_release_modes():
         flow_in_temp=24.0,
         flow_out_temp=23.5,
         outdoor_temp=2.0,
-        luxtronik_offset_k=-2.0,
+        hp_offset_k=-2.0,
         hp_target_temp=25.0,
     )
     dec_rel_time = opt.decide(
@@ -1529,15 +1532,14 @@ def test_brine_drop_trim_trigger_hold_and_release_modes():
         {"living": 0.0, "office": 0.0, "pola": 0.0},
         t0.timestamp(),
         season_mode="heating",
-        luxtronik_write_history=[t0.timestamp() - 4200.0],
-        brine_trim_active=True,
-        brine_trim_offset_k=-2.0,
-        brine_trim_open_w=11.0,
+        hp_write_history=[t0.timestamp() - 4200.0],
+        cycle_trim_active=True,
+        cycle_trim_offset_k=-2.0,
         comp_stopped_ts=t0.timestamp() - 3660.0,
     )
-    assert dec_rel_time.brine_trim_active is False
-    assert dec_rel_time.recommended_luxtronik_offset_k is not None
-    assert dec_rel_time.recommended_luxtronik_offset_k >= -0.5
+    assert dec_rel_time.cycle_trim_active is False
+    assert dec_rel_time.recommended_hp_offset_k is not None
+    assert dec_rel_time.recommended_hp_offset_k >= -0.5
 
     # Release early (only 15 min rest) when controlled open flow weight shifts by >= 3.0 (0 -> 8.0)
     tel_flow_shift = TelemetrySnapshot(
@@ -1551,7 +1553,7 @@ def test_brine_drop_trim_trigger_hold_and_release_modes():
         flow_in_temp=24.0,
         flow_out_temp=23.5,
         outdoor_temp=2.0,
-        luxtronik_offset_k=-2.0,
+        hp_offset_k=-2.0,
         hp_target_temp=25.0,
     )
     dec_rel_flow = opt.decide(
@@ -1563,21 +1565,20 @@ def test_brine_drop_trim_trigger_hold_and_release_modes():
         {"living": 0.0, "office": 0.0, "pola": 0.0},
         t0.timestamp(),
         season_mode="heating",
-        luxtronik_write_history=[t0.timestamp() - 1200.0],
-        brine_trim_active=True,
-        brine_trim_offset_k=-2.0,
-        brine_trim_open_w=0.0,
+        hp_write_history=[t0.timestamp() - 1200.0],
+        cycle_trim_active=True,
+        cycle_trim_offset_k=-2.0,
         comp_stopped_ts=t0.timestamp() - 900.0,
     )
-    # Opening more floor loops before brine_trim_hold_minutes elapses must NOT release trim early
-    assert dec_rel_flow.brine_trim_active is True
-    assert dec_rel_flow.recommended_luxtronik_offset_k is None
+    # Opening more floor loops before cycle_trim_hold_minutes elapses must NOT release trim early
+    assert dec_rel_flow.cycle_trim_active is True
+    assert dec_rel_flow.recommended_hp_offset_k is None
 
 
 def test_luxtronik_restore_never_blocked_and_reserves_return_slot():
     cfg = _build_test_cfg()
-    cfg.tuning.max_luxtronik_writes_per_day = 4
-    cfg.tuning.brine_cycle_trim_enabled = True
+    cfg.tuning.hp_max_writes_per_day = 4
+    cfg.tuning.cycle_trim_enabled = True
     opt = HydronicMPCOptimizer()
     t0 = datetime(2026, 11, 23, 22, 0, tzinfo=timezone.utc)
     now_ts = t0.timestamp()
@@ -1601,7 +1602,7 @@ def test_luxtronik_restore_never_blocked_and_reserves_return_slot():
         flow_in_temp=23.0,
         flow_out_temp=23.0,
         outdoor_temp=8.0,
-        luxtronik_offset_k=0.0,
+        hp_offset_k=0.0,
     )
     dec_p2_blocked = opt.decide(
         cfg,
@@ -1612,9 +1613,9 @@ def test_luxtronik_restore_never_blocked_and_reserves_return_slot():
         {"living": 0.0, "office": 0.0, "pola": 0.0},
         now_ts,
         season_mode="heating",
-        luxtronik_write_history=three_writes_old,
+        hp_write_history=three_writes_old,
     )
-    assert dec_p2_blocked.recommended_luxtronik_offset_k is None
+    assert dec_p2_blocked.recommended_hp_offset_k is None
 
     # Priority 1 brine trim from cur_offset=0.0 -> also blocked when only 1 slot left
     obs_heat = CoupledThermalObserver(cfg, {"living": 21.8, "office": 21.8, "pola": 21.6})
@@ -1630,10 +1631,10 @@ def test_luxtronik_restore_never_blocked_and_reserves_return_slot():
         flow_in_temp=32.0,
         flow_out_temp=27.0,
         outdoor_temp=2.0,
-        luxtronik_offset_k=0.0,
+        hp_offset_k=0.0,
         heating_cycle_age_s=90 * 60.0,
         brine_in_temp=3.5,
-        brine_drop_k=2.8,
+        cycle_fatigue_min=85.0,
     )
     dec_p1_blocked = opt.decide(
         cfg,
@@ -1644,10 +1645,10 @@ def test_luxtronik_restore_never_blocked_and_reserves_return_slot():
         {"living": 0.0, "office": 0.0, "pola": 0.0},
         now_ts,
         season_mode="heating",
-        luxtronik_write_history=three_writes_old,
+        hp_write_history=three_writes_old,
     )
-    assert dec_p1_blocked.recommended_luxtronik_offset_k is None
-    assert dec_p1_blocked.brine_trim_active is False
+    assert dec_p1_blocked.recommended_hp_offset_k is None
+    assert dec_p1_blocked.cycle_trim_active is False
 
     # With 4 recent writes (budget completely exhausted):
     # 1) Releasing an active brine trim (-2.0 -> curve/0.0) STILL succeeds immediately
@@ -1663,7 +1664,7 @@ def test_luxtronik_restore_never_blocked_and_reserves_return_slot():
         flow_in_temp=24.0,
         flow_out_temp=23.5,
         outdoor_temp=2.0,
-        luxtronik_offset_k=-2.0,
+        hp_offset_k=-2.0,
         hp_target_temp=25.0,
     )
     dec_brine_rel = opt.decide(
@@ -1675,15 +1676,14 @@ def test_luxtronik_restore_never_blocked_and_reserves_return_slot():
         {"living": 0.0, "office": 0.0, "pola": 0.0},
         now_ts,
         season_mode="heating",
-        luxtronik_write_history=four_writes_recent,
-        brine_trim_active=True,
-        brine_trim_offset_k=-2.0,
-        brine_trim_open_w=11.0,
+        hp_write_history=four_writes_recent,
+        cycle_trim_active=True,
+        cycle_trim_offset_k=-2.0,
         comp_stopped_ts=now_ts - 3660.0,
     )
-    assert dec_brine_rel.brine_trim_active is False
-    assert dec_brine_rel.recommended_luxtronik_offset_k is not None
-    assert dec_brine_rel.recommended_luxtronik_offset_k >= -0.5
+    assert dec_brine_rel.cycle_trim_active is False
+    assert dec_brine_rel.recommended_hp_offset_k is not None
+    assert dec_brine_rel.recommended_hp_offset_k >= -0.5
 
     # 2) Restoring back to 0.0 K from -0.5 K (outside cooldown) ALSO succeeds despite budget exhausted
     four_writes_old = [now_ts - 70000.0, now_ts - 50000.0, now_ts - 30000.0, now_ts - 20000.0]
@@ -1700,7 +1700,7 @@ def test_luxtronik_restore_never_blocked_and_reserves_return_slot():
         flow_in_temp=24.0,
         flow_out_temp=23.5,
         outdoor_temp=2.0,
-        luxtronik_offset_k=-0.5,
+        hp_offset_k=-0.5,
     )
     dec_restore = opt.decide(
         cfg,
@@ -1711,9 +1711,9 @@ def test_luxtronik_restore_never_blocked_and_reserves_return_slot():
         {"living": 0.0, "office": 0.0, "pola": 0.0},
         now_ts,
         season_mode="heating",
-        luxtronik_write_history=four_writes_old,
+        hp_write_history=four_writes_old,
     )
-    assert dec_restore.recommended_luxtronik_offset_k == 0.0
+    assert dec_restore.recommended_hp_offset_k == 0.0
 
 
 def test_schedule_phase_clock_aligned_at_2330():
@@ -1875,7 +1875,7 @@ def test_night_coast_down_closes_open_setback_zones_above_floor():
     assert dec_hold_floor.recommended_valves["pola"] is True
 
 
-def test_required_return_temp_uses_open_zones_only_and_protects_ao_when_all_closed():
+def test_required_water_temp_uses_open_zones_only_and_protects_ao_when_all_closed():
     zones = [
         ZoneConfig(
             id="living_room",
@@ -1955,7 +1955,7 @@ def test_required_return_temp_uses_open_zones_only_and_protects_ao_when_all_clos
         schedule_enabled=True,
         local_tz_name="Europe/Warsaw",
     )
-    assert dec_pola_hot_liv.required_return_temp_c == dec_pola_only.required_return_temp_c
+    assert dec_pola_hot_liv.required_water_temp_c == dec_pola_only.required_water_temp_c
 
     # 2) All controlled zones closed on a cold night (HASC night setback active):
     # uses nominal target_heat_c & non-negative steady demand so Always-On bathrooms stay warm
@@ -1988,11 +1988,11 @@ def test_required_return_temp_uses_open_zones_only_and_protects_ao_when_all_clos
         local_tz_name="Europe/Warsaw",
     )
     assert dec_ao.recommended_valves == {"living_room": False, "pola": False}
-    assert dec_ao.required_return_temp_c is not None
-    assert dec_ao.required_return_temp_c >= 26.5
+    assert dec_ao.required_water_temp_c is not None
+    assert dec_ao.required_water_temp_c >= 26.5
 
     # 3) Verify conservative gain discounts (0.8 solar / 0.9 internal) via direct helper call
-    req_zero_q = opt._compute_required_return_temp(
+    req_zero_q = compute_required_water_temp(
         cfg,
         obs_all_closed,
         [2.0] * 8,
@@ -2003,7 +2003,7 @@ def test_required_return_temp_uses_open_zones_only_and_protects_ao_when_all_clos
         [22.5, 21.6],
         final_valves={"living_room": False, "pola": False},
     )
-    req_with_q = opt._compute_required_return_temp(
+    req_with_q = compute_required_water_temp(
         cfg,
         obs_all_closed,
         [2.0] * 8,
@@ -2015,7 +2015,7 @@ def test_required_return_temp_uses_open_zones_only_and_protects_ao_when_all_clos
         final_valves={"living_room": False, "pola": False},
     )
     # Full undiscounted 300+200=500W / 200+100=300W would lower more; discounted retains higher return temp
-    req_full_q = opt._compute_required_return_temp(
+    req_full_q = compute_required_water_temp(
         cfg,
         obs_all_closed,
         [2.0] * 8,
@@ -2031,9 +2031,9 @@ def test_required_return_temp_uses_open_zones_only_and_protects_ao_when_all_clos
 
 def test_brine_trim_not_released_when_valves_close_or_too_soon_after_stop():
     cfg = _build_test_cfg()
-    cfg.tuning.brine_cycle_trim_enabled = True
-    cfg.tuning.brine_trim_hold_minutes = 45
-    cfg.tuning.luxtronik_cooldown_hours = 1.0
+    cfg.tuning.cycle_trim_enabled = True
+    cfg.tuning.cycle_trim_hold_minutes = 45
+    cfg.tuning.hp_write_cooldown_hours = 1.0
     opt = HydronicMPCOptimizer()
     t0 = datetime(2026, 11, 24, 9, 30, 39, tzinfo=timezone.utc)
     now_ts = t0.timestamp()
@@ -2054,7 +2054,7 @@ def test_brine_trim_not_released_when_valves_close_or_too_soon_after_stop():
         flow_in_temp=24.6,
         flow_out_temp=24.5,
         outdoor_temp=1.0,
-        luxtronik_offset_k=-2.0,
+        hp_offset_k=-2.0,
         hp_target_temp=24.7,
     )
     for rest_s in (3.0, 1200.0):
@@ -2067,14 +2067,13 @@ def test_brine_trim_not_released_when_valves_close_or_too_soon_after_stop():
             {"living": 0.0, "office": 0.0, "pola": 0.0},
             now_ts,
             season_mode="heating",
-            luxtronik_write_history=[now_ts - rest_s],
-            brine_trim_active=True,
-            brine_trim_offset_k=-2.0,
-            brine_trim_open_w=4.0,
+            hp_write_history=[now_ts - rest_s],
+            cycle_trim_active=True,
+            cycle_trim_offset_k=-2.0,
             comp_stopped_ts=now_ts - rest_s,
         )
-        assert dec_hold.brine_trim_active is True
-        assert dec_hold.recommended_luxtronik_offset_k is None
+        assert dec_hold.cycle_trim_active is True
+        assert dec_hold.recommended_hp_offset_k is None
 
     # Open flow increases significantly (4.0 -> 8.0 = +4.0 >= 3.0), but < 300s rest: still held
     obs_open = CoupledThermalObserver(cfg, {"living": 21.4, "office": 21.8, "pola": 21.7})
@@ -2090,7 +2089,7 @@ def test_brine_trim_not_released_when_valves_close_or_too_soon_after_stop():
         flow_in_temp=24.6,
         flow_out_temp=24.5,
         outdoor_temp=1.0,
-        luxtronik_offset_k=-2.0,
+        hp_offset_k=-2.0,
         hp_target_temp=24.7,
     )
     dec_too_soon = opt.decide(
@@ -2102,17 +2101,16 @@ def test_brine_trim_not_released_when_valves_close_or_too_soon_after_stop():
         {"living": 0.0, "office": 0.0, "pola": 0.0},
         now_ts,
         season_mode="heating",
-        luxtronik_write_history=[now_ts - 120.0],
-        brine_trim_active=True,
-        brine_trim_offset_k=-2.0,
-        brine_trim_open_w=4.0,
+        hp_write_history=[now_ts - 120.0],
+        cycle_trim_active=True,
+        cycle_trim_offset_k=-2.0,
         comp_stopped_ts=now_ts - 120.0,
     )
-    assert dec_too_soon.brine_trim_active is True
-    assert dec_too_soon.recommended_luxtronik_offset_k is None
+    assert dec_too_soon.cycle_trim_active is True
+    assert dec_too_soon.recommended_hp_offset_k is None
 
     # Even when open flow increases significantly (+4.0 >= 3.0) at 6 min post-stop,
-    # brine trim holds until brine_trim_hold_minutes (45 min) has elapsed
+    # brine trim holds until cycle_trim_hold_minutes (45 min) has elapsed
     dec_early_shift = opt.decide(
         cfg,
         obs_open,
@@ -2122,14 +2120,13 @@ def test_brine_trim_not_released_when_valves_close_or_too_soon_after_stop():
         {"living": 0.0, "office": 0.0, "pola": 0.0},
         now_ts,
         season_mode="heating",
-        luxtronik_write_history=[now_ts - 360.0],
-        brine_trim_active=True,
-        brine_trim_offset_k=-2.0,
-        brine_trim_open_w=4.0,
+        hp_write_history=[now_ts - 360.0],
+        cycle_trim_active=True,
+        cycle_trim_offset_k=-2.0,
         comp_stopped_ts=now_ts - 360.0,
     )
-    assert dec_early_shift.brine_trim_active is True
-    assert dec_early_shift.recommended_luxtronik_offset_k is None
+    assert dec_early_shift.cycle_trim_active is True
+    assert dec_early_shift.recommended_hp_offset_k is None
 
     # Once >= 45 min post-stop rest elapsed -> releases cleanly
     dec_rel = opt.decide(
@@ -2141,14 +2138,13 @@ def test_brine_trim_not_released_when_valves_close_or_too_soon_after_stop():
         {"living": 0.0, "office": 0.0, "pola": 0.0},
         now_ts,
         season_mode="heating",
-        luxtronik_write_history=[now_ts - 2760.0],
-        brine_trim_active=True,
-        brine_trim_offset_k=-2.0,
-        brine_trim_open_w=4.0,
+        hp_write_history=[now_ts - 2760.0],
+        cycle_trim_active=True,
+        cycle_trim_offset_k=-2.0,
         comp_stopped_ts=now_ts - 2760.0,
     )
-    assert dec_rel.brine_trim_active is False
-    assert dec_rel.recommended_luxtronik_offset_k is not None
+    assert dec_rel.cycle_trim_active is False
+    assert dec_rel.recommended_hp_offset_k is not None
 
 
 def test_night_setback_behaves_as_true_setpoint_not_deadband_expansion():
@@ -2190,8 +2186,8 @@ def test_night_setback_behaves_as_true_setpoint_not_deadband_expansion():
             mid_cycle_close_penalty=0.15,
             min_active_flow_weight=2.5,
             min_flow_penalty=0.04,
-            luxtronik_suppress_offset_k=-1.5,
-            luxtronik_boost_offset_k=0.5,
+            hp_suppress_offset_k=-1.5,
+            hp_boost_offset_k=0.5,
         ),
     )
     opt = HydronicMPCOptimizer()
@@ -2215,7 +2211,7 @@ def test_night_setback_behaves_as_true_setpoint_not_deadband_expansion():
         outdoor_temp=4.0,
         cloud_coverage_pct=95.0,
         weather_condition="cloudy",
-        luxtronik_offset_k=0.0,
+        hp_offset_k=0.0,
         hp_target_temp=25.4,
     )
     dec_open = opt.decide(
@@ -2233,9 +2229,9 @@ def test_night_setback_behaves_as_true_setpoint_not_deadband_expansion():
     assert dec_open.schedule_phase == "night"
     assert dec_open.recommended_valves["kuba"] is True
     assert abs(dec_open.effective_upper_target_c["kuba"] - 20.25) < 0.01
-    assert dec_open.required_return_temp_c is not None
-    assert dec_open.required_return_temp_c < 27.5
-    assert dec_open.recommended_luxtronik_offset_k is None
+    assert dec_open.required_water_temp_c is not None
+    assert dec_open.required_water_temp_c < 27.5
+    assert dec_open.recommended_hp_offset_k is None
 
     # 2) Once Kuba warms above night_target + deadband (t_op > 20.25) even mid-heating cycle:
     #    Kuba closes cleanly rather than continuing to heat toward 20.8 C
@@ -2273,7 +2269,7 @@ def test_night_setback_behaves_as_true_setpoint_not_deadband_expansion():
 
 def test_brine_trim_persists_and_triggers_across_heating_dhw_heating():
     cfg = _build_test_cfg()
-    cfg.tuning.brine_cycle_trim_enabled = True
+    cfg.tuning.cycle_trim_enabled = True
     obs = CoupledThermalObserver(cfg, {"living": 21.8, "office": 21.8, "pola": 21.6})
     obs.t_slab = [22.5, 22.3, 22.1]
     opt = HydronicMPCOptimizer()
@@ -2293,11 +2289,11 @@ def test_brine_trim_persists_and_triggers_across_heating_dhw_heating():
         flow_in_temp=32.0,
         flow_out_temp=27.0,
         outdoor_temp=2.0,
-        luxtronik_offset_k=0.0,
+        hp_offset_k=0.0,
         heating_cycle_age_s=600.0,
         compressor_cycle_age_s=5400.0,
         brine_in_temp=3.5,
-        brine_drop_k=3.0,
+        cycle_fatigue_min=85.0,
     )
     dec_heat = opt.decide(
         cfg,
@@ -2309,8 +2305,8 @@ def test_brine_trim_persists_and_triggers_across_heating_dhw_heating():
         t0.timestamp(),
         season_mode="heating",
     )
-    assert dec_heat.brine_trim_active is True
-    assert dec_heat.recommended_luxtronik_offset_k == -2.0
+    assert dec_heat.cycle_trim_active is True
+    assert dec_heat.recommended_hp_offset_k == -3.0
 
     # 2) While DHW is still running (compressor_on=True), brine trim holds/triggers and never starts rest release
     tel_during_dhw = TelemetrySnapshot(
@@ -2324,11 +2320,11 @@ def test_brine_trim_persists_and_triggers_across_heating_dhw_heating():
         flow_in_temp=48.0,
         flow_out_temp=42.0,
         outdoor_temp=2.0,
-        luxtronik_offset_k=-2.0,
+        hp_offset_k=-2.0,
         heating_cycle_age_s=None,
         compressor_cycle_age_s=5400.0,
         brine_in_temp=3.5,
-        brine_drop_k=3.0,
+        cycle_fatigue_min=65.0,
     )
     dec_dhw = opt.decide(
         cfg,
@@ -2339,13 +2335,12 @@ def test_brine_trim_persists_and_triggers_across_heating_dhw_heating():
         {"living": 0.0, "office": 0.0, "pola": 0.0},
         t0.timestamp(),
         season_mode="heating",
-        brine_trim_active=True,
-        brine_trim_offset_k=-2.0,
-        brine_trim_open_w=8.0,
+        cycle_trim_active=True,
+        cycle_trim_offset_k=-2.0,
         comp_stopped_ts=t0.timestamp() - 4000.0,
     )
-    assert dec_dhw.brine_trim_active is True
-    assert dec_dhw.recommended_luxtronik_offset_k is None
+    assert dec_dhw.cycle_trim_active is True
+    assert dec_dhw.recommended_hp_offset_k is None
 
 
 def test_power_sensor_burst_vs_sustained_internal_gain_decay():
@@ -2467,7 +2462,7 @@ def test_cold_weather_setback_scaling_and_synchronized_ramp_lead():
         windows=[WindowConfig("w_pola", "pola", "Pola S", 200, 300, azimuth_deg=180, tilt_deg=90)],
         tuning=TuningConfig(
             evening_start_hour=16.5,
-            brine_cycle_trim_enabled=True,
+            cycle_trim_enabled=True,
             deadband_c=0.15,
             switch_penalty=0.02,
             min_active_flow_weight=2.5,
@@ -2718,7 +2713,7 @@ def test_post_dhw_alignment_bonus_window_decay_and_guards():
 
 def test_luxtronik_no_suppress_when_all_closed_and_step_hysteresis():
     cfg = _build_test_cfg()
-    cfg.tuning.luxtronik_suppress_offset_k = -1.5
+    cfg.tuning.hp_suppress_offset_k = -1.5
     opt = HydronicMPCOptimizer()
     t0 = datetime(2026, 11, 24, 18, 0, tzinfo=timezone.utc)
     now_ts = t0.timestamp()
@@ -2736,19 +2731,21 @@ def test_luxtronik_no_suppress_when_all_closed_and_step_hysteresis():
         flow_in_temp=24.0,
         flow_out_temp=23.5,
         outdoor_temp=2.0,
-        luxtronik_offset_k=0.0,
+        hp_offset_k=0.0,
         hp_target_temp=27.5,
     )
-    off_closed, _, _ = opt._compute_luxtronik_nudge(
+    res_closed = compute_hp_offset_control(
         cfg,
         tel_closed,
         peaks,
+        [21.85, 21.85, 21.85],
+        [22.15, 22.15, 22.15],
         now_ts,
         [],
-        required_return_temp_c=24.8,
-        open_w=0.0,
+        required_water_temp_c=24.8,
+        demand_open_w=0.0,
     )
-    assert off_closed is None
+    assert res_closed.recommended_offset_k is None
 
     # If currently suppressed while all controlled zones are closed, restores to 0.0 after cooldown
     tel_closed_restore = TelemetrySnapshot(
@@ -2762,19 +2759,21 @@ def test_luxtronik_no_suppress_when_all_closed_and_step_hysteresis():
         flow_in_temp=24.0,
         flow_out_temp=23.5,
         outdoor_temp=2.0,
-        luxtronik_offset_k=-1.5,
+        hp_offset_k=-1.5,
         hp_target_temp=26.0,
     )
-    off_restore, _, _ = opt._compute_luxtronik_nudge(
+    res_restore = compute_hp_offset_control(
         cfg,
         tel_closed_restore,
         peaks,
+        [21.85, 21.85, 21.85],
+        [22.15, 22.15, 22.15],
         now_ts,
         [],
-        required_return_temp_c=24.8,
-        open_w=0.0,
+        required_water_temp_c=24.8,
+        demand_open_w=0.0,
     )
-    assert off_restore == 0.0
+    assert res_restore.recommended_offset_k == 0.0
 
     # 2) Step-boundary hysteresis when open_w > 0.0:
     # At cur_offset=0.0, raw_offset=-0.30 K (past -0.25 rounding edge, < 0.45 hysteresis) -> hold 0.0
@@ -2789,31 +2788,35 @@ def test_luxtronik_no_suppress_when_all_closed_and_step_hysteresis():
         flow_in_temp=24.0,
         flow_out_temp=23.5,
         outdoor_temp=2.0,
-        luxtronik_offset_k=0.0,
+        hp_offset_k=0.0,
         hp_target_temp=26.0,
     )
-    off_edge_hold, _, _ = opt._compute_luxtronik_nudge(
+    res_edge_hold = compute_hp_offset_control(
         cfg,
         tel_edge,
         peaks,
+        [21.85, 21.85, 21.85],
+        [22.15, 22.15, 22.15],
         now_ts,
         [],
-        required_return_temp_c=25.70,
-        open_w=8.0,
+        required_water_temp_c=25.70,
+        demand_open_w=8.0,
     )
-    assert off_edge_hold is None
+    assert res_edge_hold.recommended_offset_k is None
 
     # Once raw_offset reaches -0.50 K (>= 0.45), steps cleanly to -0.5 K
-    off_step, _, _ = opt._compute_luxtronik_nudge(
+    res_step = compute_hp_offset_control(
         cfg,
         tel_edge,
         peaks,
+        [21.85, 21.85, 21.85],
+        [22.15, 22.15, 22.15],
         now_ts,
         [],
-        required_return_temp_c=25.50,
-        open_w=8.0,
+        required_water_temp_c=25.50,
+        demand_open_w=8.0,
     )
-    assert off_step == -0.5
+    assert res_step.recommended_offset_k == -0.5
 
     # Once at -0.5 K, a small wobble to raw_offset=-0.20 K (delta=0.30 < 0.45) holds -0.5 K
     tel_hold = TelemetrySnapshot(
@@ -2827,19 +2830,21 @@ def test_luxtronik_no_suppress_when_all_closed_and_step_hysteresis():
         flow_in_temp=24.0,
         flow_out_temp=23.5,
         outdoor_temp=2.0,
-        luxtronik_offset_k=-0.5,
+        hp_offset_k=-0.5,
         hp_target_temp=25.5,
     )
-    off_wobble_hold, _, _ = opt._compute_luxtronik_nudge(
+    res_wobble_hold = compute_hp_offset_control(
         cfg,
         tel_hold,
         peaks,
+        [21.85, 21.85, 21.85],
+        [22.15, 22.15, 22.15],
         now_ts,
         [],
-        required_return_temp_c=25.80,
-        open_w=8.0,
+        required_water_temp_c=25.80,
+        demand_open_w=8.0,
     )
-    assert off_wobble_hold is None
+    assert res_wobble_hold.recommended_offset_k is None
 
 
 def test_night_predictive_shutoff_and_daytime_deferral_upper_cap():
@@ -3338,13 +3343,13 @@ def test_zone_decision_reasons_and_coast_6h_peak():
 
 def test_luxtronik_nudge_ignores_unavailable_offset_and_target_temp():
     cfg = _build_test_cfg()
-    cfg.tuning.brine_cycle_trim_enabled = True
+    cfg.tuning.cycle_trim_enabled = True
     opt = HydronicMPCOptimizer()
     t0 = datetime(2026, 11, 25, 22, 0, tzinfo=timezone.utc)
     now_ts = t0.timestamp()
     peaks = [22.8, 22.8, 22.8]
 
-    # 1) Unavailable luxtronik_offset_k preserves brine trim state and emits no writes
+    # 1) Unavailable hp_offset_k preserves brine trim state and emits no writes
     tel_no_off = TelemetrySnapshot(
         timestamp_utc=t0,
         zone_temps={"living": 22.5, "office": 22.5, "pola": 22.5},
@@ -3356,23 +3361,25 @@ def test_luxtronik_nudge_ignores_unavailable_offset_and_target_temp():
         flow_in_temp=29.0,
         flow_out_temp=25.0,
         outdoor_temp=2.0,
-        luxtronik_offset_k=None,
+        hp_offset_k=None,
         hp_target_temp=27.0,
     )
-    off, active, trim_off = opt._compute_luxtronik_nudge(
+    res = compute_hp_offset_control(
         cfg,
         tel_no_off,
         peaks,
+        [21.85, 21.85, 21.85],
+        [22.15, 22.15, 22.15],
         now_ts,
         [],
-        required_return_temp_c=24.5,
-        open_w=8.0,
-        brine_trim_active=True,
-        brine_trim_offset_k=-2.0,
+        required_water_temp_c=24.5,
+        demand_open_w=8.0,
+        cycle_trim_active=True,
+        cycle_trim_offset_k=-2.0,
     )
-    assert off is None
-    assert active is True
-    assert trim_off == -2.0
+    assert res.recommended_offset_k is None
+    assert res.cycle_trim_active is True
+    assert res.cycle_trim_offset_k == -2.0
 
     # 2) Unavailable configured hp_target_temp must NOT fall back to legacy surplus/deficit writes
     tel_no_target = TelemetrySnapshot(
@@ -3386,22 +3393,24 @@ def test_luxtronik_nudge_ignores_unavailable_offset_and_target_temp():
         flow_in_temp=24.0,
         flow_out_temp=23.5,
         outdoor_temp=2.0,
-        luxtronik_offset_k=0.0,
+        hp_offset_k=0.0,
         hp_target_temp=None,
         hp_target_temp_unavailable=True,
     )
-    off2, active2, trim_off2 = opt._compute_luxtronik_nudge(
+    res2 = compute_hp_offset_control(
         cfg,
         tel_no_target,
         peaks,
+        [21.85, 21.85, 21.85],
+        [22.15, 22.15, 22.15],
         now_ts,
         [],
-        required_return_temp_c=24.5,
-        open_w=8.0,
+        required_water_temp_c=24.5,
+        demand_open_w=8.0,
     )
-    assert off2 is None
-    assert active2 is False
-    assert trim_off2 is None
+    assert res2.recommended_offset_k is None
+    assert res2.cycle_trim_active is False
+    assert res2.cycle_trim_offset_k is None
 
 
 def test_min_flow_blocked_not_reported_when_another_zone_open():
@@ -4881,8 +4890,8 @@ def test_no_aoz_bidirectional_curve_tracking_and_zero_demand_suppression():
         always_on_weight=0.0,
         min_safe_flow_weight=4.0,
         min_safe_flow_mode="always",
-        luxtronik_suppress_offset_k=-1.0,
-        luxtronik_boost_offset_k=1.0,
+        hp_suppress_offset_k=-1.0,
+        hp_boost_offset_k=1.0,
         envelope_radiant_coeff=0.0,
     )
     t0 = datetime(2026, 12, 5, 10, 0, tzinfo=timezone.utc)
@@ -4904,7 +4913,7 @@ def test_no_aoz_bidirectional_curve_tracking_and_zero_demand_suppression():
         flow_in_temp=24.0,
         flow_out_temp=23.5,
         outdoor_temp=2.0,
-        luxtronik_offset_k=0.0,
+        hp_offset_k=0.0,
         hp_target_temp=28.0,
         uncontrolled_valve_open={"basement": False},
     )
@@ -4919,8 +4928,8 @@ def test_no_aoz_bidirectional_curve_tracking_and_zero_demand_suppression():
         season_mode="heating",
     )
     assert dec_sup.thermal_demand is False
-    assert dec_sup.required_return_temp_c is None
-    assert dec_sup.recommended_luxtronik_offset_k == -1.0
+    assert dec_sup.required_water_temp_c is None
+    assert dec_sup.recommended_hp_offset_k == -1.0
 
     # 2) Same warm controlled rooms, but uncontrolled zone IS open -> restores to 0.0 (do not starve it)
     tel_unctrl = TelemetrySnapshot(
@@ -4934,7 +4943,7 @@ def test_no_aoz_bidirectional_curve_tracking_and_zero_demand_suppression():
         flow_in_temp=24.0,
         flow_out_temp=23.5,
         outdoor_temp=2.0,
-        luxtronik_offset_k=-1.0,
+        hp_offset_k=-1.0,
         hp_target_temp=27.0,
         uncontrolled_valve_open={"basement": True},
     )
@@ -4949,8 +4958,8 @@ def test_no_aoz_bidirectional_curve_tracking_and_zero_demand_suppression():
         season_mode="heating",
     )
     assert dec_u.thermal_demand is True
-    assert dec_u.required_return_temp_c is not None
-    assert dec_u.recommended_luxtronik_offset_k == 0.0
+    assert dec_u.required_water_temp_c is not None
+    assert dec_u.recommended_hp_offset_k == 0.0
 
     # 3) Cold demanding rooms with HP curve target too low -> bidirectional boost up to +1.0 K when AOZ==0
     cold = {"living": 20.5, "office": 20.0, "pola": 20.0}
@@ -4967,7 +4976,7 @@ def test_no_aoz_bidirectional_curve_tracking_and_zero_demand_suppression():
         flow_in_temp=24.0,
         flow_out_temp=23.5,
         outdoor_temp=-5.0,
-        luxtronik_offset_k=0.0,
+        hp_offset_k=0.0,
         hp_target_temp=25.0,
         uncontrolled_valve_open={"basement": False},
     )
@@ -4981,11 +4990,11 @@ def test_no_aoz_bidirectional_curve_tracking_and_zero_demand_suppression():
         t0.timestamp(),
         season_mode="heating",
     )
-    assert dec_boost.required_return_temp_c is not None
-    assert dec_boost.required_return_temp_c > 26.0
-    assert dec_boost.recommended_luxtronik_offset_k == 1.0
+    assert dec_boost.required_water_temp_c is not None
+    assert dec_boost.required_water_temp_c > 26.0
+    assert dec_boost.recommended_hp_offset_k == 1.0
 
-    # Contrast: with AOZ > 0, tracking stays suppress-only (no positive boost from required_return_temp)
+    # Contrast: with AOZ > 0, tracking stays suppress-only (no positive boost from required_water_temp)
     cfg.tuning.always_on_weight = 6.0
     dec_aoz = opt.decide(
         cfg,
@@ -4997,7 +5006,7 @@ def test_no_aoz_bidirectional_curve_tracking_and_zero_demand_suppression():
         t0.timestamp(),
         season_mode="heating",
     )
-    assert dec_aoz.recommended_luxtronik_offset_k is None
+    assert dec_aoz.recommended_hp_offset_k is None
 
 
 

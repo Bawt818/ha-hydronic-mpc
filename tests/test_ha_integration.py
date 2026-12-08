@@ -60,8 +60,8 @@ def test_json_manifests_and_syntax():
         assert step_key in strings["options"]["step"]
     tuning_secs = strings["options"]["step"]["tuning"]["sections"]
     assert "switch_penalty" in tuning_secs["expert_weights"]["data"]
-    assert "luxtronik_suppress_offset_k" in tuning_secs["hp_curve_control"]["data"]
-    assert "brine_cycle_trim_enabled" in tuning_secs["brine_trim"]["data"]
+    assert "hp_suppress_offset_k" in tuning_secs["hp_curve_control"]["data"]
+    assert "cycle_trim_enabled" in tuning_secs["cycle_trim"]["data"]
     assert "post_dhw_bonus_enabled" in tuning_secs["post_dhw"]["data"]
     hub_secs = strings["options"]["step"]["hub_settings"]["sections"]
     assert "brine_in_entity" in hub_secs["optional_hp_sensors"]["data"]
@@ -410,7 +410,7 @@ def test_coordinator_shadow_live_atomic_relays_and_unavailable():
                 "flow_in_entity": "sensor.flow_in",
                 "flow_out_entity": "sensor.flow_out",
                 "outdoor_temp_entity": "sensor.t_out",
-                "luxtronik_correction_entity": "number.lux_corr",
+                "hp_offset_entity": "number.lux_corr",
                 "weather_entity": "weather.home",
                 "zones": [
                     {
@@ -812,7 +812,7 @@ def test_brine_baseline_stagnant_guard_shadow_safety_and_new_sensors():
                 "compressor_entity": "binary_sensor.comp",
                 "hp_status_entity": "sensor.hp_status",
                 "outdoor_temp_entity": "sensor.t_out",
-                "luxtronik_correction_entity": "number.lux_corr",
+                "hp_offset_entity": "number.lux_corr",
                 "brine_in_entity": "sensor.brine_in",
                 "hp_target_temp_entity": "sensor.hp_target_temp",
                 "zones": [
@@ -827,60 +827,57 @@ def test_brine_baseline_stagnant_guard_shadow_safety_and_new_sensors():
                     }
                 ],
                 "tuning": {
-                    "brine_cycle_trim_enabled": True,
-                    "brine_trim_min_minutes": 75,
+                    "cycle_trim_enabled": True,
+                    "cycle_hard_trim_minutes": 75,
                     "brine_trim_drop_k": 2.2,
-                    "brine_trim_max_offset_k": -2.0,
-                    "brine_trim_hold_minutes": 60,
+                    "cycle_hard_trim_offset_k": -2.0,
+                    "cycle_trim_hold_minutes": 60,
                 },
             },
         )
         coord = coord_mod.HydronicMPCCoordinator(hass, entry)
         coord.shadow_mode = True
-        coord.luxtronik_nudge_enabled = True
+        coord.hp_curve_control_enabled = True
         entry.runtime_data = coord
 
-        # 2. First 0..240s of heating: brine baseline NOT latched yet (flushing stagnant loop)
+        # 2. First tick: compressor starts, fatigue=0.0
         d0 = await coord._async_update_data()
-        assert coord._brine_baseline_c is None
-        assert d0.telemetry.brine_drop_k is None
+        assert d0.telemetry.cycle_fatigue_min == 0.0
 
-        # 3. After >= 240s circulation: brine baseline latches at 7.0 C
-        coord._comp_started_ts -= 300.0
-        coord._heating_started_ts -= 300.0
+        # 3. Simulate 30 min of heating -> fatigue accumulates
+        coord._comp_started_ts -= 1800.0
+        coord._heating_started_ts -= 1800.0
+        coord._fatigue_last_ts -= 1800.0
         states_map["sensor.brine_in"] = ("7.0", {})
         d1 = await coord._async_update_data()
-        assert coord._brine_baseline_c == 7.0
-        assert d1.telemetry.brine_drop_k == 0.0
+        assert d1.telemetry.cycle_fatigue_min == 30.0
 
-        # 3b. Switch to hot_water (DHW) while compressor stays ON -> baseline & compressor timer preserved!
+        # 3b. Switch to hot_water (DHW) while compressor stays ON -> compressor timer & fatigue preserved!
         saved_comp_ts = coord._comp_started_ts
         states_map["sensor.hp_status"] = ("hot_water", {})
-        states_map["sensor.brine_in"] = ("5.5", {})
+        coord._fatigue_last_ts -= 900.0
         d_dhw = await coord._async_update_data()
         assert coord._comp_started_ts == saved_comp_ts
         assert coord._heating_started_ts is None
-        assert coord._brine_baseline_c == 7.0
-        assert d_dhw.telemetry.brine_drop_k == 1.5
+        assert d_dhw.telemetry.cycle_fatigue_min == 45.0
 
-        # Switch back to heating right before reaching 80 min compressor age -> preserves cumulative brine drop
+        # Switch back to heating and accumulate past 75 min -> triggers hard cycle trim in decision, not written in shadow mode
         states_map["sensor.hp_status"] = ("heating", {})
-        coord._comp_started_ts -= 4800.0
-        states_map["sensor.brine_in"] = ("4.5", {})
+        coord._comp_started_ts -= 2400.0
+        coord._fatigue_last_ts -= 2400.0
         d2 = await coord._async_update_data()
-        assert d2.telemetry.compressor_cycle_age_s >= 4800.0
-        assert d2.telemetry.brine_drop_k == 2.5
-        assert d2.decision.brine_trim_active is True
-        assert coord._brine_trim_active is False
+        assert d2.telemetry.compressor_cycle_age_s >= 4200.0
+        assert d2.telemetry.cycle_fatigue_min >= 75.0
+        assert d2.decision.cycle_trim_active is True
+        assert coord._cycle_trim_active is False
         assert not [c for c in hass.services.calls if c[0] == "number"]
 
-        # 5. Stagnant pipe guard: when compressor stops & basement warms brine to 12 C, drop is None
+        # 5. When compressor stops, fatigue decays and comp_stopped_ts is recorded
         states_map["binary_sensor.comp"] = ("off", {})
         states_map["sensor.hp_status"] = ("no_request", {})
-        states_map["sensor.brine_in"] = ("12.0", {})
+        coord._fatigue_last_ts -= 2700.0  # 45 min half-life
         d3 = await coord._async_update_data()
-        assert coord._brine_baseline_c is None
-        assert d3.telemetry.brine_drop_k is None
+        assert d3.telemetry.cycle_fatigue_min < d2.telemetry.cycle_fatigue_min
         assert coord._comp_stopped_ts is not None
 
         # 6. Instantiate new Hub diagnostic sensors & enriched rolling_mae attributes
@@ -889,7 +886,7 @@ def test_brine_baseline_stagnant_guard_shadow_safety_and_new_sensors():
             s = sensor_mod.HubDiagnosticSensor(coord, entry, metric)
             assert s.native_value == 0.0
             assert s.extra_state_attributes["horizon"] == metric.removeprefix("mae_")
-        req_s = sensor_mod.HubDiagnosticSensor(coord, entry, "required_return_temp")
+        req_s = sensor_mod.HubDiagnosticSensor(coord, entry, "required_water_temp")
         assert req_s.native_value is not None
         assert req_s.extra_state_attributes["hp_target_temp_c"] == 26.5
         mae_s = sensor_mod.HubDiagnosticSensor(coord, entry, "rolling_mae")
@@ -1051,7 +1048,7 @@ def test_coordinator_dhw_end_tracking_persistence_and_heating_reset():
         assert 895.0 <= d_15m.telemetry.seconds_since_dhw_end <= 910.0
         assert d_15m.decision.post_dhw_bonus_active is True
         coord.data = d_15m
-        req_s = sensor_mod.HubDiagnosticSensor(coord, entry, "required_return_temp")
+        req_s = sensor_mod.HubDiagnosticSensor(coord, entry, "required_water_temp")
         assert req_s.extra_state_attributes["post_dhw_bonus_active"] is True
         assert req_s.extra_state_attributes["minutes_since_dhw_end"] >= 15.0
 
@@ -1098,7 +1095,7 @@ def test_luxtronik_write_persisted_immediately_to_storage():
                 "compressor_entity": "binary_sensor.comp",
                 "hp_status_entity": "sensor.hp_status",
                 "outdoor_temp_entity": "sensor.t_out",
-                "luxtronik_correction_entity": "number.lux_corr",
+                "hp_offset_entity": "number.lux_corr",
                 "hp_target_temp_entity": "sensor.hp_target_temp",
                 "zones": [
                     {
@@ -1117,30 +1114,30 @@ def test_luxtronik_write_persisted_immediately_to_storage():
                 ],
                 "tuning": {
                     "min_active_flow_weight": 4.5,
-                    "luxtronik_suppress_offset_k": -1.5,
-                    "luxtronik_cooldown_hours": 1.0,
-                    "max_luxtronik_writes_per_day": 6,
+                    "hp_suppress_offset_k": -1.5,
+                    "hp_write_cooldown_hours": 1.0,
+                    "hp_max_writes_per_day": 6,
                 },
             },
         )
         coord = coord_mod.HydronicMPCCoordinator(hass, entry)
         coord.shadow_mode = False
-        coord.luxtronik_nudge_enabled = True
+        coord.hp_curve_control_enabled = True
 
         # Tick 1 alone (_tick_count == 1, NOT a multiple of 6): triggers Luxtronik write and saves immediately
         await coord._async_update_data()
         num_calls = [c for c in hass.services.calls if c[0] == "number" and c[1] == "set_value"]
         assert len(num_calls) == 1
-        assert len(coord.luxtronik_write_history) == 1
-        saved_ts = coord.luxtronik_write_history[0]
+        assert len(coord.hp_write_history) == 1
+        saved_ts = coord.hp_write_history[0]
 
         # Simulate integration reload right after the write -> cooldown & history preserved!
         states_map["number.lux_corr"] = (str(num_calls[0][2]["value"]), {})
         states_map["sensor.hp_target_temp"] = ("27.0", {})
         coord2 = coord_mod.HydronicMPCCoordinator(hass, entry)
         await coord2.async_load_storage()
-        assert len(coord2.luxtronik_write_history) == 1
-        assert coord2.luxtronik_write_history[0] == saved_ts
+        assert len(coord2.hp_write_history) == 1
+        assert coord2.hp_write_history[0] == saved_ts
 
         # Immediately afterward with no open zones -> cooldown blocks flipping back right away
         states_map["switch.liv_1"] = ("off", {})
@@ -1248,7 +1245,7 @@ def test_unavailable_entities_preserve_dwell_timers_brine_trim_and_luxtronik():
                 "compressor_entity": "binary_sensor.comp",
                 "hp_status_entity": "sensor.hp_status",
                 "outdoor_temp_entity": "sensor.t_out",
-                "luxtronik_correction_entity": "number.lux_corr",
+                "hp_offset_entity": "number.lux_corr",
                 "brine_in_entity": "sensor.brine_in",
                 "hp_target_temp_entity": "sensor.hp_target_temp",
                 "zones": [
@@ -1263,26 +1260,25 @@ def test_unavailable_entities_preserve_dwell_timers_brine_trim_and_luxtronik():
                     }
                 ],
                 "tuning": {
-                    "brine_cycle_trim_enabled": True,
-                    "brine_trim_min_minutes": 75,
+                    "cycle_trim_enabled": True,
+                    "cycle_hard_trim_minutes": 75,
                     "brine_trim_drop_k": 2.2,
-                    "brine_trim_max_offset_k": -2.0,
-                    "brine_trim_hold_minutes": 60,
+                    "cycle_hard_trim_offset_k": -2.0,
+                    "cycle_trim_hold_minutes": 60,
                 },
             },
         )
         coord = coord_mod.HydronicMPCCoordinator(hass, entry)
         coord.shadow_mode = False
-        coord.luxtronik_nudge_enabled = True
+        coord.hp_curve_control_enabled = True
 
         # 1. Establish valid live heating + brine trim + outdoor temp
         d0 = await coord._async_update_data()
         assert d0.telemetry.outdoor_temp == -2.5
         coord._comp_started_ts -= 5000.0
         coord._heating_started_ts -= 5000.0
-        coord._brine_baseline_c = 8.0
-        coord._brine_trim_active = True
-        coord._brine_trim_offset_k = -2.0
+        coord._cycle_trim_active = True
+        coord._cycle_trim_offset_k = -2.0
         coord.last_valve_change_ts["living"] = 1000.0
         saved_comp_ts = coord._comp_started_ts
         saved_heat_ts = coord._heating_started_ts
@@ -1315,9 +1311,8 @@ def test_unavailable_entities_preserve_dwell_timers_brine_trim_and_luxtronik():
         assert coord._heating_started_ts == saved_heat_ts
         assert coord._comp_stopped_ts is None
         assert coord._dhw_ended_ts is None
-        assert coord._brine_baseline_c == 8.0
-        assert coord._brine_trim_active is True
-        assert coord._brine_trim_offset_k == -2.0
+        assert coord._cycle_trim_active is True
+        assert coord._cycle_trim_offset_k == -2.0
         assert len([c for c in hass.services.calls if c[0] == "switch"]) == sw_before
         assert len([c for c in hass.services.calls if c[0] == "number"]) == num_before
 
@@ -1566,17 +1561,17 @@ def test_refactored_config_and_options_flow():
         opt_t = _make_opt_flow()
         t_form_hidden = await opt_t.async_step_tuning()
         assert "hp_curve_control" not in t_form_hidden["data_schema"]
-        assert "brine_trim" not in t_form_hidden["data_schema"]
+        assert "cycle_trim" not in t_form_hidden["data_schema"]
         assert "cooling_safety" not in t_form_hidden["data_schema"]
         assert "expert_weights" in t_form_hidden["data_schema"]
 
         # Enable prerequisites and confirm conditional sections appear
-        entry.options["hub"]["luxtronik_correction_entity"] = "number.hp_corr"
+        entry.options["hub"]["hp_offset_entity"] = "number.hp_corr"
         entry.options["hub"]["brine_in_entity"] = "sensor.brine_in"
         entry.options["hub"]["cooling_active_entity"] = "binary_sensor.cooling"
         t_form_shown = await _make_opt_flow().async_step_tuning()
         assert "hp_curve_control" in t_form_shown["data_schema"]
-        assert "brine_trim" in t_form_shown["data_schema"]
+        assert "cycle_trim" in t_form_shown["data_schema"]
         assert "cooling_safety" in t_form_shown["data_schema"]
 
         t_err = await _make_opt_flow().async_step_tuning(
@@ -1839,7 +1834,7 @@ def test_climate_operative_current_temp_and_brine_trim_persistence():
                 "compressor_entity": "binary_sensor.comp",
                 "hp_status_entity": "sensor.hp_status",
                 "outdoor_temp_entity": "sensor.t_out",
-                "luxtronik_correction_entity": "number.lux_corr",
+                "hp_offset_entity": "number.lux_corr",
                 "brine_in_entity": "sensor.brine_in",
                 "hp_target_temp_entity": "sensor.hp_target_temp",
                 "zones": [
@@ -1870,43 +1865,43 @@ def test_climate_operative_current_temp_and_brine_trim_persistence():
         assert clim.extra_state_attributes["air_temperature"] == round(est.t_air, 2)
         assert clim.extra_state_attributes["operative_temperature"] == round(est.t_operative, 2)
 
-        # 2. Latch brine baseline (>= 240s into cycle), save, then reload into a fresh coordinator
-        coord1._comp_started_ts -= 300.0
-        coord1._heating_started_ts -= 300.0
+        # 2. Accumulate fatigue, save, then reload into a fresh coordinator
+        coord1._comp_started_ts -= 1800.0
+        coord1._heating_started_ts -= 1800.0
+        coord1._fatigue_last_ts -= 1800.0
         d_latch = await coord1._async_update_data()
-        assert coord1._brine_baseline_c == 5.4
-        assert d_latch.telemetry.brine_drop_k == 0.0
+        assert abs(d_latch.telemetry.cycle_fatigue_min - 30.0) < 0.05
         saved_comp_ts = coord1._comp_started_ts
         saved_heat_ts = coord1._heating_started_ts
+        await coord1.async_save_storage()
 
         coord2 = coord_mod.HydronicMPCCoordinator(hass, entry)
         await coord2.async_load_storage()
         assert coord2._comp_started_ts == saved_comp_ts
         assert coord2._heating_started_ts == saved_heat_ts
-        assert coord2._brine_baseline_c == 5.4
+        assert abs(coord2._cycle_fatigue_min - 30.0) < 0.05
 
-        states_map["sensor.brine_in"] = ("3.1", {})
+        coord2._fatigue_last_ts -= 1500.0
         d2 = await coord2._async_update_data()
-        assert coord2._brine_baseline_c == 5.4
-        assert abs(d2.telemetry.brine_drop_k - 2.3) < 1e-6
+        assert abs(d2.telemetry.cycle_fatigue_min - 55.0) < 0.05
 
-        # 3. Activating brine trim via _apply_decision immediately persists brine_trim_active & offset
+        # 3. Activating cycle trim via _apply_decision immediately persists cycle_trim_active & offset
         coord2.shadow_mode = False
-        coord2.luxtronik_nudge_enabled = True
-        coord2.system_config.tuning.brine_cycle_trim_enabled = True
-        coord2.system_config.tuning.brine_trim_min_minutes = 75
-        coord2.system_config.tuning.brine_trim_drop_k = 2.2
+        coord2.hp_curve_control_enabled = True
+        coord2.system_config.tuning.cycle_trim_enabled = True
+        coord2.system_config.tuning.cycle_hard_trim_minutes = 75
         coord2._comp_started_ts -= 5000.0
         coord2._heating_started_ts -= 5000.0
+        coord2._fatigue_last_ts -= 1500.0
         d_trig = await coord2._async_update_data()
-        assert coord2._brine_trim_active is True
-        assert coord2._brine_trim_offset_k is not None
-        assert d_trig.decision.brine_trim_active is True
+        assert coord2._cycle_trim_active is True
+        assert coord2._cycle_trim_offset_k is not None
+        assert d_trig.decision.cycle_trim_active is True
 
         coord3 = coord_mod.HydronicMPCCoordinator(hass, entry)
         await coord3.async_load_storage()
-        assert coord3._brine_trim_active is True
-        assert coord3._brine_trim_offset_k == coord2._brine_trim_offset_k
+        assert coord3._cycle_trim_active is True
+        assert coord3._cycle_trim_offset_k == coord2._cycle_trim_offset_k
 
     asyncio.run(_run())
 

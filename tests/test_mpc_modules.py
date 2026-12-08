@@ -355,3 +355,260 @@ def test_unhealthy_fallback_reasons_and_schedule_phase():
     )
     bounds_pv = build_comfort_bounds(ctx_pv)
     assert classify_schedule_phase(ctx_pv, bounds_pv, {"living": True, "office": False}) == "pv_precharge"
+
+
+def test_tuning_config_legacy_migration():
+    """Legacy luxtronik_* and brine_trim_* keys migrate cleanly into new fields."""
+    from engine.models import TuningConfig
+
+    legacy = {
+        "max_luxtronik_writes_per_day": 6,
+        "luxtronik_cooldown_hours": 2.5,
+        "luxtronik_suppress_offset_k": -2.5,
+        "luxtronik_boost_offset_k": 1.5,
+        "brine_cycle_trim_enabled": True,
+        "brine_trim_min_minutes": 80,
+        "brine_trim_max_offset_k": -3.0,
+        "brine_trim_hold_minutes": 45,
+    }
+    t = TuningConfig.from_dict(legacy)
+    assert t.hp_max_writes_per_day == 6
+    assert t.hp_write_cooldown_hours == 2.5
+    assert t.hp_suppress_offset_k == -2.5
+    assert t.hp_boost_offset_k == 1.5
+    assert t.cycle_trim_enabled is True
+    assert t.cycle_hard_trim_minutes == 80
+    assert t.cycle_hard_trim_offset_k == -3.0
+    assert t.cycle_trim_hold_minutes == 45
+
+
+def test_two_tier_cycle_shaper_soft_escalation_and_hold():
+    """Soft mild-day split (-2.0 K) escalates to hard fatigue trim (-3.0 K) and holds."""
+    from datetime import datetime, timezone
+    from engine.models import SystemConfig, TelemetrySnapshot, TuningConfig, ZoneConfig
+    from engine.mpc.hp_control import compute_hp_offset_control
+
+    cfg = SystemConfig(
+        latitude=52.0,
+        longitude=21.0,
+        zones=[ZoneConfig(id="living", name="Living", temp_entity="sensor.t", valve_entities=["switch.v"], target_heat_c=22.0)],
+        tuning=TuningConfig(
+            cycle_trim_enabled=True,
+            cycle_soft_trim_minutes=60,
+            cycle_soft_trim_offset_k=-2.0,
+            cycle_hard_trim_minutes=75,
+            cycle_hard_trim_offset_k=-3.0,
+            cycle_trim_hold_minutes=60,
+        ),
+    )
+    t0 = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+    now_ts = t0.timestamp()
+
+    # Soft trigger at 62 min when required_water_temp < base_curve_temp - 0.5
+    tel_soft = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 22.0},
+        zone_humidities={},
+        valve_open={"living": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=9000.0,
+        flow_in_temp=30.0,
+        flow_out_temp=26.0,
+        outdoor_temp=6.0,
+        hp_offset_k=0.0,
+        hp_target_temp=27.0,
+        compressor_cycle_age_s=62 * 60.0,
+        cycle_fatigue_min=62.0,
+    )
+    res_soft = compute_hp_offset_control(
+        cfg,
+        tel_soft,
+        [22.3],
+        [21.85],
+        [22.15],
+        now_ts,
+        [],
+        all_open_valves={"living": True},
+        demand_open_valves={"living": True},
+        required_water_temp_c=25.0,
+        demand_open_w=2.0,
+        is_heating_now=True,
+    )
+    assert res_soft.cycle_trim_active is True
+    assert res_soft.recommended_offset_k == -2.0
+    assert res_soft.reason == "cycle_split_mild"
+
+    # Escalates to hard trim (-3.0 K) once fatigue crosses 75 min
+    tel_hard = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 22.0},
+        zone_humidities={},
+        valve_open={"living": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=9000.0,
+        flow_in_temp=30.0,
+        flow_out_temp=26.0,
+        outdoor_temp=6.0,
+        hp_offset_k=-2.0,
+        hp_target_temp=25.0,
+        compressor_cycle_age_s=78 * 60.0,
+        cycle_fatigue_min=78.0,
+    )
+    res_hard = compute_hp_offset_control(
+        cfg,
+        tel_hard,
+        [22.3],
+        [21.85],
+        [22.15],
+        now_ts,
+        [],
+        all_open_valves={"living": True},
+        demand_open_valves={"living": True},
+        required_water_temp_c=25.0,
+        demand_open_w=2.0,
+        is_heating_now=True,
+        cycle_trim_active=True,
+        cycle_trim_offset_k=-2.0,
+    )
+    assert res_hard.cycle_trim_active is True
+    assert res_hard.recommended_offset_k == -3.0
+    assert res_hard.reason == "cycle_fatigue_trim"
+
+
+def test_inverter_mode_flow_ref_and_decoupled_pv_boost():
+    """Inverter mode disables cycle shaper, allows mid-cycle upward moves, uses flow ref, and allows PV boost while running."""
+    from datetime import datetime, timezone
+    from engine.models import SystemConfig, TelemetrySnapshot, TuningConfig, ZoneConfig
+    from engine.mpc.hp_control import compute_hp_offset_control, compute_required_water_temp
+    from engine.observer import CoupledThermalObserver
+
+    cfg = SystemConfig(
+        latitude=52.0,
+        longitude=21.0,
+        zones=[
+            ZoneConfig(
+                id="living",
+                name="Living",
+                temp_entity="sensor.t",
+                valve_entities=["switch.v"],
+                target_heat_c=22.0,
+                pv_precharge_max_c=0.8,
+            )
+        ],
+        tuning=TuningConfig(
+            hp_modulation_type="inverter",
+            hp_target_temp_ref="flow",
+            hp_max_writes_per_day=0,
+            hp_write_cooldown_hours=0.0,
+            hp_suppress_offset_k=-2.0,
+            hp_boost_offset_k=1.5,
+            hp_water_temp_margin_k=0.5,
+            cycle_trim_enabled=True,  # Must be ignored in inverter mode
+            min_active_flow_weight=1.0,
+        ),
+    )
+    obs = CoupledThermalObserver(cfg, {"living": 21.5})
+    t0 = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.5},
+        zone_humidities={},
+        valve_open={"living": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=3500.0,
+        flow_in_temp=31.0,
+        flow_out_temp=26.5,  # live dT = 4.5 K
+        outdoor_temp=2.0,
+        hp_offset_k=-1.0,
+        hp_target_temp=26.0,  # base curve = 27.0 C
+        compressor_cycle_age_s=120 * 60.0,
+        cycle_fatigue_min=120.0,
+    )
+    req_flow = compute_required_water_temp(
+        cfg,
+        obs,
+        [2.0] * 4,
+        [[0.0]] * 4,
+        [[0.0]] * 4,
+        [[21.85]] * 4,
+        [[22.15]] * 4,
+        [21.5],
+        final_valves={"living": True},
+        telemetry=tel,
+    )
+    assert req_flow is not None and req_flow > 27.0
+
+    # Upward move allowed mid-cycle, cycle shaper stays off, PV boost works while running
+    res = compute_hp_offset_control(
+        cfg,
+        tel,
+        [21.7],
+        [21.85],
+        [22.15],
+        t0.timestamp(),
+        [t0.timestamp() - 300.0] * 10,  # unlimited writes & 0 cooldown
+        pv_cov_0=0.90,
+        all_open_valves={"living": True},
+        demand_open_valves={"living": True},
+        cur_ops=[21.5],
+        required_water_temp_c=req_flow,
+        demand_open_w=2.0,
+        is_heating_now=True,
+    )
+    assert res.cycle_trim_active is False
+    assert res.recommended_offset_k == 1.5
+    assert res.reason == "pv_surplus_boost"
+
+
+def test_zero_aoz_min_safe_flow_hold_proportional_suppression():
+    """0-AOZ system with min_safe_flow_hold zones suppresses proportionally to predicted overshoot."""
+    from datetime import datetime, timezone
+    from engine.models import SystemConfig, TelemetrySnapshot, TuningConfig, ZoneConfig
+    from engine.mpc.hp_control import compute_hp_offset_control
+
+    cfg = SystemConfig(
+        latitude=52.0,
+        longitude=21.0,
+        zones=[
+            ZoneConfig(id="living", name="Living", temp_entity="sensor.t1", valve_entities=["switch.v1"], target_heat_c=22.0),
+            ZoneConfig(id="bedroom", name="Bedroom", temp_entity="sensor.t2", valve_entities=["switch.v2"], target_heat_c=20.0),
+        ],
+        tuning=TuningConfig(
+            always_on_weight=0.0,
+            hp_suppress_offset_k=-3.0,
+        ),
+    )
+    t0 = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 22.7, "bedroom": 20.5},
+        zone_humidities={},
+        valve_open={"living": True, "bedroom": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=8000.0,
+        flow_in_temp=30.0,
+        flow_out_temp=26.0,
+        outdoor_temp=5.0,
+        hp_offset_k=0.0,
+        hp_target_temp=27.0,
+    )
+    res = compute_hp_offset_control(
+        cfg,
+        tel,
+        [22.8, 20.5],  # living predicted 0.65 K above high_0 (22.15)
+        [21.85, 19.85],
+        [22.15, 20.15],
+        t0.timestamp(),
+        [],
+        all_open_valves={"living": True, "bedroom": False},
+        demand_open_valves={"living": False, "bedroom": False},
+        demand_open_w=0.0,
+        is_heating_now=True,
+    )
+    assert res.reason == "min_safe_flow_suppress"
+    assert res.recommended_offset_k is not None
+    assert -3.0 <= res.recommended_offset_k <= -1.5
