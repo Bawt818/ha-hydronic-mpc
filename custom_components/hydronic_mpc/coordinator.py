@@ -27,11 +27,12 @@ from .const import (
     CONF_GAINS,
     CONF_GRID_EXPORT_ENTITY,
     CONF_HP_HEAT_OUTPUT_ENTITY,
+    CONF_HP_OFFSET_ENTITY,
     CONF_HP_STATUS_ENTITY,
     CONF_HP_TARGET_TEMP_ENTITY,
     CONF_HUB,
     CONF_HUB_NAME,
-    CONF_LUXTRONIK_CORRECTION_ENTITY,
+    CONF_LEGACY_LUXTRONIK_CORRECTION_ENTITY,
     CONF_OUTDOOR_TEMP_ENTITY,
     CONF_PV_FORECAST_ENTITIES,
     CONF_PV_POWER_ENTITY,
@@ -107,7 +108,7 @@ class CoordinatorData:
     decision: ControlDecision
     telemetry: TelemetrySnapshot
     timestamp_utc: datetime
-    luxtronik_writes_today: int
+    hp_writes_today: int
     weather: WeatherDiagnostics
 
 
@@ -129,7 +130,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self.optimizer = HydronicMPCOptimizer()
 
         self.shadow_mode: bool = True
-        self.luxtronik_nudge_enabled: bool = False
+        self.hp_curve_control_enabled: bool = False
         self.night_setback_enabled: bool = False
         self.adaptive_cold_setback_enabled: bool = True
         self.season_mode: str = SEASON_AUTO
@@ -164,7 +165,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         }
 
         self.last_valve_change_ts: dict[str, float] = {}
-        self.luxtronik_write_history: list[float] = []
+        self.hp_write_history: list[float] = []
         self._last_tick_ts: float | None = None
         self._tick_count: int = 0
         self._heating_started_ts: float | None = None
@@ -173,10 +174,10 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._comp_stopped_ts: float | None = None
         self._was_dhw_active: bool = False
         self._dhw_ended_ts: float | None = None
-        self._brine_baseline_c: float | None = None
-        self._brine_trim_active: bool = False
-        self._brine_trim_offset_k: float | None = None
-        self._brine_trim_open_w: float | None = None
+        self._cycle_fatigue_min: float = 0.0
+        self._fatigue_last_ts: float | None = None
+        self._cycle_trim_active: bool = False
+        self._cycle_trim_offset_k: float | None = None
         self._last_known_valves: dict[str, bool] = {}
         self._last_known_uncontrolled_valves: dict[str, bool] = {}
         self._last_comp_on: bool = False
@@ -217,9 +218,21 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
 
     def _hub_val(self, key: str, default: Any = None) -> Any:
         hub_opts = self.entry.options.get(CONF_HUB, {})
-        if isinstance(hub_opts, dict) and key in hub_opts:
+        if isinstance(hub_opts, dict) and key in hub_opts and hub_opts[key] not in (None, ""):
             return hub_opts[key]
-        return self.entry.data.get(key, default)
+        if key in self.entry.data and self.entry.data[key] not in (None, ""):
+            return self.entry.data[key]
+        if key == CONF_HP_OFFSET_ENTITY:
+            if (
+                isinstance(hub_opts, dict)
+                and CONF_LEGACY_LUXTRONIK_CORRECTION_ENTITY in hub_opts
+                and hub_opts[CONF_LEGACY_LUXTRONIK_CORRECTION_ENTITY] not in (None, "")
+            ):
+                return hub_opts[CONF_LEGACY_LUXTRONIK_CORRECTION_ENTITY]
+            legacy_data = self.entry.data.get(CONF_LEGACY_LUXTRONIK_CORRECTION_ENTITY)
+            if legacy_data not in (None, ""):
+                return legacy_data
+        return default
 
     def _merged_section(self, key: str, default: Any) -> Any:
         if key in self.entry.options:
@@ -266,7 +279,12 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 self.system_config, stored["observer"]
             )
         self.shadow_mode = bool(stored.get("shadow_mode", True))
-        self.luxtronik_nudge_enabled = bool(stored.get("luxtronik_nudge_enabled", False))
+        self.hp_curve_control_enabled = bool(
+            stored.get(
+                "hp_curve_control_enabled",
+                stored.get("luxtronik_nudge_enabled", False),
+            )
+        )
         self.night_setback_enabled = bool(stored.get("night_setback_enabled", False))
         self.adaptive_cold_setback_enabled = bool(stored.get("adaptive_cold_setback_enabled", True))
         self.season_mode = str(stored.get("season_mode", SEASON_AUTO))
@@ -295,26 +313,34 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             str(k): float(v) for k, v in stored.get("last_valve_change_ts", {}).items()
         }
         now_ts = datetime.now(timezone.utc).timestamp()
-        self.luxtronik_write_history = [
+        raw_writes = stored.get("hp_write_history")
+        if raw_writes is None:
+            raw_writes = stored.get("luxtronik_write_history", [])
+        self.hp_write_history = [
             float(ts)
-            for ts in stored.get("luxtronik_write_history", [])
+            for ts in raw_writes
             if (now_ts - float(ts)) < 86400.0
         ]
-        self._brine_trim_active = bool(stored.get("brine_trim_active", False))
-        raw_trim_off = stored.get("brine_trim_offset_k")
-        self._brine_trim_offset_k = float(raw_trim_off) if raw_trim_off is not None else None
-        raw_trim_w = stored.get("brine_trim_open_w")
-        self._brine_trim_open_w = float(raw_trim_w) if raw_trim_w is not None else None
+        self._cycle_trim_active = bool(
+            stored.get("cycle_trim_active", stored.get("brine_trim_active", False))
+        )
+        raw_trim_off = stored.get("cycle_trim_offset_k")
+        if raw_trim_off is None:
+            raw_trim_off = stored.get("brine_trim_offset_k")
+        self._cycle_trim_offset_k = float(raw_trim_off) if raw_trim_off is not None else None
+        raw_fatigue = stored.get("cycle_fatigue_min")
+        self._cycle_fatigue_min = max(0.0, float(raw_fatigue)) if raw_fatigue is not None else 0.0
+        raw_fatigue_ts = stored.get("fatigue_last_ts")
+        self._fatigue_last_ts = float(raw_fatigue_ts) if raw_fatigue_ts is not None else None
         raw_stop_ts = stored.get("comp_stopped_ts")
         self._comp_stopped_ts = float(raw_stop_ts) if raw_stop_ts is not None else None
-        raw_comp_start = stored.get("comp_started_ts")
-        if raw_comp_start is not None and 0.0 <= (now_ts - float(raw_comp_start)) < 43200.0:
-            self._comp_started_ts = float(raw_comp_start)
+        if stored.get("was_comp_on"):
+            raw_comp_start = stored.get("comp_started_ts")
+            if raw_comp_start is not None and 0.0 <= (now_ts - float(raw_comp_start)) < 43200.0:
+                self._comp_started_ts = float(raw_comp_start)
             raw_heat_start = stored.get("heating_started_ts")
             if raw_heat_start is not None and 0.0 <= (now_ts - float(raw_heat_start)) < 43200.0:
                 self._heating_started_ts = float(raw_heat_start)
-            raw_brine_base = stored.get("brine_baseline_c")
-            self._brine_baseline_c = float(raw_brine_base) if raw_brine_base is not None else None
             self._was_comp_on = bool(stored.get("was_comp_on", True))
         raw_dhw_ts = stored.get("dhw_ended_ts")
         self._dhw_ended_ts = float(raw_dhw_ts) if raw_dhw_ts is not None else None
@@ -325,14 +351,14 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
     async def async_save_storage(self) -> None:
         """Persist observer state and runtime settings to HA storage."""
         now_ts = datetime.now(timezone.utc).timestamp()
-        self.luxtronik_write_history = [
-            ts for ts in self.luxtronik_write_history if (now_ts - ts) < 86400.0
+        self.hp_write_history = [
+            ts for ts in self.hp_write_history if (now_ts - ts) < 86400.0
         ]
         await self._store.async_save(
             {
                 "observer": self.observer.to_dict(),
                 "shadow_mode": self.shadow_mode,
-                "luxtronik_nudge_enabled": self.luxtronik_nudge_enabled,
+                "hp_curve_control_enabled": self.hp_curve_control_enabled,
                 "night_setback_enabled": self.night_setback_enabled,
                 "adaptive_cold_setback_enabled": self.adaptive_cold_setback_enabled,
                 "season_mode": self.season_mode,
@@ -344,14 +370,14 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 "last_sched_mode": self._last_sched_mode,
                 "zone_hvac_modes": self.zone_hvac_modes,
                 "last_valve_change_ts": self.last_valve_change_ts,
-                "luxtronik_write_history": self.luxtronik_write_history,
-                "brine_trim_active": self._brine_trim_active,
-                "brine_trim_offset_k": self._brine_trim_offset_k,
-                "brine_trim_open_w": self._brine_trim_open_w,
+                "hp_write_history": self.hp_write_history,
+                "cycle_trim_active": self._cycle_trim_active,
+                "cycle_trim_offset_k": self._cycle_trim_offset_k,
+                "cycle_fatigue_min": self._cycle_fatigue_min,
+                "fatigue_last_ts": self._fatigue_last_ts,
                 "comp_stopped_ts": self._comp_stopped_ts,
                 "comp_started_ts": self._comp_started_ts,
                 "heating_started_ts": self._heating_started_ts,
-                "brine_baseline_c": self._brine_baseline_c,
                 "was_comp_on": self._was_comp_on,
                 "dhw_ended_ts": self._dhw_ended_ts,
                 "last_valid_outdoor_temp": self._last_valid_outdoor_temp,
@@ -881,9 +907,8 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         now_ts: float,
         comp_on: bool,
         hp_status: str,
-        brine_in_c: float | None,
-    ) -> tuple[float | None, float | None, float | None, float | None, bool]:
-        """Track heating/compressor cycle ages, post-DHW window, and brine drop baseline."""
+    ) -> tuple[float | None, float | None, float | None, float]:
+        """Track heating/compressor cycle ages, post-DHW window, and rolling fatigue."""
         is_heating_now = comp_on and hp_status.lower() == "heating"
         if is_heating_now:
             if self._heating_started_ts is None:
@@ -913,43 +938,37 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             else None
         )
 
-        brine_baseline_latched = False
+        dt_min = 0.0
+        if self._fatigue_last_ts is not None:
+            dt_min = max(0.0, min(60.0, (now_ts - self._fatigue_last_ts) / 60.0))
+        self._fatigue_last_ts = now_ts
+
         if comp_on:
             if self._comp_started_ts is None:
                 self._comp_started_ts = now_ts
-                self._brine_baseline_c = None
             compressor_cycle_age_s: float | None = max(0.0, now_ts - self._comp_started_ts)
             self._comp_stopped_ts = None
-            if (
-                brine_in_c is not None
-                and self._brine_baseline_c is None
-                and compressor_cycle_age_s >= 240.0
-            ):
-                self._brine_baseline_c = brine_in_c
-                brine_baseline_latched = True
-            brine_drop_k: float | None = (
-                max(0.0, self._brine_baseline_c - brine_in_c)
-                if (brine_in_c is not None and self._brine_baseline_c is not None)
-                else None
-            )
+            self._cycle_fatigue_min = min(360.0, self._cycle_fatigue_min + dt_min)
             self._was_comp_on = True
         else:
             if self._was_comp_on or (
-                self._brine_trim_active and self._comp_stopped_ts is None
+                self._cycle_trim_active and self._comp_stopped_ts is None
             ):
                 self._comp_stopped_ts = now_ts
             self._was_comp_on = False
             self._comp_started_ts = None
-            self._brine_baseline_c = None
             compressor_cycle_age_s = None
-            brine_drop_k = None
+            half_life = max(5.0, float(self.system_config.tuning.cycle_fatigue_half_life_minutes))
+            if dt_min > 0.0 and self._cycle_fatigue_min > 0.0:
+                self._cycle_fatigue_min *= 0.5 ** (dt_min / half_life)
+                if self._cycle_fatigue_min < 0.1:
+                    self._cycle_fatigue_min = 0.0
 
         return (
             heating_cycle_age_s,
             compressor_cycle_age_s,
             seconds_since_dhw_end,
-            brine_drop_k,
-            brine_baseline_latched,
+            round(self._cycle_fatigue_min, 2),
         )
 
     def _build_telemetry_snapshot(
@@ -1005,9 +1024,8 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             heating_cycle_age_s,
             compressor_cycle_age_s,
             seconds_since_dhw_end,
-            brine_drop_k,
-            brine_baseline_latched,
-        ) = self._update_hp_cycle_state(now_ts, comp_on, hp_status, brine_in_c)
+            cycle_fatigue_min,
+        ) = self._update_hp_cycle_state(now_ts, comp_on, hp_status)
 
         pv_power_w = self._read_power_w(self._hub_val(CONF_PV_POWER_ENTITY))
         grid_export_w = self._read_power_w(self._hub_val(CONF_GRID_EXPORT_ENTITY))
@@ -1044,22 +1062,22 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             shutter_closures=self._read_shutter_closures(),
             cloud_coverage_pct=cur_cloud,
             weather_condition=cur_cond,
-            luxtronik_offset_k=self._read_float(
-                self._hub_val(CONF_LUXTRONIK_CORRECTION_ENTITY)
+            hp_offset_k=self._read_float(
+                self._hub_val(CONF_HP_OFFSET_ENTITY)
             ),
             heating_cycle_age_s=heating_cycle_age_s,
             compressor_cycle_age_s=compressor_cycle_age_s,
+            cycle_fatigue_min=cycle_fatigue_min,
             pv_power_w=pv_power_w,
             grid_export_w=grid_export_w,
             pv_forecast_next_hour_w=pv_forecast_next_hour_w,
             brine_in_temp=brine_in_c,
-            brine_drop_k=brine_drop_k,
             hp_target_temp=hp_target_temp_c,
             hp_target_temp_unavailable=hp_target_temp_unavail,
             seconds_since_dhw_end=seconds_since_dhw_end,
             uncontrolled_valve_open=uncontrolled_valve_open,
         )
-        return telemetry, brine_baseline_latched
+        return telemetry, False
 
     def _compute_live_solar_gains(
         self,
@@ -1168,14 +1186,13 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             opt_last_change,
             now_ts,
             season_mode=self.season_mode,
-            luxtronik_write_history=self.luxtronik_write_history,
+            hp_write_history=self.hp_write_history,
             q_int_now=q_int_now,
             q_int_burst_now=q_int_burst_now,
             schedule_enabled=self.night_setback_enabled,
             local_tz_name=getattr(self.hass.config, "time_zone", None),
-            brine_trim_active=self._brine_trim_active,
-            brine_trim_offset_k=self._brine_trim_offset_k,
-            brine_trim_open_w=self._brine_trim_open_w,
+            cycle_trim_active=self._cycle_trim_active,
+            cycle_trim_offset_k=self._cycle_trim_offset_k,
             comp_stopped_ts=self._comp_stopped_ts,
             zone_schedule_h=zone_schedule_h,
             adaptive_cold_setback=self.adaptive_cold_setback_enabled,
@@ -1191,9 +1208,9 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             await self.async_save_storage()
 
         recent_writes = [
-            ts for ts in self.luxtronik_write_history if (now_ts - ts) < 86400.0
+            ts for ts in self.hp_write_history if (now_ts - ts) < 86400.0
         ]
-        self.luxtronik_write_history = recent_writes
+        self.hp_write_history = recent_writes
 
         weather_diag = WeatherDiagnostics(
             status=weather_meta["status"],
@@ -1217,7 +1234,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             decision=decision,
             telemetry=telemetry,
             timestamp_utc=now_utc,
-            luxtronik_writes_today=len(recent_writes),
+            hp_writes_today=len(recent_writes),
             weather=weather_diag,
         )
 
@@ -1225,14 +1242,14 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self, decision: ControlDecision, telemetry: TelemetrySnapshot, now_ts: float
     ) -> None:
         if self.shadow_mode:
-            self._brine_trim_active = False
-            self._brine_trim_offset_k = None
-            self._brine_trim_open_w = None
+            self._cycle_trim_active = False
+            self._cycle_trim_offset_k = None
             _LOGGER.debug(
-                "Shadow mode active — recommended valves=%s reason=%s lux_nudge=%s",
+                "Shadow mode active — recommended valves=%s reason=%s hp_offset=%s (%s)",
                 decision.recommended_valves,
                 decision.reason,
-                decision.recommended_luxtronik_offset_k,
+                decision.recommended_hp_offset_k,
+                decision.hp_control_reason,
             )
             return
 
@@ -1258,51 +1275,42 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 self.last_valve_change_ts[z.id] = now_ts
                 need_save = True
 
-        # Optional bounded Luxtronik nudge & brine-trim state sync
-        corr_entity = self._hub_val(CONF_LUXTRONIK_CORRECTION_ENTITY)
+        # Optional bounded HP curve control & cycle-shaper state sync
+        corr_entity = self._hub_val(CONF_HP_OFFSET_ENTITY)
         corr_state = self.hass.states.get(corr_entity) if corr_entity else None
         corr_available = (
             corr_state is not None and str(corr_state.state).lower() not in _UNAVAILABLE
         )
         if (
-            self.luxtronik_nudge_enabled
+            self.hp_curve_control_enabled
             and corr_entity
             and corr_available
-            and decision.recommended_luxtronik_offset_k is not None
+            and decision.recommended_hp_offset_k is not None
         ):
             await self.hass.services.async_call(
                 "number",
                 "set_value",
                 {
                     "entity_id": corr_entity,
-                    "value": decision.recommended_luxtronik_offset_k,
+                    "value": decision.recommended_hp_offset_k,
                 },
                 blocking=True,
             )
-            self.luxtronik_write_history.append(now_ts)
+            self.hp_write_history.append(now_ts)
             need_save = True
 
-        if self.luxtronik_nudge_enabled and corr_entity:
+        if self.hp_curve_control_enabled and corr_entity:
             if corr_available:
-                was_active = self._brine_trim_active
-                self._brine_trim_active = decision.brine_trim_active
-                self._brine_trim_offset_k = decision.brine_trim_offset_k
-                if decision.brine_trim_active and not was_active:
-                    self._brine_trim_open_w = sum(
-                        z.hydraulic_weight
-                        for z in self.system_config.zones
-                        if decision.recommended_valves.get(z.id, False)
-                    )
-                elif not decision.brine_trim_active:
-                    self._brine_trim_open_w = None
-                if self._brine_trim_active != was_active:
+                was_active = self._cycle_trim_active
+                self._cycle_trim_active = decision.cycle_trim_active
+                self._cycle_trim_offset_k = decision.cycle_trim_offset_k
+                if self._cycle_trim_active != was_active:
                     need_save = True
         else:
-            if self._brine_trim_active:
+            if self._cycle_trim_active:
                 need_save = True
-            self._brine_trim_active = False
-            self._brine_trim_offset_k = None
-            self._brine_trim_open_w = None
+            self._cycle_trim_active = False
+            self._cycle_trim_offset_k = None
 
         if need_save:
             await self.async_save_storage()

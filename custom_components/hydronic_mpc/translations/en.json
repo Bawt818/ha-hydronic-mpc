@@ -1,5 +1,17 @@
 {
   "selector": {
+    "hp_modulation_type": {
+      "options": {
+        "fixed_speed": "Fixed-Speed (On/Off)",
+        "inverter": "Inverter (Modulating)"
+      }
+    },
+    "hp_target_temp_ref": {
+      "options": {
+        "return": "Return Water Temperature",
+        "flow": "Supply / Flow Water Temperature"
+      }
+    },
     "floor_type": {
       "options": {
         "tile": "Tile / Stone",
@@ -83,10 +95,10 @@
           "hp_curve_control": {
             "name": "Heat Pump Curve / Target Offset Control",
             "data": {
-              "luxtronik_correction_entity": "Heat Pump Curve / Target Offset Entity"
+              "hp_offset_entity": "Heat Pump Curve / Target Offset Entity"
             },
             "data_description": {
-              "luxtronik_correction_entity": "Writable number entity for parallel curve shift in K (e.g., number.hp_curve_offset)."
+              "hp_offset_entity": "Writable number entity for parallel curve shift in K (e.g., number.hp_curve_offset)."
             }
           }
         }
@@ -194,10 +206,10 @@
           "hp_curve_control": {
             "name": "Heat Pump Curve / Target Offset Control",
             "data": {
-              "luxtronik_correction_entity": "Heat Pump Curve / Target Offset Entity"
+              "hp_offset_entity": "Heat Pump Curve / Target Offset Entity"
             },
             "data_description": {
-              "luxtronik_correction_entity": "Writable number entity for parallel curve shift in K (e.g., number.hp_curve_offset)."
+              "hp_offset_entity": "Writable number entity for parallel curve shift in K (e.g., number.hp_curve_offset)."
             }
           }
         }
@@ -614,20 +626,25 @@
           "hp_curve_control": {
             "name": "Heat Pump Curve / Target Offset",
             "data": {
-              "max_luxtronik_writes_per_day": "Max Curve Writes per 24h",
-              "luxtronik_cooldown_hours": "Curve Write Cooldown (hours)",
-              "luxtronik_suppress_offset_k": "Overheat Suppress Offset (K)",
-              "luxtronik_boost_offset_k": "Underheat / PV Boost Offset (K)"
+              "hp_modulation_type": "Heat Pump Modulation Type",
+              "hp_target_temp_ref": "Target Water Temperature Reference",
+              "hp_max_writes_per_day": "Max Curve Writes per 24h (0 = unlimited)",
+              "hp_write_cooldown_hours": "Curve Write Cooldown (hours, 0 = none)",
+              "hp_suppress_offset_k": "Overheat Suppress Offset (K)",
+              "hp_boost_offset_k": "Underheat / PV Boost Offset (K)",
+              "hp_water_temp_margin_k": "Required Water Temp Headroom Margin (K)"
             }
           },
-          "brine_trim": {
-            "name": "Brine Cycle Trim",
+          "cycle_trim": {
+            "name": "Fixed-Speed Cycle Shaper",
             "data": {
-              "brine_cycle_trim_enabled": "Enable Brine-Drop Long-Cycle Curve Trim",
-              "brine_trim_min_minutes": "Brine Trim Min Cycle Age (minutes)",
-              "brine_trim_drop_k": "Brine Drop Trigger Threshold (K)",
-              "brine_trim_max_offset_k": "Brine Trim Curve Offset (K)",
-              "brine_trim_hold_minutes": "Post-Stop Hold Duration (minutes)"
+              "cycle_trim_enabled": "Enable Rolling-Fatigue Cycle Shaper",
+              "cycle_fatigue_half_life_minutes": "Compressor Fatigue Half-Life (minutes)",
+              "cycle_soft_trim_minutes": "Soft Mild-Day Split Trigger (minutes)",
+              "cycle_soft_trim_offset_k": "Soft Split Curve Offset (K)",
+              "cycle_hard_trim_minutes": "Hard Fatigue Trim Trigger (minutes)",
+              "cycle_hard_trim_offset_k": "Hard Fatigue Trim Offset (K)",
+              "cycle_trim_hold_minutes": "Post-Stop Hold Duration (minutes)"
             }
           },
           "post_dhw": {

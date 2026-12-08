@@ -35,11 +35,12 @@ from .const import (
     CONF_GAINS,
     CONF_GRID_EXPORT_ENTITY,
     CONF_HP_HEAT_OUTPUT_ENTITY,
+    CONF_HP_OFFSET_ENTITY,
     CONF_HP_STATUS_ENTITY,
     CONF_HP_TARGET_TEMP_ENTITY,
     CONF_HUB,
     CONF_HUB_NAME,
-    CONF_LUXTRONIK_CORRECTION_ENTITY,
+    CONF_LEGACY_LUXTRONIK_CORRECTION_ENTITY,
     CONF_OUTDOOR_TEMP_ENTITY,
     CONF_PV_FORECAST_ENTITIES,
     CONF_PV_POWER_ENTITY,
@@ -57,6 +58,10 @@ from .const import (
     DOMAIN,
     FLOOR_TYPES,
     LEGACY_PRESET_AREA_M2,
+    HP_MODULATION_FIXED,
+    HP_MODULATION_MODES,
+    HP_TARGET_REF_MODES,
+    HP_TARGET_REF_RETURN,
     MIN_SAFE_FLOW_ALWAYS,
     MIN_SAFE_FLOW_MODES,
     compute_zone_thermal_params,
@@ -156,7 +161,7 @@ def _hub_entity_sections(cur: dict[str, Any]) -> dict[Any, Any]:
             vol.Schema(
                 {
                     _opt_entity_key(
-                        CONF_LUXTRONIK_CORRECTION_ENTITY, cur.get(CONF_LUXTRONIK_CORRECTION_ENTITY)
+                        CONF_HP_OFFSET_ENTITY, cur.get(CONF_HP_OFFSET_ENTITY)
                     ): EntitySelector(EntitySelectorConfig(domain="number")),
                 }
             ),
@@ -440,6 +445,8 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         cur = dict(self.config_entry.data)
         if isinstance(draft.get(CONF_HUB), dict):
             cur.update(draft[CONF_HUB])
+        if not cur.get(CONF_HP_OFFSET_ENTITY) and cur.get(CONF_LEGACY_LUXTRONIK_CORRECTION_ENTITY):
+            cur[CONF_HP_OFFSET_ENTITY] = cur[CONF_LEGACY_LUXTRONIK_CORRECTION_ENTITY]
         return cur
 
     def _zone_options(self, zones: list[dict[str, Any]]) -> list[dict[str, str]]:
@@ -489,7 +496,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
             CONF_HP_HEAT_OUTPUT_ENTITY,
             CONF_FLOW_IN_ENTITY,
             CONF_FLOW_OUT_ENTITY,
-            CONF_LUXTRONIK_CORRECTION_ENTITY,
+            CONF_HP_OFFSET_ENTITY,
             CONF_BRINE_IN_ENTITY,
             CONF_HP_TARGET_TEMP_ENTITY,
             CONF_COOLING_ACTIVE_ENTITY,
@@ -1346,7 +1353,6 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         t: dict[str, Any],
         *,
         has_curve_ctrl: bool,
-        has_brine_trim: bool,
         has_cooling: bool,
     ) -> vol.Schema:
         fields: dict[Any, Any] = {
@@ -1377,19 +1383,48 @@ class HydronicMPCOptionsFlow(OptionsFlow):
             fields[vol.Required("hp_curve_control")] = section(
                 vol.Schema(
                     {
-                        vol.Required("max_luxtronik_writes_per_day", default=t["max_luxtronik_writes_per_day"]): NumberSelector(
-                            NumberSelectorConfig(min=0, max=24, step=1, mode=NumberSelectorMode.BOX)
-                        ),
-                        vol.Required("luxtronik_cooldown_hours", default=t["luxtronik_cooldown_hours"]): NumberSelector(
-                            NumberSelectorConfig(min=0.5, max=12.0, step=0.5, mode=NumberSelectorMode.BOX)
+                        vol.Required(
+                            "hp_modulation_type",
+                            default=t.get("hp_modulation_type", HP_MODULATION_FIXED),
+                        ): SelectSelector(
+                            SelectSelectorConfig(
+                                options=HP_MODULATION_MODES,
+                                mode=SelectSelectorMode.DROPDOWN,
+                                translation_key="hp_modulation_type",
+                            )
                         ),
                         vol.Required(
-                            "luxtronik_suppress_offset_k", default=t["luxtronik_suppress_offset_k"]
+                            "hp_target_temp_ref",
+                            default=t.get("hp_target_temp_ref", HP_TARGET_REF_RETURN),
+                        ): SelectSelector(
+                            SelectSelectorConfig(
+                                options=HP_TARGET_REF_MODES,
+                                mode=SelectSelectorMode.DROPDOWN,
+                                translation_key="hp_target_temp_ref",
+                            )
+                        ),
+                        vol.Required(
+                            "hp_max_writes_per_day", default=t["hp_max_writes_per_day"]
                         ): NumberSelector(
-                            NumberSelectorConfig(min=-3.0, max=0.0, step=0.1, mode=NumberSelectorMode.BOX)
+                            NumberSelectorConfig(min=0, max=48, step=1, mode=NumberSelectorMode.BOX)
                         ),
                         vol.Required(
-                            "luxtronik_boost_offset_k", default=t["luxtronik_boost_offset_k"]
+                            "hp_write_cooldown_hours", default=t["hp_write_cooldown_hours"]
+                        ): NumberSelector(
+                            NumberSelectorConfig(min=0.0, max=12.0, step=0.5, mode=NumberSelectorMode.BOX)
+                        ),
+                        vol.Required(
+                            "hp_suppress_offset_k", default=t["hp_suppress_offset_k"]
+                        ): NumberSelector(
+                            NumberSelectorConfig(min=-5.0, max=0.0, step=0.5, mode=NumberSelectorMode.BOX)
+                        ),
+                        vol.Required(
+                            "hp_boost_offset_k", default=t["hp_boost_offset_k"]
+                        ): NumberSelector(
+                            NumberSelectorConfig(min=0.0, max=5.0, step=0.5, mode=NumberSelectorMode.BOX)
+                        ),
+                        vol.Required(
+                            "hp_water_temp_margin_k", default=t["hp_water_temp_margin_k"]
                         ): NumberSelector(
                             NumberSelectorConfig(min=0.0, max=3.0, step=0.1, mode=NumberSelectorMode.BOX)
                         ),
@@ -1397,30 +1432,40 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                 ),
                 {"collapsed": True},
             )
-        if has_brine_trim:
-            fields[vol.Required("brine_trim")] = section(
+            fields[vol.Required("cycle_trim")] = section(
                 vol.Schema(
                     {
                         vol.Required(
-                            "brine_cycle_trim_enabled", default=bool(t["brine_cycle_trim_enabled"])
+                            "cycle_trim_enabled", default=bool(t["cycle_trim_enabled"])
                         ): BooleanSelector(),
                         vol.Required(
-                            "brine_trim_min_minutes", default=t["brine_trim_min_minutes"]
+                            "cycle_fatigue_half_life_minutes",
+                            default=t["cycle_fatigue_half_life_minutes"],
+                        ): NumberSelector(
+                            NumberSelectorConfig(min=15, max=180, step=5, mode=NumberSelectorMode.BOX)
+                        ),
+                        vol.Required(
+                            "cycle_soft_trim_minutes", default=t["cycle_soft_trim_minutes"]
+                        ): NumberSelector(
+                            NumberSelectorConfig(min=20, max=150, step=5, mode=NumberSelectorMode.BOX)
+                        ),
+                        vol.Required(
+                            "cycle_soft_trim_offset_k", default=t["cycle_soft_trim_offset_k"]
+                        ): NumberSelector(
+                            NumberSelectorConfig(min=-4.0, max=-0.5, step=0.5, mode=NumberSelectorMode.BOX)
+                        ),
+                        vol.Required(
+                            "cycle_hard_trim_minutes", default=t["cycle_hard_trim_minutes"]
                         ): NumberSelector(
                             NumberSelectorConfig(min=30, max=180, step=5, mode=NumberSelectorMode.BOX)
                         ),
                         vol.Required(
-                            "brine_trim_drop_k", default=t["brine_trim_drop_k"]
+                            "cycle_hard_trim_offset_k", default=t["cycle_hard_trim_offset_k"]
                         ): NumberSelector(
-                            NumberSelectorConfig(min=0.5, max=6.0, step=0.1, mode=NumberSelectorMode.BOX)
+                            NumberSelectorConfig(min=-5.0, max=-0.5, step=0.5, mode=NumberSelectorMode.BOX)
                         ),
                         vol.Required(
-                            "brine_trim_max_offset_k", default=t["brine_trim_max_offset_k"]
-                        ): NumberSelector(
-                            NumberSelectorConfig(min=-3.0, max=-0.5, step=0.5, mode=NumberSelectorMode.BOX)
-                        ),
-                        vol.Required(
-                            "brine_trim_hold_minutes", default=t["brine_trim_hold_minutes"]
+                            "cycle_trim_hold_minutes", default=t["cycle_trim_hold_minutes"]
                         ): NumberSelector(
                             NumberSelectorConfig(min=15, max=180, step=5, mode=NumberSelectorMode.BOX)
                         ),
@@ -1496,8 +1541,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         draft = self._get_draft()
         t = TuningConfig.from_dict(draft.get(CONF_TUNING)).to_dict()
         merged_hub = self._merged_hub(draft)
-        has_curve_ctrl = bool(merged_hub.get(CONF_LUXTRONIK_CORRECTION_ENTITY))
-        has_brine_trim = has_curve_ctrl and bool(merged_hub.get(CONF_BRINE_IN_ENTITY))
+        has_curve_ctrl = bool(merged_hub.get(CONF_HP_OFFSET_ENTITY))
         has_cooling = bool(merged_hub.get(CONF_COOLING_ACTIVE_ENTITY)) or any(
             z.get("humidity_entity") for z in draft[CONF_ZONES]
         )
@@ -1505,7 +1549,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         if user_input is not None:
             flat = _flatten_sections(
                 user_input,
-                ("hp_curve_control", "brine_trim", "post_dhw", "cooling_safety", "expert_weights"),
+                ("hp_curve_control", "cycle_trim", "post_dhw", "cooling_safety", "expert_weights"),
             )
             t.update(flat)
             if float(t["post_dhw_delay_minutes"]) >= float(t["post_dhw_window_end_minutes"]):
@@ -1514,7 +1558,6 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                     data_schema=self._tuning_schema(
                         t,
                         has_curve_ctrl=has_curve_ctrl,
-                        has_brine_trim=has_brine_trim,
                         has_cooling=has_cooling,
                     ),
                     errors={"base": "invalid_dhw_window"},
@@ -1527,7 +1570,6 @@ class HydronicMPCOptionsFlow(OptionsFlow):
             data_schema=self._tuning_schema(
                 t,
                 has_curve_ctrl=has_curve_ctrl,
-                has_brine_trim=has_brine_trim,
                 has_cooling=has_cooling,
             ),
         )

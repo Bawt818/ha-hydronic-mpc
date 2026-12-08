@@ -1,4 +1,4 @@
-"""Switches for Shadow Mode and Luxtronik curve nudge authorization."""
+"""Switches for Shadow Mode and HP curve control authorization."""
 from __future__ import annotations
 
 from typing import Any
@@ -25,8 +25,8 @@ async def async_setup_entry(
             HubControlSwitch(
                 coordinator,
                 entry,
-                "luxtronik_nudge_enabled",
-                "Allow Bounded Heat Pump Curve Nudge",
+                "hp_curve_control_enabled",
+                "Allow Bounded Heat Pump Curve Control",
             ),
             HubControlSwitch(
                 coordinator,
