@@ -32,30 +32,33 @@ Fixed-speed heat pumps connected directly to UFH manifolds (or via a series retu
 
 ---
 
-## Bounded Heat Pump Curve Nudging *(Optional)*
+## Bounded Heat Pump Curve Control *(Optional)*
 
-If you configure a writable `number.*` entity under **Hub & Heat Pump Entities → Heat Pump Curve / Target Offset Entity** (`luxtronik_correction_entity`)—such as a Luxtronik / Alpha Innotec parallel curve shift or any generic heat pump target offset—Hydronic Coupled MPC can gently nudge the heating curve when **both**:
+If you configure a writable `number.*` entity under **Hub & Heat Pump Entities → Heat Pump Curve / Target Offset Entity** (`hp_offset_entity`)—such as a Luxtronik / Alpha Innotec parallel curve shift or any generic heat pump target offset—Hydronic Coupled MPC can gently control the heating curve when **both**:
 - **Shadow Mode (Log Only)** is **OFF**, and
-- **Allow Bounded Heat Pump Curve Nudge** (`switch.<hub>_allow_bounded_heat_pump_curve_nudge`) is **ON**.
+- **Allow Bounded Heat Pump Curve Control** (`switch.<hub>_allow_bounded_heat_pump_curve_control`) is **ON**.
 
-### Guardrails
+### Guardrails & Modes
 
-- **Daily Write Budget (`max_luxtronik_writes_per_day`, default `4`):** Hard cap on writes per rolling 24-hour window (tracked by `sensor.<hub>_heat_pump_curve_writes_last_24h`), protecting heat-pump EEPROM/flash longevity.
-- **Write Cooldown (`luxtronik_cooldown_hours`, default `4.0`):** Minimum interval between routine nudges.
+- **Daily Write Budget (`hp_max_writes_per_day`, default `4`):** Hard cap on writes per rolling 24-hour window (tracked by `sensor.<hub>_heat_pump_curve_writes_last_24h`), protecting heat-pump EEPROM/flash longevity. Set to `0` for unlimited writes on RAM-safe Modbus/OpenTherm controllers.
+- **Write Cooldown (`hp_write_cooldown_hours`, default `4.0`):** Minimum interval between routine nudges (set to `0.0` for no cooldown).
+- **Modulation & Reference (`hp_modulation_type`, `hp_target_temp_ref`, `hp_water_temp_margin_k`):**
+  - `hp_modulation_type`: `fixed_speed` (blocks mid-cycle upward moves, supports the Cycle Shaper) or `inverter` (disables the Cycle Shaper and allows continuous mid-cycle upward/downward tracking).
+  - `hp_target_temp_ref`: `return` (default) or `flow` (adds live `flow_in - flow_out` or `4.0 K` fallback), plus `hp_water_temp_margin_k` (default `+0.5 K` headroom above the raw estimate).
 - **Bounded Offsets:**
-  - `luxtronik_suppress_offset_k` (default `-0.5 K`): Applied during mild weather / overheat suppression when rooms are coasting warm (and in 0-AOZ systems whenever no controlled or uncontrolled zone demands heat, including pure `min_safe_flow_hold`).
-  - `luxtronik_boost_offset_k` (default `+0.5 K`): Applied for daytime PV pre-charging, legacy underheat fallback, and—when `always_on_weight == 0` with `hp_target_temp_entity` linked—bounded bidirectional curve tracking of `required_return_temp_c` (since there are no unvalved AOZ rooms at risk of overheating; AOZ systems remain suppress-only on `required_return_temp_c`).
+  - `hp_suppress_offset_k` (default `-0.5 K`, configurable down to `-5.0 K`): Applied during mild weather / overheat suppression when rooms are coasting warm, and in 0-AOZ systems when no controlled or uncontrolled zone demands heat (including proportional overshoot suppression when `min_safe_flow_hold` pins zones open).
+  - `hp_boost_offset_k` (default `+0.5 K`, configurable up to `+5.0 K`): Applied for PV surplus pre-charging (decoupled from night-setback schedules), legacy underheat fallback, and—when `always_on_weight == 0` or `hp_modulation_type == "inverter"` with `hp_target_temp_entity` linked—bounded bidirectional tracking of `required_water_temp_c` (AOZ fixed-speed systems remain suppress-only on `required_water_temp_c`).
 
 ---
 
-## Brine-Drop Long-Cycle Curve Trim *(Optional, GSHP)*
+## Fixed-Speed Rolling-Fatigue Cycle Shaper *(Optional)*
 
-For ground-source heat pumps with a **Brine / Source Input Temperature** sensor (`brine_in_entity`), very long heating cycles can pull borehole brine temperatures down sharply, hurting COP and stressing the ground loop.
+For fixed-speed heat pumps (`hp_modulation_type == "fixed_speed"`), very long heating cycles or back-to-back runs hurt COP and can cause unnecessary overheating on mild days.
 
-When `brine_cycle_trim_enabled` is **ON**:
-1. Once a heating cycle has run for at least `brine_trim_min_minutes` (default `75 min`), and
-2. Brine inlet temperature has dropped by at least `brine_trim_drop_k` (default `2.2 K`) from the cycle start,
-3. The controller applies a bounded negative curve offset (`brine_trim_max_offset_k`, default `-2.0 K`) to encourage a graceful cycle end, and holds that trim for `brine_trim_hold_minutes` (default `60 min`) after compressor stop (persisted atomically across restarts).
+When `cycle_trim_enabled` is **ON**:
+1. **Rolling Compressor Fatigue (`cycle_fatigue_min`):** Accumulates `+1 min/min` while the compressor runs (both heating and DHW) and decays exponentially with `cycle_fatigue_half_life_minutes` (default `45 min`) while off, catching back-to-back cycles without relying on a brine sensor.
+2. **Soft Mild-Day Split (`cycle_soft_trim_minutes`, default `60 min`):** When `required_water_temp_c` is below the HP curve target (or open zones are coasting above setpoint), applies `cycle_soft_trim_offset_k` (default `-2.0 K`, never raising `cur_offset`) to split a long mild-day run into two cooler cycles.
+3. **Hard Fatigue Trim (`cycle_hard_trim_minutes`, default `75 min`):** Once rolling fatigue reaches the hard limit, applies `cycle_hard_trim_offset_k` (default `-3.0 K`) and holds for `cycle_trim_hold_minutes` (default `60 min`) after compressor stop (persisted atomically across restarts).
 
 ---
 
