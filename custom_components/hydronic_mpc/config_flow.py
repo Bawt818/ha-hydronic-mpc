@@ -443,9 +443,13 @@ class HydronicMPCOptionsFlow(OptionsFlow):
 
     def _merged_hub(self, draft: dict[str, Any]) -> dict[str, Any]:
         cur = dict(self.config_entry.data)
-        if isinstance(draft.get(CONF_HUB), dict):
-            cur.update(draft[CONF_HUB])
-        if not cur.get(CONF_HP_OFFSET_ENTITY) and cur.get(CONF_LEGACY_LUXTRONIK_CORRECTION_ENTITY):
+        draft_hub = draft.get(CONF_HUB)
+        if isinstance(draft_hub, dict):
+            cur.update(draft_hub)
+        explicit_offset = (
+            isinstance(draft_hub, dict) and CONF_HP_OFFSET_ENTITY in draft_hub
+        ) or (CONF_HP_OFFSET_ENTITY in self.config_entry.data)
+        if not explicit_offset and cur.get(CONF_LEGACY_LUXTRONIK_CORRECTION_ENTITY):
             cur[CONF_HP_OFFSET_ENTITY] = cur[CONF_LEGACY_LUXTRONIK_CORRECTION_ENTITY]
         return cur
 
@@ -1561,6 +1565,19 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                         has_cooling=has_cooling,
                     ),
                     errors={"base": "invalid_dhw_window"},
+                )
+            if (
+                int(t["cycle_soft_trim_minutes"]) > int(t["cycle_hard_trim_minutes"])
+                or float(t["cycle_hard_trim_offset_k"]) > float(t["cycle_soft_trim_offset_k"])
+            ):
+                return self.async_show_form(
+                    step_id="tuning",
+                    data_schema=self._tuning_schema(
+                        t,
+                        has_curve_ctrl=has_curve_ctrl,
+                        has_cooling=has_cooling,
+                    ),
+                    errors={"base": "invalid_cycle_trim"},
                 )
             draft[CONF_TUNING] = t
             return await self.async_step_init()

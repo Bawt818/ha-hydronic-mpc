@@ -218,20 +218,14 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
 
     def _hub_val(self, key: str, default: Any = None) -> Any:
         hub_opts = self.entry.options.get(CONF_HUB, {})
-        if isinstance(hub_opts, dict) and key in hub_opts and hub_opts[key] not in (None, ""):
+        if isinstance(hub_opts, dict) and key in hub_opts:
             return hub_opts[key]
-        if key in self.entry.data and self.entry.data[key] not in (None, ""):
+        if key in self.entry.data:
             return self.entry.data[key]
         if key == CONF_HP_OFFSET_ENTITY:
-            if (
-                isinstance(hub_opts, dict)
-                and CONF_LEGACY_LUXTRONIK_CORRECTION_ENTITY in hub_opts
-                and hub_opts[CONF_LEGACY_LUXTRONIK_CORRECTION_ENTITY] not in (None, "")
-            ):
+            if isinstance(hub_opts, dict) and CONF_LEGACY_LUXTRONIK_CORRECTION_ENTITY in hub_opts:
                 return hub_opts[CONF_LEGACY_LUXTRONIK_CORRECTION_ENTITY]
-            legacy_data = self.entry.data.get(CONF_LEGACY_LUXTRONIK_CORRECTION_ENTITY)
-            if legacy_data not in (None, ""):
-                return legacy_data
+            return self.entry.data.get(CONF_LEGACY_LUXTRONIK_CORRECTION_ENTITY, default)
         return default
 
     def _merged_section(self, key: str, default: Any) -> Any:
@@ -978,7 +972,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         t_out: float,
         cur_cloud: float | None,
         cur_cond: str | None,
-    ) -> tuple[TelemetrySnapshot, bool]:
+    ) -> TelemetrySnapshot:
         """Collect all HA sensor states into a TelemetrySnapshot and update cycle timers."""
         zone_temps = {z.id: self._read_float(z.temp_entity) for z in self.system_config.zones}
         zone_hums = {
@@ -1077,7 +1071,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             seconds_since_dhw_end=seconds_since_dhw_end,
             uncontrolled_valve_open=uncontrolled_valve_open,
         )
-        return telemetry, False
+        return telemetry
 
     def _compute_live_solar_gains(
         self,
@@ -1159,7 +1153,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             weather_ent, cloud_ent, t_out
         )
 
-        telemetry, brine_baseline_latched = self._build_telemetry_snapshot(
+        telemetry = self._build_telemetry_snapshot(
             now_utc, now_ts, t_out, cur_cloud, cur_cond
         )
         q_sol_now, effective_ghi_wm2, solar_override_entity, solar_override_wm2 = (
@@ -1204,7 +1198,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         await self._apply_decision(decision, telemetry, now_ts)
 
         self._tick_count += 1
-        if self._tick_count % 6 == 0 or brine_baseline_latched:
+        if self._tick_count % 6 == 0:
             await self.async_save_storage()
 
         recent_writes = [

@@ -314,6 +314,14 @@ class TuningConfig:
         kwargs["cycle_fatigue_half_life_minutes"] = max(
             5, int(kwargs["cycle_fatigue_half_life_minutes"])
         )
+        kwargs["cycle_soft_trim_minutes"] = min(
+            int(kwargs["cycle_soft_trim_minutes"]),
+            int(kwargs["cycle_hard_trim_minutes"]),
+        )
+        kwargs["cycle_hard_trim_offset_k"] = min(
+            float(kwargs["cycle_hard_trim_offset_k"]),
+            float(kwargs["cycle_soft_trim_offset_k"]),
+        )
         return cls(**kwargs)
 
 

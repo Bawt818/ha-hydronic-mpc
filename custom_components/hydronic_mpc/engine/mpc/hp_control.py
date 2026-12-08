@@ -387,8 +387,9 @@ def _evaluate_cycle_trim(
             held = cycle_trim_offset_k if cycle_trim_offset_k is not None else soft_k
             if hard_triggered:
                 held = min(held, hard_k)
+            held = min(held, cur_offset)
             reason = "cycle_fatigue_trim" if held <= hard_k + 0.05 else "cycle_split_mild"
-            write_k = held if (budget_ok and abs(held - cur_offset) >= 0.4) else None
+            write_k = held if (budget_ok and (cur_offset - held) >= 0.4) else None
             return (
                 HpControlResult(
                     recommended_offset_k=write_k,
@@ -402,11 +403,11 @@ def _evaluate_cycle_trim(
             )
 
         if hard_triggered or soft_triggered:
-            trim_k = hard_k if hard_triggered else soft_k
+            trim_k = min(hard_k if hard_triggered else soft_k, cur_offset)
             reason = "cycle_fatigue_trim" if hard_triggered else "cycle_split_mild"
             enter_ok = can_enter_offset if abs(cur_offset) < 0.25 else budget_ok
             if enter_ok:
-                write_k = trim_k if abs(trim_k - cur_offset) >= 0.4 else None
+                write_k = trim_k if (cur_offset - trim_k) >= 0.4 else None
                 return (
                     HpControlResult(
                         recommended_offset_k=write_k,

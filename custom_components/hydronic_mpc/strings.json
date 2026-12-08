@@ -153,6 +153,7 @@
   "options": {
     "error": {
       "invalid_dhw_window": "Post-DHW start delay must be strictly less than window end time.",
+      "invalid_cycle_trim": "Soft trim trigger must be <= hard trim trigger, and hard trim offset must be <= soft trim offset.",
       "invalid_azimuth_range": "Unobstructed azimuth min must be strictly less than azimuth max.",
       "same_coupling_zones": "Zone A and Zone B must be different rooms.",
       "missing_state_entities": "Select at least one switch, binary sensor, or climate entity that indicates when this zone is open."
