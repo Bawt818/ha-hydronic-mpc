@@ -47,6 +47,45 @@ def zone_window_u_wk(
     return zone_window_u_pair(windows, zone_id, shutter_closures)[1]
 
 
+def _envelope_radiant_coeffs(
+    u_out_eff_wk: float,
+    c_slab_mj_k: float,
+    window_eff_u_wk: float = 0.0,
+    coeff: float = 1.0,
+    window_base_u_wk: float | None = None,
+) -> tuple[float, float]:
+    """Return (env_win_coeff, env_wall_coeff) in °C/K for the envelope radiant shift."""
+    if not (
+        math.isfinite(u_out_eff_wk)
+        and math.isfinite(c_slab_mj_k)
+        and math.isfinite(window_eff_u_wk)
+        and math.isfinite(coeff)
+        and (window_base_u_wk is None or math.isfinite(window_base_u_wk))
+        and coeff > 0.0
+        and u_out_eff_wk > 0.0
+    ):
+        return (0.0, 0.0)
+    area_m2 = max(6.0, float(c_slab_mj_k) / 0.42)
+    a_tot = 2.0 * area_m2 + 4.0 * math.sqrt(area_m2) * 2.7
+    u_surf_total = 0.75 * float(u_out_eff_wk)
+    raw_base = (
+        max(0.0, float(window_eff_u_wk))
+        if window_base_u_wk is None
+        else max(0.0, float(window_base_u_wk))
+    )
+    u_win_base = min(0.80 * u_surf_total, raw_base)
+    u_wall = max(0.0, u_surf_total - u_win_base)
+    if raw_base > 0.0:
+        shutter_ratio = clamp(max(0.0, float(window_eff_u_wk)) / raw_base, 0.0, 1.0)
+        u_win_eff = u_win_base * shutter_ratio
+    else:
+        u_win_eff = 0.0
+    scale = -0.50 * float(coeff) / (7.7 * a_tot)
+    if not math.isfinite(scale):
+        return (0.0, 0.0)
+    return (scale * u_win_eff, scale * u_wall)
+
+
 def envelope_radiant_offset_c(
     t_air: float,
     t_out_win: float,
@@ -68,37 +107,18 @@ def envelope_radiant_offset_c(
         Q_env = U_win_eff * (T_air - T_out_win) + U_wall * (T_air - T_out_wall)
         dT_op = -0.50 * coeff * Q_env / (7.7 * A_tot)
     """
-    if not (
-        math.isfinite(t_air)
-        and math.isfinite(t_out_win)
-        and math.isfinite(t_out_wall)
-        and math.isfinite(u_out_eff_wk)
-        and math.isfinite(c_slab_mj_k)
-        and math.isfinite(window_eff_u_wk)
-        and math.isfinite(coeff)
-    ):
+    if not (math.isfinite(t_air) and math.isfinite(t_out_win) and math.isfinite(t_out_wall)):
         return 0.0
-    if window_base_u_wk is not None and not math.isfinite(window_base_u_wk):
-        return 0.0
-    if coeff <= 0.0 or u_out_eff_wk <= 0.0:
-        return 0.0
-    area_m2 = max(6.0, float(c_slab_mj_k) / 0.42)
-    a_tot = 2.0 * area_m2 + 4.0 * math.sqrt(area_m2) * 2.7
-    u_surf_total = 0.75 * float(u_out_eff_wk)
-    raw_base = (
-        max(0.0, float(window_eff_u_wk))
-        if window_base_u_wk is None
-        else max(0.0, float(window_base_u_wk))
+    env_win_coeff, env_wall_coeff = _envelope_radiant_coeffs(
+        u_out_eff_wk,
+        c_slab_mj_k,
+        window_eff_u_wk=window_eff_u_wk,
+        coeff=coeff,
+        window_base_u_wk=window_base_u_wk,
     )
-    u_win_base = min(0.80 * u_surf_total, raw_base)
-    u_wall = max(0.0, u_surf_total - u_win_base)
-    if raw_base > 0.0:
-        shutter_ratio = clamp(max(0.0, float(window_eff_u_wk)) / raw_base, 0.0, 1.0)
-        u_win_eff = u_win_base * shutter_ratio
-    else:
-        u_win_eff = 0.0
-    q_env = u_win_eff * (t_air - t_out_win) + u_wall * (t_air - t_out_wall)
-    raw_shift = -0.50 * float(coeff) * (q_env / (7.7 * a_tot))
+    if env_win_coeff == 0.0 and env_wall_coeff == 0.0:
+        return 0.0
+    raw_shift = env_win_coeff * (t_air - t_out_win) + env_wall_coeff * (t_air - t_out_wall)
     if not math.isfinite(raw_shift):
         return 0.0
     return clamp(raw_shift, -1.0, 0.5)
@@ -176,36 +196,13 @@ def prepare_operative_temp_coeffs(
         if (rh_pct is not None and math.isfinite(rh_pct))
         else 0.0
     )
-    env_win_coeff = 0.0
-    env_wall_coeff = 0.0
-    if (
-        math.isfinite(u_out_eff_wk)
-        and math.isfinite(c_slab_mj_k)
-        and math.isfinite(window_eff_u_wk)
-        and math.isfinite(coeff)
-        and (window_base_u_wk is None or math.isfinite(window_base_u_wk))
-        and coeff > 0.0
-        and u_out_eff_wk > 0.0
-    ):
-        area_m2 = max(6.0, float(c_slab_mj_k) / 0.42)
-        a_tot = 2.0 * area_m2 + 4.0 * math.sqrt(area_m2) * 2.7
-        u_surf_total = 0.75 * float(u_out_eff_wk)
-        raw_base = (
-            max(0.0, float(window_eff_u_wk))
-            if window_base_u_wk is None
-            else max(0.0, float(window_base_u_wk))
-        )
-        u_win_base = min(0.80 * u_surf_total, raw_base)
-        u_wall = max(0.0, u_surf_total - u_win_base)
-        if raw_base > 0.0:
-            shutter_ratio = clamp(max(0.0, float(window_eff_u_wk)) / raw_base, 0.0, 1.0)
-            u_win_eff = u_win_base * shutter_ratio
-        else:
-            u_win_eff = 0.0
-        scale = -0.50 * float(coeff) / (7.7 * a_tot)
-        if math.isfinite(scale):
-            env_win_coeff = scale * u_win_eff
-            env_wall_coeff = scale * u_wall
+    env_win_coeff, env_wall_coeff = _envelope_radiant_coeffs(
+        u_out_eff_wk,
+        c_slab_mj_k,
+        window_eff_u_wk=window_eff_u_wk,
+        coeff=coeff,
+        window_base_u_wk=window_base_u_wk,
+    )
     return OperativeTempCoeffs(
         alpha=alpha,
         one_minus_alpha=1.0 - alpha,

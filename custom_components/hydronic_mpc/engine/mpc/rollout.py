@@ -35,7 +35,12 @@ def compute_future_valves(
     t_wall_pre: float,
     pre_ops: list[float] | None = None,
 ) -> list[bool]:
-    """Determine valve vector u_k for rollout step k (committed for k < commit_steps, closed-loop after)."""
+    """Determine valve vector u_k for rollout step k (committed for k < commit_steps, closed-loop after).
+
+    If ``pre_ops`` is supplied, it must contain valid operative temperatures for every
+    heat-eligible zone (non-heat entries may be placeholder 0.0 because ``cand[i]`` and
+    ``ctx.eligible[i]`` are only True for heat zones).
+    """
     if k < ctx.commit_steps:
         return cand
 
@@ -531,6 +536,9 @@ def evaluate_candidates(
             in_guard = schedule_enabled and k < guard_cutoff
             eco_hold_k = is_eco_hold_h[k] if use_zone_sched else None
             is_night_k = (not use_zone_sched) and (phase_h[k] == "night")
+            # Non-heat entries stay 0.0; safe because cand[i] and ctx.eligible[i]
+            # are only True for heat zones (is_heat[i]), so compute_future_valves
+            # never reads pre_ops[i] for non-heat zones.
             step_ops = [0.0] * n
 
             for i in range(n):
