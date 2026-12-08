@@ -15,10 +15,10 @@ Fixed-speed heat pumps connected directly to UFH manifolds (or via a series retu
 | `always_on_weight` | `6.0` | Total hydraulic weight of unvalved, always-open loops (bathrooms, hallways, towel warmers). Set to `0.0` only if your system has no always-open loops. |
 | `min_safe_flow_weight` | `0.0` | **Hard physical safety floor** on guaranteed total open flow (`always_on_weight + open_controlled_weight`). Uncontrolled zones are intentionally excluded for safety. Leave at `0.0` when always-open loops or a parallel buffer already guarantee safe flow. |
 | `min_safe_flow_mode` | `always` | Enforcement policy when `min_safe_flow_weight > always_on_weight`: `always` maintains guaranteed flow `>= min_safe_flow_weight` even while idle (for direct-to-manifold HPs with autonomous pump kicks); `when_active` allows all valves closed while idle and enforces the floor whenever any controlled valve opens or the HP is running. |
-| `min_active_flow_weight` | `4.5` | **Soft small-zone batching threshold** on active non-AOZ flow (`open_controlled_weight + open_uncontrolled_weight`). Discourages a single small room (e.g., weight `1.0`) from calling for heat alone on minor dips; instead, the MPC pairs it with a `flow_buddy`, piggybacks on an open uncontrolled zone, or waits (`min_flow_blocked`) until it falls significantly below setpoint. |
+| `min_active_flow_weight` | `2.5` | **Soft small-zone batching threshold** on active non-AOZ flow (`open_controlled_weight + open_uncontrolled_weight`). Discourages a single small room (e.g., weight `1.0`) from calling for heat alone on minor dips; instead, the MPC pairs it with a `flow_buddy`, piggybacks on an open uncontrolled zone, or waits (`min_flow_blocked`) until it falls significantly below setpoint. |
 | `min_dwell_minutes` | `25` | Minimum time a valve must stay open or closed after switching (persisted across HA restarts), preventing relay chatter and slow thermal-actuator thrashing. |
-| `mid_cycle_close_penalty` | `0.25` | Discourages closing a valve while a heating cycle is actively running (released automatically if the room reaches its upper deadband / overheat ceiling). |
-| `mid_cycle_open_penalty` | `0.30` | Discourages opening new valves into an already-mature heating cycle unless needed. |
+| `mid_cycle_close_penalty` | `0.0` | Discourages closing a valve while a heating cycle is actively running (released automatically if the room reaches its upper deadband / overheat ceiling). |
+| `mid_cycle_open_penalty` | `0.5` | Discourages opening new valves into an already-mature heating cycle unless needed. |
 | `cold_keep_open_bonus` | `0.22` | Gentle incentive to keep valves open in cold/cloudy weather (`T_out < 8 °C`, low solar) so the heat pump runs long, steady cycles. |
 
 > [!CAUTION]
@@ -40,13 +40,13 @@ If you configure a writable `number.*` entity under **Hub & Heat Pump Entities �
 
 ### Guardrails & Modes
 
-- **Daily Write Budget (`hp_max_writes_per_day`, default `4`):** Hard cap on writes per rolling 24-hour window (tracked by `sensor.<hub>_heat_pump_curve_writes_last_24h`), protecting heat-pump EEPROM/flash longevity. Set to `0` for unlimited writes on RAM-safe Modbus/OpenTherm controllers.
+- **Daily Write Budget (`hp_max_writes_per_day`, default `6`) & Cooldown (`hp_write_cooldown_hours`, default `3.0 h`):** Conservative defaults to protect older heat-pump controllers with limited EEPROM write endurance. Tracked by `sensor.<hub>_heat_pump_curve_writes_last_24h`. On modern controllers — such as **Luxtronik V3.xx** or other Linux/ARM-based controllers using NAND/NOR flash with a wear-leveled filesystem, or RAM-safe Modbus/OpenTherm interfaces — you can safely raise this to **`24` writes/day** and **`1.0 h`** cooldown, or set `hp_max_writes_per_day` to **`0` (unlimited/disabled)**.
 - **Write Cooldown (`hp_write_cooldown_hours`, default `4.0`):** Minimum interval between routine nudges (set to `0.0` for no cooldown).
 - **Modulation & Reference (`hp_modulation_type`, `hp_target_temp_ref`, `hp_water_temp_margin_k`):**
   - `hp_modulation_type`: `fixed_speed` (blocks mid-cycle upward moves, supports the Cycle Shaper) or `inverter` (disables the Cycle Shaper and allows continuous mid-cycle upward/downward tracking).
   - `hp_target_temp_ref`: `return` (default) or `flow` (adds live `flow_in - flow_out` or `4.0 K` fallback), plus `hp_water_temp_margin_k` (default `0.0 K`, range `-3.0` to `+3.0 K` calibration offset above/below the raw estimate).
 - **Bounded Offsets:**
-  - `hp_suppress_offset_k` (default `-0.5 K`, configurable down to `-5.0 K`): Applied during mild weather / overheat suppression when rooms are coasting warm, and in 0-AOZ systems when no controlled or uncontrolled zone demands heat (including proportional overshoot suppression when `min_safe_flow_hold` pins zones open).
+  - `hp_suppress_offset_k` (default `-2.0 K`, configurable down to `-5.0 K`): Applied during mild weather / overheat suppression when rooms are coasting warm, and in 0-AOZ systems when no controlled or uncontrolled zone demands heat (including proportional overshoot suppression when `min_safe_flow_hold` pins zones open).
   - `hp_boost_offset_k` (default `+0.5 K`, configurable up to `+5.0 K`): Applied for PV surplus pre-charging (decoupled from night-setback schedules), legacy underheat fallback, and—when `always_on_weight == 0` or `hp_modulation_type == "inverter"` with `hp_target_temp_entity` linked—bounded bidirectional tracking of `required_water_temp_c` (AOZ fixed-speed systems remain suppress-only on `required_water_temp_c`).
 
 ---
@@ -96,10 +96,10 @@ All weights under **Optimizer & Safety Tuning → Expert / Cost Weights** are di
 | Parameter | Default | Effect of Increasing |
 | :--- | :---: | :--- |
 | `cold_keep_open_bonus` | `0.22` | Stronger preference to keep valves open during cold, cloudy weather. |
-| `min_flow_penalty` | `0.20` | Stronger reluctance to operate below `min_active_flow_weight`. |
-| `switch_penalty` | `0.02` | Slightly more hysteresis against flipping valves back and forth. |
-| `mid_cycle_close_penalty` | `0.25` | Stronger resistance to closing valves mid-cycle before upper deadband. |
-| `mid_cycle_open_penalty` | `0.30` | Stronger resistance to opening additional valves mid-cycle. |
+| `min_flow_penalty` | `0.02` | Stronger reluctance to operate below `min_active_flow_weight`. |
+| `switch_penalty` | `0.015` | Slightly more hysteresis against flipping valves back and forth. |
+| `mid_cycle_close_penalty` | `0.0` | Stronger resistance to closing valves mid-cycle before upper deadband. |
+| `mid_cycle_open_penalty` | `0.5` | Stronger resistance to opening additional valves mid-cycle. |
 | `envelope_radiant_coeff` | `1.0` | `1.0` = physical cold exterior wall & window radiant chill in operative temperature; `0.0` = disables the radiant chill offset. |
 
 ---

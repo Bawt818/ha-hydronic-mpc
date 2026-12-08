@@ -184,13 +184,13 @@ See [Scheduling & PV Pre-Charging](scheduling-and-pv.md) for full behavioral det
 | **Core Hydraulics** | Nominal Heat Pump Output (W) | `nominal_hp_power_w` | `10500.0` |
 | **Core Hydraulics** | Hard Minimum Safe Flow Weight | `min_safe_flow_weight` | `0.0` |
 | **Core Hydraulics** | Minimum Safe Flow Enforcement Mode | `min_safe_flow_mode` | `always` |
-| **Core Hydraulics** | Soft Minimum Active Flow Weight (Small-Zone Batching) | `min_active_flow_weight` | `4.5` |
+| **Core Hydraulics** | Soft Minimum Active Flow Weight (Small-Zone Batching) | `min_active_flow_weight` | `2.5` |
 | **Core Hydraulics** | Minimum Valve Dwell Time (minutes) | `min_dwell_minutes` | `25` |
 | **HP Curve Control** | Heat Pump Modulation Type | `hp_modulation_type` | `fixed_speed` |
 | **HP Curve Control** | Target Water Temperature Reference | `hp_target_temp_ref` | `return` |
-| **HP Curve Control** | Max Curve Writes per 24h (0 = unlimited) | `hp_max_writes_per_day` | `4` |
-| **HP Curve Control** | Curve Write Cooldown (hours, 0 = none) | `hp_write_cooldown_hours` | `4.0` |
-| **HP Curve Control** | Overheat Suppress Offset (K) | `hp_suppress_offset_k` | `-0.5` |
+| **HP Curve Control** | Max Curve Writes per 24h (0 = unlimited) | `hp_max_writes_per_day` | `6` |
+| **HP Curve Control** | Curve Write Cooldown (hours, 0 = none) | `hp_write_cooldown_hours` | `3.0` |
+| **HP Curve Control** | Overheat Suppress Offset (K) | `hp_suppress_offset_k` | `-2.0` |
 | **HP Curve Control** | Underheat / PV Boost Offset (K) | `hp_boost_offset_k` | `0.5` |
 | **HP Curve Control** | Required Water Temp Calibration Offset (K) | `hp_water_temp_margin_k` | `0.0` |
 | **Fixed-Speed Cycle Shaper** | Enable Rolling-Fatigue Cycle Shaper | `cycle_trim_enabled` | `false` |
@@ -200,17 +200,17 @@ See [Scheduling & PV Pre-Charging](scheduling-and-pv.md) for full behavioral det
 | **Fixed-Speed Cycle Shaper** | Hard Fatigue Trim Trigger (minutes) | `cycle_hard_trim_minutes` | `75` |
 | **Fixed-Speed Cycle Shaper** | Hard Fatigue Trim Offset (K) | `cycle_hard_trim_offset_k` | `-3.0` |
 | **Fixed-Speed Cycle Shaper** | Post-Stop Hold Duration (minutes) | `cycle_trim_hold_minutes` | `60` |
-| **Post-DHW Alignment** | Enable Post-DHW Alignment Bonus | `post_dhw_bonus_enabled` | `false` |
+| **Post-DHW Alignment** | Enable Post-DHW Alignment Bonus | `post_dhw_bonus_enabled` | `true` |
 | **Post-DHW Alignment** | Alignment Window Start Delay (minutes) | `post_dhw_delay_minutes` | `10` |
 | **Post-DHW Alignment** | Alignment Window End (minutes) | `post_dhw_window_end_minutes` | `40` |
 | **Post-DHW Alignment** | Alignment Bonus Weight | `post_dhw_bonus` | `0.06` |
 | **Cooling Safety** | Enable Emergency Dew-Point Valve Shutoff | `dew_point_guard_enabled` | `false` |
 | **Cooling Safety** | Cooling Dew-Point Safety Margin (°C) | `dew_point_margin_c` | `1.5` |
 | **Expert Weights** | Cold/Cloudy Keep-Open Bonus | `cold_keep_open_bonus` | `0.22` |
-| **Expert Weights** | Minimum Active Flow Penalty | `min_flow_penalty` | `0.20` |
-| **Expert Weights** | Valve Switch Penalty | `switch_penalty` | `0.02` |
-| **Expert Weights** | Mid-Cycle Valve Close Penalty | `mid_cycle_close_penalty` | `0.25` |
-| **Expert Weights** | Mid-Cycle Valve Open Penalty | `mid_cycle_open_penalty` | `0.30` |
+| **Expert Weights** | Minimum Active Flow Penalty | `min_flow_penalty` | `0.02` |
+| **Expert Weights** | Valve Switch Penalty | `switch_penalty` | `0.015` |
+| **Expert Weights** | Mid-Cycle Valve Close Penalty | `mid_cycle_close_penalty` | `0.0` |
+| **Expert Weights** | Mid-Cycle Valve Open Penalty | `mid_cycle_open_penalty` | `0.5` |
 | **Expert Weights** | Cold Wall/Window Radiant Factor | `envelope_radiant_coeff` | `1.0` |
 
 See [Tuning, Advanced Features & Troubleshooting](tuning-and-advanced.md) for what each parameter does and when to adjust it.

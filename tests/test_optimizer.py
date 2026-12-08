@@ -253,12 +253,12 @@ def test_luxtronik_nudge_budget_enforced():
     )
     assert dec_cd.recommended_hp_offset_k is None
 
-    # No recent writes -> emits -0.5 K default pre-suppression
+    # No recent writes -> emits -2.0 K default pre-suppression
     dec_ok = opt.decide(
         cfg, obs, tel, [], {"living": False, "office": False, "pola": False}, {}, now_ts,
         season_mode="heating", hp_write_history=[]
     )
-    assert dec_ok.recommended_hp_offset_k == -0.5
+    assert dec_ok.recommended_hp_offset_k == -2.0
 
 
 def test_min_flow_avoids_solo_small_zone():
@@ -303,8 +303,8 @@ def test_min_flow_avoids_solo_small_zone():
 
 def test_min_flow_does_not_starve_genuinely_cold_solo_zone():
     cfg = _build_test_cfg()
-    assert abs(cfg.tuning.min_flow_penalty - 0.20) < 1e-9
-    assert abs(cfg.tuning.switch_penalty - 0.02) < 1e-9
+    assert abs(cfg.tuning.min_flow_penalty - 0.02) < 1e-9
+    assert abs(cfg.tuning.switch_penalty - 0.015) < 1e-9
     obs = CoupledThermalObserver(cfg, {"living": 23.2, "office": 20.7, "pola": 22.7})
     obs.t_slab = [23.4, 20.7, 22.9]
     opt = HydronicMPCOptimizer()
@@ -988,7 +988,10 @@ def test_pv_grid_export_compensation_when_compressor_on():
 
 def test_luxtronik_configurable_offsets_and_pv_boost():
     cfg = _build_schedule_cfg()
-    assert cfg.tuning.hp_suppress_offset_k == -0.5
+    cfg.tuning.min_active_flow_weight = 4.5
+    cfg.tuning.min_flow_penalty = 0.20
+    cfg.tuning.mid_cycle_close_penalty = 0.25
+    assert cfg.tuning.hp_suppress_offset_k == -2.0
     assert cfg.tuning.hp_boost_offset_k == 0.5
     opt = HydronicMPCOptimizer()
     t0 = datetime(2026, 11, 21, 9, 30, tzinfo=timezone.utc)
@@ -1275,7 +1278,7 @@ def test_luxtronik_return_temp_tracking_and_no_oscillation():
         season_mode="heating",
     )
     assert dec1.recommended_valves["living"] is True
-    assert dec1.recommended_hp_offset_k == -0.5
+    assert dec1.recommended_hp_offset_k == -2.0
 
     # Tick 2 (after cooldown): Luxtronik now reflects offset=-0.5 so hp_target_temp=27.0
     # base_curve_temp remains 27.5 -> should hold -0.5 and NOT oscillate back to 0.0
@@ -1292,8 +1295,8 @@ def test_luxtronik_return_temp_tracking_and_no_oscillation():
         flow_in_temp=24.0,
         flow_out_temp=23.5,
         outdoor_temp=8.0,
-        hp_offset_k=-0.5,
-        hp_target_temp=27.0,
+        hp_offset_k=-2.0,
+        hp_target_temp=25.5,
     )
     dec2 = opt.decide(
         cfg,
@@ -3149,6 +3152,7 @@ def test_cold_keep_open_skips_warm_closed_zone_and_evening_co_opens_small_zone()
 
 def test_zone_decision_reasons_and_coast_6h_peak():
     cfg = _build_test_cfg()
+    cfg.tuning.min_flow_penalty = 0.20
     opt = HydronicMPCOptimizer()
     t_ev = datetime(2026, 11, 25, 18, 0, tzinfo=timezone.utc)
     fc_mild = [ForecastStep(t_ev + timedelta(hours=h), 10.0, 90.0, "cloudy") for h in range(1, 9)]
