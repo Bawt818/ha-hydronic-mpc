@@ -892,7 +892,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
             sys_cfg = build_system_config_from_dict(self.hass, draft, merged_hub)
             cal_opts = CalibrationOptions(
                 fit_hydraulic_weights=bool(user_input.get("fit_hydraulic_weights", True)),
-                fit_thermal_mass=bool(user_input.get("fit_thermal_mass", True)),
+                fit_thermal_mass=bool(user_input.get("fit_thermal_mass", False)),
                 fit_couplings=bool(user_input.get("fit_couplings", True)),
                 fit_pass_through=bool(user_input.get("fit_pass_through", True)),
                 fit_solar=bool(user_input.get("fit_solar", True)),

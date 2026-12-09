@@ -956,51 +956,80 @@ def format_calibration_summary_markdown(result: CalibrationResult) -> str:
     if d.warnings:
         lines.append("**Warnings:**\n" + "\n".join(f"- {w}" for w in d.warnings))
 
-    z_lines: list[str] = []
-    pt_lines: list[str] = []
-    for zd in result.param_diffs.get("zones", []):
+    zones_diffs = result.param_diffs.get("zones", [])
+    z_rows: list[str] = []
+    tm_rows: list[str] = []
+    pt_rows: list[str] = []
+    for zd in zones_diffs:
         w0, w1 = zd["hydraulic_weight"]
         u0, u1 = zd["u_out_wk"]
         b0, b1 = zd["base_gain_w"]
-        extra_parts: list[str] = []
         if "solar_mult" in zd:
             s0, s1 = zd["solar_mult"]
-            extra_parts.append(f"solar_mult `{s0}->{s1}`")
+            sol_cell = f"×{s0} → {s1}"
         elif "fallback_solar_area_m2" in zd:
             a0, a1 = zd["fallback_solar_area_m2"]
-            extra_parts.append(f"solar_area `{a0}->{a1} m²`")
+            sol_cell = f"{a0} → {a1} m²"
+        else:
+            sol_cell = "—"
+        z_rows.append(
+            f"| **{zd['name']}** | {w0} → {w1} | {u0} → {u1} | {b0} → {b1} | {sol_cell} |"
+        )
         cs = zd.get("c_slab_mj_k")
         ca = zd.get("c_air_mj_k")
         gsa = zd.get("g_sa_wk")
         if cs and ca and gsa and (cs[0] != cs[1] or ca[0] != ca[1] or gsa[0] != gsa[1]):
-            extra_parts.append(
-                f"C_slab `{cs[0]}->{cs[1]}`, C_air `{ca[0]}->{ca[1]}`, G_sa `{gsa[0]}->{gsa[1]}`"
+            tm_rows.append(
+                f"| **{zd['name']}** | {cs[0]} → {cs[1]} | {ca[0]} → {ca[1]} | {gsa[0]} → {gsa[1]} |"
             )
-        extra = (", " + ", ".join(extra_parts)) if extra_parts else ""
-        z_lines.append(
-            f"- **{zd['name']}**: w `{w0}->{w1}`, U_out `{u0}->{u1} W/K`, base `{b0}->{b1} W`{extra}"
-        )
         for pt in zd.get("pass_through_links") or []:
-            pt_lines.append(
-                f"- **{zd['name']}** (from `{pt['source']}`): `{pt['before']}->{pt['after']}`"
+            pt_rows.append(
+                f"| **{zd['name']}** | `{pt['source']}` | {pt['before']} → {pt['after']} |"
             )
-    if z_lines:
-        lines.append("**Zones:**\n" + "\n".join(z_lines))
-    if pt_lines:
-        lines.append("**Pass-Through Links:**\n" + "\n".join(pt_lines))
+    if z_rows:
+        lines.append(
+            "**Zones:**\n"
+            "| Zone | w | U_out (W/K) | Base (W) | Solar |\n"
+            "| :--- | :---: | :---: | :---: | :---: |\n"
+            + "\n".join(z_rows)
+        )
+    if tm_rows:
+        lines.append(
+            "**Thermal Mass:**\n"
+            "| Zone | C_slab (MJ/K) | C_air (MJ/K) | G_sa (W/K) |\n"
+            "| :--- | :---: | :---: | :---: |\n"
+            + "\n".join(tm_rows)
+        )
+    if pt_rows:
+        lines.append(
+            "**Pass-Through Links:**\n"
+            "| Zone | Source | Weight |\n"
+            "| :--- | :--- | :---: |\n"
+            + "\n".join(pt_rows)
+        )
 
-    u_lines = [
-        f"- **{ud['name']}**: w `{ud['hydraulic_weight'][0]}->{ud['hydraulic_weight'][1]}`"
+    u_rows = [
+        f"| **{ud['name']}** | {ud['hydraulic_weight'][0]} → {ud['hydraulic_weight'][1]} |"
         for ud in result.param_diffs.get("uncontrolled_zones", [])
     ]
-    if u_lines:
-        lines.append("**Uncontrolled Zones:**\n" + "\n".join(u_lines))
+    if u_rows:
+        lines.append(
+            "**Uncontrolled Zones:**\n"
+            "| Zone | w |\n"
+            "| :--- | :---: |\n"
+            + "\n".join(u_rows)
+        )
 
-    c_lines = [
-        f"- **{cd['zone_a']} <-> {cd['zone_b']}**: `{cd['conductance_wk'][0]}->{cd['conductance_wk'][1]} W/K`"
+    c_rows = [
+        f"| **{cd['zone_a']} ↔ {cd['zone_b']}** | {cd['conductance_wk'][0]} → {cd['conductance_wk'][1]} |"
         for cd in result.param_diffs.get("couplings", [])
     ]
-    if c_lines:
-        lines.append("**Couplings:**\n" + "\n".join(c_lines))
+    if c_rows:
+        lines.append(
+            "**Couplings:**\n"
+            "| Zones | Conductance (W/K) |\n"
+            "| :--- | :---: |\n"
+            + "\n".join(c_rows)
+        )
 
     return "\n\n".join(lines)

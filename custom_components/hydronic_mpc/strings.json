@@ -757,7 +757,7 @@
         },
         "data_description": {
           "fit_hydraulic_weights": "Uncheck if you entered measured manifold rotameter flow rates (L/min) and want to keep them fixed.",
-          "fit_thermal_mass": "Fits tightly regularized C_slab, C_air, and G_sa around your floor-area priors.",
+          "fit_thermal_mass": "Fine-tune C_slab, C_air, and G_sa within ±25% of floor-area priors (off by default to keep hydraulic weights and U_out well-identified).",
           "fit_solar": "Fits solar_mult for zones with Windows, or a fallback GHI solar aperture for zones without Windows.",
           "exclude_high_watt_gains": "Discards history while fixed-wattage step gains >= 1500 W (such as a fireplace or wood stove) are active plus a 6-hour cooldown so residual wall/chimney heat does not skew UFH or coupling estimates."
         }

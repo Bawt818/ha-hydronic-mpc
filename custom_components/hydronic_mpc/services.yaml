@@ -26,9 +26,9 @@ calibrate_model:
       selector:
         boolean:
     fit_thermal_mass:
-      name: Fit Slab & Air Thermal Mass
-      description: Fit tightly regularized C_slab, C_air, and G_sa around floor-area priors.
-      default: true
+      name: Fit Slab & Air Thermal Mass (Advanced)
+      description: Optional fine-tuning (±25%) of C_slab, C_air, and G_sa around floor-area priors; off by default to avoid scale degeneracy with hydraulic weights.
+      default: false
       selector:
         boolean:
     fit_couplings:

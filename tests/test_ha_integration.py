@@ -3476,10 +3476,11 @@ def test_calibration_excludes_high_watt_step_gain_cooldown_and_renders_full_summ
             },
         )
         md = cal_mod.format_calibration_summary_markdown(res)
-        assert "C_slab `5.0->5.4`" in md
-        assert "C_air `1.0->1.1`" in md
-        assert "G_sa `120.0->128.0`" in md
+        assert "| Zone | w | U_out (W/K) | Base (W) | Solar |" in md
+        assert "**Thermal Mass:**" in md
+        assert "| **Bedroom** | 5.0 → 5.4 | 1.0 → 1.1 | 120.0 → 128.0 |" in md
         assert "**Pass-Through Links:**" in md
+        assert "| **Bedroom** | `__aoz__` | 0.3 → 0.42 |" in md
         assert "**Uncontrolled Zones:**" in md
 
     asyncio.run(_run())

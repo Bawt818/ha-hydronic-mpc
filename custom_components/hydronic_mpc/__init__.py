@@ -46,7 +46,7 @@ def _build_calibrate_schema() -> Any:
             vol.Optional("entry_id"): str,
             vol.Optional("days", default=10): days_validator,
             vol.Optional("fit_hydraulic_weights", default=True): bool,
-            vol.Optional("fit_thermal_mass", default=True): bool,
+            vol.Optional("fit_thermal_mass", default=False): bool,
             vol.Optional("fit_couplings", default=True): bool,
             vol.Optional("fit_pass_through", default=True): bool,
             vol.Optional("fit_solar", default=True): bool,
@@ -95,7 +95,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
 
         opts = CalibrationOptions(
             fit_hydraulic_weights=bool(data.get("fit_hydraulic_weights", True)),
-            fit_thermal_mass=bool(data.get("fit_thermal_mass", True)),
+            fit_thermal_mass=bool(data.get("fit_thermal_mass", False)),
             fit_couplings=bool(data.get("fit_couplings", True)),
             fit_pass_through=bool(data.get("fit_pass_through", True)),
             fit_solar=bool(data.get("fit_solar", True)),

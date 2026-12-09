@@ -892,7 +892,7 @@ def calibration_settings_schema(
     fields: dict[Any, Any] = {
         vol.Required("days", default=10): num_selector(3, 30, 1),
         vol.Required("fit_hydraulic_weights", default=True): BooleanSelector(),
-        vol.Required("fit_thermal_mass", default=True): BooleanSelector(),
+        vol.Required("fit_thermal_mass", default=False): BooleanSelector(),
         vol.Required("fit_solar", default=True): BooleanSelector(),
     }
     if has_couplings:
