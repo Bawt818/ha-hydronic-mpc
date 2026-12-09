@@ -342,6 +342,7 @@ def _build_model_spec(
     t_out_span_c: float,
     baseline_u_out_scales: dict[str, float] | None = None,
     baseline_solar_mults: dict[str, float] | None = None,
+    zone_mean_solar: list[float] | None = None,
 ) -> tuple[_ModelSpec, list[float]]:
     """Construct flat parameter specification and initial theta vector."""
     n_zones = len(config.zones)
@@ -504,25 +505,33 @@ def _build_model_spec(
             g_edge_idx.append(add_log(g0, lo_g, hi_g, 1e-3, active=active_e, orig_val=orig_g))
 
     # 6. Solar gain: solar_mult for windowed zones, fallback_solar_area_m2 for windowless
+    # Guard against deep-winter / north-facing zones with negligible solar excitation
     sol_idx: list[int] = []
     for i, z in enumerate(config.zones):
         active_s = options.fit_solar and (i not in frozen_zones)
+        ms = zone_mean_solar[i] if (zone_mean_solar is not None and i < len(zone_mean_solar)) else None
         if windowed_zones[i]:
             orig_sm = (
                 float(baseline_solar_mults[z.id])
                 if (baseline_solar_mults and z.id in baseline_solar_mults)
                 else 1.0
             )
+            if ms is not None and ms < 25.0:
+                active_s = False
+            sol_reg = 0.20 if (ms is not None and ms < 60.0) else 1e-3
             s0 = max(0.45, min(1.60, orig_sm))
-            sol_idx.append(add_log(s0, 0.45, 1.60, 1e-3, active=active_s, orig_val=orig_sm))
+            sol_idx.append(add_log(s0, 0.45, 1.60, sol_reg, active=active_s, orig_val=orig_sm))
         else:
             orig_area = float(z.fallback_solar_area_m2)
+            if ms is not None and ms < 25.0:
+                active_s = False
+            sol_reg = 0.10 if (ms is not None and ms < 75.0) else 5e-4
             start_area = orig_area
             if active_s and start_area <= 0.0:
                 # Start slightly positive so gradient is active while regularizing toward 0
                 start_area = 0.15
             sol_idx.append(
-                add_nonneg(start_area, 0.0, 12.0, 5e-4, active=active_s, orig_val=orig_area)
+                add_nonneg(start_area, 0.0, 12.0, sol_reg, active=active_s, orig_val=orig_area)
             )
 
     # 7. Baseline internal gain b_int (W) — physically non-negative
@@ -1780,6 +1789,19 @@ def fit_thermal_model(
         vals = {dataset.uncontrolled_open[t][ui] for t in valid_steps}
         unctrl_varies.append(len(vals) > 1 or any(vals))
 
+    windowed_set = {w.zone_id for w in config.windows}
+    n_valid = max(1, len(valid_steps))
+    zone_mean_solar: list[float] = []
+    for zi, z in enumerate(config.zones):
+        if z.id in windowed_set:
+            zone_mean_solar.append(
+                sum(dataset.q_sol_base[t][zi] for t in valid_steps) / n_valid
+            )
+        else:
+            zone_mean_solar.append(
+                sum(dataset.ghi_eff[t] for t in valid_steps) / n_valid
+            )
+
     zone_transitions = [zs.valve_transitions for zs in diag.zone_stats]
     spec, theta0 = _build_model_spec(
         config,
@@ -1790,6 +1812,7 @@ def fit_thermal_model(
         diag.t_out_span_c,
         baseline_u_out_scales=baseline_u_out_scales,
         baseline_solar_mults=baseline_solar_mults,
+        zone_mean_solar=zone_mean_solar,
     )
 
     # Seed optimization from theta0 (prior)

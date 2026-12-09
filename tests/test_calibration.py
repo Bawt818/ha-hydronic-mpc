@@ -498,4 +498,32 @@ def test_nonnegative_base_gain_relative_coupling_bounds_and_bound_warnings():
         assert lnk.weight <= 1.0
 
 
+def test_low_solar_winter_guard_preserves_solar_mult():
+    cfg = _make_synthetic_system(aoz=6.0, with_windows=True, with_uncontrolled=False)
+    # Simulate deep-winter low solar (true solar_mult = 1.0 on scaled q_sol_base: living ~10 W, bedroom ~35 W)
+    ds = _simulate_synthetic_dataset(
+        cfg, days=8, solar_mults={"living": 0.04, "bedroom": 0.25}, noise_std=0.05
+    )
+    for t in range(len(ds.q_sol_base)):
+        ds.q_sol_base[t][0] *= 0.04
+        ds.q_sol_base[t][1] *= 0.25
+    # Add a mild unmodeled daytime bump in bedroom to verify strong regularization resists bound-slamming
+    for t in range(len(ds.t_meas)):
+        if ds.q_sol_base[t][1] > 5.0 and ds.t_meas[t][1] is not None:
+            ds.t_meas[t][1] += 0.20
+
+    res = fit_thermal_model(
+        cfg,
+        ds,
+        CalibrationOptions(n_iters=100, learning_rate=0.06),
+        baseline_solar_mults={"living": 0.92, "bedroom": 1.05},
+    )
+    assert res.success is True
+    # Living (< 25 W mean solar) is frozen bit-for-bit at prior
+    assert res.fitted_solar_mults["living"] == 0.92
+    # Bedroom (< 60 W mean solar) stays tightly near prior and does not slam to 1.6
+    assert 0.85 <= res.fitted_solar_mults["bedroom"] <= 1.35
+
+
+
 
