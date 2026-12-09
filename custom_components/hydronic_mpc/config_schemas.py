@@ -331,11 +331,13 @@ def zone_form_schema(
         vol.Required("floor_type", default=d.get("floor_type", "hardwood")): select_selector(
             FLOOR_TYPES, translation_key="floor_type"
         ),
-        vol.Required("hydraulic_weight", default=float(d.get("hydraulic_weight", 2.0))): num_selector(
-            0.1, 20.0, 0.1
-        ),
         vol.Required("thermal_hydraulic"): collapsed_section(
             {
+                (
+                    vol.Required("hydraulic_weight", default=float(d.get("hydraulic_weight", 2.0)))
+                    if defaults is not None
+                    else vol.Optional("hydraulic_weight")
+                ): num_selector(0.1, 20.0, 0.1),
                 vol.Required("normally_closed", default=d.get("normally_closed", True)): BooleanSelector(),
                 vol.Required(
                     "covered_floor_pct", default=float(d.get("covered_floor_pct", 0.0))
@@ -389,10 +391,49 @@ def zone_payload_from_input(
         env_factor = ENVELOPE_EXPOSURE_PRESETS[env_preset]
     else:
         env_factor = float(flat.get("envelope_loss_factor", 1.0))
-    thermal = compute_zone_thermal_params(
-        floor_area, floor_type, covered_pct, envelope_loss_factor=env_factor
-    )
+
     base = dict(existing or {})
+    geometry_unchanged = False
+    if existing:
+        old_area = existing.get("floor_area_m2")
+        old_type = existing.get("floor_type")
+        old_cov = existing.get("covered_floor_pct", 0.0)
+        old_env = existing.get("envelope_loss_factor", 1.0)
+        geometry_unchanged = (
+            old_area is not None
+            and abs(float(old_area) - floor_area) < 1e-6
+            and old_type == floor_type
+            and abs(float(old_cov) - covered_pct) < 1e-6
+            and abs(float(old_env) - env_factor) < 1e-6
+            and all(
+                k in existing
+                for k in ("c_slab_mj_k", "c_air_mj_k", "g_sa_wk", "u_out_wk", "operative_alpha")
+            )
+        )
+
+    if geometry_unchanged:
+        thermal = {
+            "c_slab_mj_k": float(existing["c_slab_mj_k"]),
+            "c_air_mj_k": float(existing["c_air_mj_k"]),
+            "g_sa_wk": float(existing["g_sa_wk"]),
+            "u_out_wk": float(existing["u_out_wk"]),
+            "operative_alpha": float(existing["operative_alpha"]),
+        }
+    else:
+        thermal = compute_zone_thermal_params(
+            floor_area, floor_type, covered_pct, envelope_loss_factor=env_factor
+        )
+
+    raw_hw = flat.get("hydraulic_weight")
+    if raw_hw is None or raw_hw == "":
+        hw = (
+            float(base["hydraulic_weight"])
+            if (existing and "hydraulic_weight" in base)
+            else round(max(0.5, floor_area / 10.0), 1)
+        )
+    else:
+        hw = float(raw_hw)
+
     base.update(
         {
             "id": zone_id,
@@ -401,7 +442,7 @@ def zone_payload_from_input(
             "humidity_entity": flat.get("humidity_entity") or None,
             "valve_entities": list(flat.get("valve_entities", [])),
             "normally_closed": bool(flat.get("normally_closed", True)),
-            "hydraulic_weight": float(flat["hydraulic_weight"]),
+            "hydraulic_weight": hw,
             "pass_through_weight": float(
                 flat.get("pass_through_weight", base.get("pass_through_weight", 0.0))
             ),
@@ -414,6 +455,8 @@ def zone_payload_from_input(
             "c_air_mj_k": thermal["c_air_mj_k"],
             "g_sa_wk": thermal["g_sa_wk"],
             "u_out_wk": thermal["u_out_wk"],
+            "base_gain_w": float(base.get("base_gain_w", 30.0)),
+            "fallback_solar_area_m2": float(base.get("fallback_solar_area_m2", 0.0)),
             "operative_alpha": thermal["operative_alpha"],
             "target_heat_c": float(flat.get("target_heat_c", base.get("target_heat_c", 21.5))),
             "target_cool_c": float(flat.get("target_cool_c", base.get("target_cool_c", 23.5))),
@@ -834,3 +877,43 @@ def validate_tuning_input(t: dict[str, Any]) -> str | None:
     ):
         return "invalid_cycle_trim"
     return None
+
+
+# ---------------- AUTO-CALIBRATION ----------------
+
+
+def calibration_settings_schema(
+    *,
+    has_couplings: bool,
+    has_pass_through: bool,
+) -> vol.Schema:
+    """Build Options Flow schema for configuring historical model calibration."""
+    fields: dict[Any, Any] = {
+        vol.Required("days", default=10): num_selector(3, 30, 1),
+        vol.Required("fit_hydraulic_weights", default=True): BooleanSelector(),
+        vol.Required("fit_thermal_mass", default=True): BooleanSelector(),
+        vol.Required("fit_solar", default=True): BooleanSelector(),
+    }
+    if has_couplings:
+        fields[vol.Required("fit_couplings", default=True)] = BooleanSelector()
+    if has_pass_through:
+        fields[vol.Required("fit_pass_through", default=True)] = BooleanSelector()
+    return vol.Schema(fields)
+
+
+def calibration_review_schema(*, improved: bool) -> vol.Schema:
+    """Build Options Flow confirmation schema for applying calibrated parameters."""
+    return vol.Schema(
+        {
+            vol.Required("apply_changes", default=improved): BooleanSelector(),
+        }
+    )
+
+
+def calibration_revert_schema() -> vol.Schema:
+    """Build Options Flow confirmation schema for reverting the last calibration."""
+    return vol.Schema(
+        {
+            vol.Required("confirm_revert", default=True): BooleanSelector(),
+        }
+    )

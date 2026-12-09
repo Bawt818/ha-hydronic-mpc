@@ -9,12 +9,22 @@ from homeassistant.config_entries import ConfigEntry, ConfigFlow, OptionsFlow
 from homeassistant.core import callback
 from homeassistant.helpers import device_registry as dr
 
+from .calibration import (
+    async_apply_calibration,
+    async_revert_calibration,
+    async_run_calibration,
+    build_system_config_from_dict,
+    format_calibration_summary_markdown,
+)
 from .config_schemas import (
     HUB_ENTITY_SECTION_KEYS,
     HUB_INITIAL_SECTION_KEYS,
     HUB_OPTIONAL_ENTITY_KEYS,
     SCHEDULE_PV_TUNING_KEYS,
     TUNING_SECTION_KEYS,
+    calibration_revert_schema,
+    calibration_review_schema,
+    calibration_settings_schema,
     coupling_options,
     coupling_schema,
     flatten_sections,
@@ -62,6 +72,7 @@ from .const import (
     DOMAIN,
     MIN_SAFE_FLOW_ALWAYS,
 )
+from .engine.calibration import CalibrationOptions
 from .engine.models import TuningConfig
 
 # Re-export for backwards compatibility with existing callers/tests
@@ -151,6 +162,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         self._gain_type: str = "power_sensor"
         self._removed_zone_ids: list[str] = []
         self._pending_title: str | None = None
+        self._calibration_result: Any = None
 
     def _opts(self) -> dict[str, Any]:
         opts = self.config_entry.options
@@ -258,6 +270,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                 "hub_settings",
                 "schedule_pv",
                 "tuning",
+                "calibrate_model",
                 "finish",
             ],
         )
@@ -834,4 +847,142 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                 has_curve_ctrl=has_curve_ctrl,
                 has_cooling=has_cooling,
             ),
+        )
+
+    # ---------------- AUTO-CALIBRATION ----------------
+
+    async def async_step_calibrate_model(self, user_input: dict[str, Any] | None = None) -> Any:
+        coordinator = getattr(self.config_entry, "runtime_data", None)
+        if coordinator is not None and getattr(coordinator, "calibration_backup", None):
+            return self.async_show_menu(
+                step_id="calibrate_model",
+                menu_options=["calibrate_run", "calibrate_revert", "init"],
+            )
+        return await self.async_step_calibrate_run()
+
+    async def async_step_calibrate_run(self, user_input: dict[str, Any] | None = None) -> Any:
+        draft = self._get_draft()
+        merged_hub = self._merged_hub(draft)
+        has_couplings = bool(draft.get(CONF_COUPLINGS))
+        has_pass_through = any(
+            bool(z.get("pass_through_links")) for z in draft.get(CONF_ZONES, [])
+        )
+        schema = calibration_settings_schema(
+            has_couplings=has_couplings,
+            has_pass_through=has_pass_through,
+        )
+
+        if user_input is not None:
+            coordinator = getattr(self.config_entry, "runtime_data", None)
+            if coordinator is None:
+                return self.async_show_form(
+                    step_id="calibrate_run",
+                    data_schema=schema,
+                    errors={"base": "calibration_failed"},
+                    description_placeholders={
+                        "error_details": "Integration coordinator is not currently loaded."
+                    },
+                )
+            sys_cfg = build_system_config_from_dict(self.hass, draft, merged_hub)
+            cal_opts = CalibrationOptions(
+                fit_hydraulic_weights=bool(user_input.get("fit_hydraulic_weights", True)),
+                fit_thermal_mass=bool(user_input.get("fit_thermal_mass", True)),
+                fit_couplings=bool(user_input.get("fit_couplings", True)),
+                fit_pass_through=bool(user_input.get("fit_pass_through", True)),
+                fit_solar=bool(user_input.get("fit_solar", True)),
+            )
+            try:
+                result = await async_run_calibration(
+                    self.hass,
+                    coordinator,
+                    days=int(user_input.get("days", 10)),
+                    options=cal_opts,
+                    system_config_override=sys_cfg,
+                    hub_data_override=merged_hub,
+                )
+            except Exception as err:
+                return self.async_show_form(
+                    step_id="calibrate_run",
+                    data_schema=schema,
+                    errors={"base": "calibration_failed"},
+                    description_placeholders={"error_details": str(err)},
+                )
+            if not result.success:
+                return self.async_show_form(
+                    step_id="calibrate_run",
+                    data_schema=schema,
+                    errors={"base": "calibration_failed"},
+                    description_placeholders={
+                        "error_details": " ".join(result.diagnostics.blocking_errors)
+                    },
+                )
+            self._calibration_result = result
+            return await self.async_step_calibrate_review()
+
+        return self.async_show_form(
+            step_id="calibrate_run",
+            data_schema=schema,
+            description_placeholders={"error_details": ""},
+        )
+
+    async def async_step_calibrate_review(self, user_input: dict[str, Any] | None = None) -> Any:
+        result = self._calibration_result
+        if result is None:
+            return await self.async_step_init()
+
+        if user_input is not None:
+            if user_input.get("apply_changes"):
+                coordinator = getattr(self.config_entry, "runtime_data", None)
+                if coordinator is None:
+                    return await self.async_step_init()
+                new_opts = await async_apply_calibration(
+                    self.hass,
+                    self.config_entry,
+                    coordinator,
+                    result,
+                    force=True,
+                    update_entry=False,
+                    base_options=self._get_draft(),
+                )
+                self._draft = new_opts
+                self._calibration_result = None
+                return await self.async_step_finish()
+            self._calibration_result = None
+            return await self.async_step_init()
+
+        return self.async_show_form(
+            step_id="calibrate_review",
+            data_schema=calibration_review_schema(improved=bool(result.improved)),
+            description_placeholders={
+                "summary": format_calibration_summary_markdown(result),
+            },
+        )
+
+    async def async_step_calibrate_revert(self, user_input: dict[str, Any] | None = None) -> Any:
+        coordinator = getattr(self.config_entry, "runtime_data", None)
+        backup = getattr(coordinator, "calibration_backup", None) if coordinator else None
+        if coordinator is None or not backup:
+            return self.async_show_form(
+                step_id="calibrate_revert",
+                data_schema=calibration_revert_schema(),
+                errors={"base": "calibration_no_backup"},
+                description_placeholders={"backup_time": "none"},
+            )
+        if user_input is not None:
+            if user_input.get("confirm_revert"):
+                restored = await async_revert_calibration(
+                    self.hass,
+                    self.config_entry,
+                    coordinator,
+                    update_entry=False,
+                    base_options=self._get_draft(),
+                )
+                self._draft = restored
+                return await self.async_step_finish()
+            return await self.async_step_init()
+
+        return self.async_show_form(
+            step_id="calibrate_revert",
+            data_schema=calibration_revert_schema(),
+            description_placeholders={"backup_time": str(backup.get("timestamp_utc", "unknown"))},
         )

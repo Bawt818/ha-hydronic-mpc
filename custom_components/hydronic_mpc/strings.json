@@ -73,7 +73,7 @@
           "nominal_hp_power_w": "Nominal Heat Pump Output (W)"
         },
         "data_description": {
-          "always_on_weight": "Total hydraulic weight of unvalved always-open loops (e.g., bathrooms, hallways). Set to 0 only if you have no always-open loops (NOT recommended with Normally Closed valves unless backed by a mechanical bypass or buffer)."
+          "always_on_weight": "Total hydraulic weight of unvalved always-open loops (e.g., bathrooms, hallways). Leave the default if unsure and refine later via Auto-Calibrate, or set to 0 only if you have no always-open loops (NOT recommended with Normally Closed valves unless backed by a mechanical bypass or buffer)."
         },
         "sections": {
           "min_flow_safety": {
@@ -127,22 +127,20 @@
           "valve_entities": "Actuator Relay Switches",
           "floor_area_m2": "Floor Area (m²)",
           "floor_type": "Floor Finish",
-          "hydraulic_weight": "Hydraulic Loop Weight",
           "add_another": "Add another zone after saving"
-        },
-        "data_description": {
-          "hydraulic_weight": "Relative loop flow weight (e.g., number of loops or loop length / 100 m)."
         },
         "sections": {
           "thermal_hydraulic": {
             "name": "Thermal & Hydraulic Fine-Tuning",
             "data": {
+              "hydraulic_weight": "Hydraulic Loop Weight (Optional)",
               "normally_closed": "Normally Closed Actuators (ON = Open)",
               "pass_through_weight": "Pass-Through Pipe Weight",
               "covered_floor_pct": "Floor Covered by Rugs / Furniture (%)",
               "envelope_exposure": "Room Envelope Exposure"
             },
             "data_description": {
+              "hydraulic_weight": "Relative loop flow weight (e.g., rotameter L/min or loop count). Leave empty to auto-estimate from floor area (~area/10) and refine later with Auto-Calibrate.",
               "pass_through_weight": "Weight of transit pipes crossing this zone toward other rooms (e.g., 0.5).",
               "envelope_exposure": "Initial heat-loss prior based on room exposure (the online observer adapts it automatically over time)."
             }
@@ -172,7 +170,9 @@
       "invalid_azimuth_range": "Unobstructed azimuth min must be strictly less than azimuth max.",
       "same_coupling_zones": "Zone A and Zone B must be different rooms.",
       "same_pass_through_zone": "Receiving zone and active flow source must be different.",
-      "missing_state_entities": "Select at least one switch, binary sensor, or climate entity that indicates when this zone is open."
+      "missing_state_entities": "Select at least one switch, binary sensor, or climate entity that indicates when this zone is open.",
+      "calibration_failed": "Calibration could not complete: {error_details}",
+      "calibration_no_backup": "No pre-calibration backup snapshot is available to revert."
     },
     "step": {
       "init": {
@@ -186,6 +186,7 @@
           "hub_settings": "Hub & Heat Pump Entities",
           "schedule_pv": "Schedule & PV Self-Consumption",
           "tuning": "Optimizer & Safety Tuning",
+          "calibrate_model": "Auto-Calibrate Model from History",
           "finish": "Save & Finish"
         }
       },
@@ -249,22 +250,20 @@
           "temp_entity": "Room Temperature Sensor",
           "valve_entities": "Actuator Relay Switches",
           "floor_area_m2": "Floor Area (m²)",
-          "floor_type": "Floor Finish",
-          "hydraulic_weight": "Hydraulic Loop Weight"
-        },
-        "data_description": {
-          "hydraulic_weight": "Relative loop flow weight (e.g., number of loops or loop length / 100 m)."
+          "floor_type": "Floor Finish"
         },
         "sections": {
           "thermal_hydraulic": {
             "name": "Thermal & Hydraulic Fine-Tuning",
             "data": {
+              "hydraulic_weight": "Hydraulic Loop Weight (Optional)",
               "normally_closed": "Normally Closed Actuators (ON = Open)",
               "pass_through_weight": "Pass-Through Pipe Weight",
               "covered_floor_pct": "Floor Covered by Rugs / Furniture (%)",
               "envelope_exposure": "Room Envelope Exposure"
             },
             "data_description": {
+              "hydraulic_weight": "Relative loop flow weight (e.g., rotameter L/min or loop count). Leave empty to auto-estimate from floor area (~area/10) and refine later with Auto-Calibrate.",
               "pass_through_weight": "Weight of transit pipes crossing this zone toward other rooms (e.g., 0.5).",
               "envelope_exposure": "Initial heat-loss prior based on room exposure (the online observer adapts it automatically over time)."
             }
@@ -298,22 +297,20 @@
           "temp_entity": "Room Temperature Sensor",
           "valve_entities": "Actuator Relay Switches",
           "floor_area_m2": "Floor Area (m²)",
-          "floor_type": "Floor Finish",
-          "hydraulic_weight": "Hydraulic Loop Weight"
-        },
-        "data_description": {
-          "hydraulic_weight": "Relative loop flow weight (e.g., number of loops or loop length / 100 m)."
+          "floor_type": "Floor Finish"
         },
         "sections": {
           "thermal_hydraulic": {
             "name": "Thermal & Hydraulic Fine-Tuning",
             "data": {
+              "hydraulic_weight": "Hydraulic Loop Weight",
               "normally_closed": "Normally Closed Actuators (ON = Open)",
               "pass_through_weight": "Pass-Through Pipe Weight",
               "covered_floor_pct": "Floor Covered by Rugs / Furniture (%)",
               "envelope_exposure": "Room Envelope Exposure"
             },
             "data_description": {
+              "hydraulic_weight": "Relative loop flow weight (e.g., rotameter L/min or loop count).",
               "pass_through_weight": "Weight of transit pipes crossing this zone toward other rooms (e.g., 0.5).",
               "envelope_exposure": "Initial heat-loss prior based on room exposure (the online observer adapts it automatically over time)."
             }
@@ -735,6 +732,49 @@
               "envelope_radiant_coeff": "Models the radiant chill from cold exterior walls and windows in operative temperature (0 disables, 1 uses physical heat-flux weighting)."
             }
           }
+        }
+      },
+      "calibrate_model": {
+        "title": "Auto-Calibrate Model",
+        "description": "Fit thermal and hydraulic parameters from Home Assistant Recorder history, or revert the last applied calibration.",
+        "menu_options": {
+          "calibrate_run": "Run New Calibration",
+          "calibrate_revert": "Revert Last Calibration",
+          "init": "Back"
+        }
+      },
+      "calibrate_run": {
+        "title": "Auto-Calibrate Model from History",
+        "description": "Analyze historical Recorder telemetry (70% train / 30% held-out validation). {error_details}",
+        "data": {
+          "days": "History Window (Days)",
+          "fit_hydraulic_weights": "Fit Hydraulic Loop Weights",
+          "fit_thermal_mass": "Fit Slab & Air Thermal Mass",
+          "fit_solar": "Fit Solar Gain",
+          "fit_couplings": "Fit Inter-Room Couplings",
+          "fit_pass_through": "Fit Pass-Through Pipe Links"
+        },
+        "data_description": {
+          "fit_hydraulic_weights": "Uncheck if you entered measured manifold rotameter flow rates (L/min) and want to keep them fixed.",
+          "fit_thermal_mass": "Fits tightly regularized C_slab, C_air, and G_sa around your floor-area priors.",
+          "fit_solar": "Fits solar_mult for zones with Windows, or a fallback GHI solar aperture for zones without Windows."
+        }
+      },
+      "calibrate_review": {
+        "title": "Calibration Results & Validation",
+        "description": "{summary}",
+        "data": {
+          "apply_changes": "Apply Calibrated Parameters & Reload"
+        },
+        "data_description": {
+          "apply_changes": "Saves a 1-click rollback snapshot before applying fitted parameters and resetting online u_out_scale to 1.0."
+        }
+      },
+      "calibrate_revert": {
+        "title": "Revert Last Calibration",
+        "description": "Restore parameters and online observer scales saved before the calibration applied at {backup_time}.",
+        "data": {
+          "confirm_revert": "Confirm Restore Pre-Calibration Backup"
         }
       }
     }
