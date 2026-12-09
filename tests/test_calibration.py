@@ -396,3 +396,57 @@ def test_safety_gates_block_short_or_cooling_datasets():
     res_exact = fit_thermal_model(cfg, exact_ds, CalibrationOptions(n_iters=40))
     assert res_exact.success is True
     assert res_exact.improved is False
+
+
+def test_frozen_zone_disabled_groups_bounds_and_nonfinite_tmeas():
+    cfg = _make_synthetic_system(aoz=0.0, with_windows=True, with_uncontrolled=False)
+    ds = _simulate_synthetic_dataset(
+        cfg, days=8, solar_mults={"living": 1.2, "bedroom": 0.9}, noise_std=0.02
+    )
+    # Put zone 1 (bedroom) below 20% temp coverage (frozen) and inject nan/inf in living
+    for t in range(len(ds.t_meas)):
+        if t % 10 != 0:
+            ds.t_meas[t][1] = None
+    ds.t_meas[100][0] = float("nan")
+    ds.t_meas[200][0] = float("inf")
+
+    # Set unusual / out-of-optimizer-bound values on frozen zone & disabled groups
+    cfg.zones[0].c_slab_mj_k = 14.23
+    cfg.zones[0].c_air_mj_k = 0.15  # below 0.2 optimizer floor, disabled via fit_thermal_mass=False
+    cfg.zones[0].base_gain_w = 650.0  # above 600 optimizer cap, disabled via fit_base_gain=False
+    cfg.zones[1].hydraulic_weight = 2.5
+    cfg.zones[1].u_out_wk = 14.37
+    cfg.couplings[0].conductance_wk = 22.11
+
+    res = fit_thermal_model(
+        cfg,
+        ds,
+        CalibrationOptions(
+            fit_thermal_mass=False,
+            fit_couplings=False,
+            fit_pass_through=False,
+            fit_solar=False,
+            fit_base_gain=False,
+            n_iters=30,
+        ),
+        baseline_solar_mults={"living": 1.23, "bedroom": 0.87},
+    )
+    assert res.success is True
+    assert res.diagnostics.zone_stats[1].frozen_due_to_missing_data is True
+
+    # Disabled fit groups & frozen zone values must remain bit-for-bit untouched
+    z0, z1 = res.fitted_zones[0], res.fitted_zones[1]
+    assert z0.c_slab_mj_k == 14.23
+    assert z0.c_air_mj_k == 0.15
+    assert z0.base_gain_w == 650.0
+    assert z1.hydraulic_weight == 2.5  # unchanged even with aoz=0!
+    assert z1.u_out_wk == 14.37
+    assert res.fitted_couplings[0].conductance_wk == 22.11
+    assert res.fitted_solar_mults["living"] == 1.23
+    assert res.fitted_solar_mults["bedroom"] == 0.87
+
+    # Active zone bounds stay aligned with Options Flow NumberSelectors
+    assert 0.1 <= z0.hydraulic_weight <= 20.0
+    for lnk in z1.pass_through_links:
+        assert 0.05 <= lnk.weight <= 5.0
+

@@ -144,6 +144,7 @@ class _ParamSlot:
     lo: float
     hi: float
     reg_weight: float
+    orig_val: float
     active: bool = True
 
 
@@ -322,51 +323,57 @@ def _build_model_spec(
     theta0: list[float] = []
 
     def add_log(
-        val0: float, lo: float, hi: float, reg_w: float, active: bool = True
+        val0: float, lo: float, hi: float, reg_w: float, active: bool = True, orig_val: float | None = None
     ) -> int:
         idx = len(slots)
+        raw_orig = val0 if orig_val is None else orig_val
         v_clamped = max(lo * 1.001, min(hi * 0.999, val0)) if hi > lo * 1.002 else val0
         t0 = math.log(max(1e-6, v_clamped))
-        slots.append(_ParamSlot("log", idx, t0, lo, hi, reg_w, active))
+        slots.append(_ParamSlot("log", idx, t0, lo, hi, reg_w, raw_orig, active))
         theta0.append(t0)
         return idx
 
     def add_linear(
-        val0: float, lo: float, hi: float, reg_w: float, active: bool = True
+        val0: float, lo: float, hi: float, reg_w: float, active: bool = True, orig_val: float | None = None
     ) -> int:
         idx = len(slots)
-        t0 = val0 / 100.0
-        slots.append(_ParamSlot("linear", idx, t0, lo, hi, reg_w, active))
+        raw_orig = val0 if orig_val is None else orig_val
+        v_clamped = max(lo, min(hi, val0))
+        t0 = v_clamped / 100.0
+        slots.append(_ParamSlot("linear", idx, t0, lo, hi, reg_w, raw_orig, active))
         theta0.append(t0)
         return idx
 
     def add_nonneg(
-        val0: float, prior0: float, hi: float, reg_w: float, active: bool = True
+        val0: float, prior0: float, hi: float, reg_w: float, active: bool = True, orig_val: float | None = None
     ) -> int:
         idx = len(slots)
-        slots.append(_ParamSlot("nonneg", idx, prior0, 0.0, hi, reg_w, active))
-        theta0.append(val0)
+        raw_orig = val0 if orig_val is None else orig_val
+        slots.append(_ParamSlot("nonneg", idx, prior0, 0.0, hi, reg_w, raw_orig, active))
+        theta0.append(max(0.0, min(hi, val0)))
         return idx
 
-    # 1. Hydraulic weights (controlled + uncontrolled)
+    # 1. Hydraulic weights (controlled + uncontrolled), aligned with UI selector [0.1, 20.0]
     w_ctrl_idx: list[int] = []
     for i, z in enumerate(config.zones):
-        p0 = max(0.1, float(z.hydraulic_weight))
+        orig_w = float(z.hydraulic_weight)
+        p0 = max(0.1, min(20.0, orig_w))
         lo = max(0.1, 0.15 * p0)
-        hi = min(30.0, 6.0 * p0)
+        hi = min(20.0, 6.0 * p0)
         active = options.fit_hydraulic_weights and (i not in frozen_zones)
         reg_w = 5e-3 if zone_transitions[i] == 0 else 5e-4
-        w_ctrl_idx.append(add_log(p0, lo, hi, reg_w, active=active))
+        w_ctrl_idx.append(add_log(p0, lo, hi, reg_w, active=active, orig_val=orig_w))
 
     w_unctrl_idx: list[int] = []
     for ui, uz in enumerate(config.uncontrolled_zones):
-        p0 = max(0.1, float(uz.hydraulic_weight))
+        orig_uw = float(uz.hydraulic_weight)
+        p0 = max(0.1, min(20.0, orig_uw))
         lo = max(0.1, 0.15 * p0)
-        hi = min(30.0, 6.0 * p0)
+        hi = min(20.0, 6.0 * p0)
         active = options.fit_hydraulic_weights and unctrl_active_varies[ui]
-        w_unctrl_idx.append(add_log(p0, lo, hi, 1e-3, active=active))
+        w_unctrl_idx.append(add_log(p0, lo, hi, 1e-3, active=active, orig_val=orig_uw))
 
-    # 2. Modern PassThroughLinks only
+    # 2. Modern PassThroughLinks only, aligned with UI selector [0.05, 5.0]
     pt_specs: list[_PassThroughSpec] = []
     for i, z in enumerate(config.zones):
         for li, link in enumerate(z.pass_through_links):
@@ -379,9 +386,10 @@ def _build_model_spec(
                 continue
             if src_c == i:
                 continue
-            p0 = max(0.02, float(link.weight))
+            orig_pt = float(link.weight)
+            p0 = max(0.05, min(5.0, orig_pt))
             active = options.fit_pass_through and (i not in frozen_zones)
-            pidx = add_log(p0, 0.02, 5.0, 1e-3, active=active)
+            pidx = add_log(p0, 0.05, 5.0, 1e-3, active=active, orig_val=orig_pt)
             pt_specs.append(
                 _PassThroughSpec(
                     zone_idx=i,
@@ -400,26 +408,30 @@ def _build_model_spec(
     g_sa_idx: list[int] = []
     for i, z in enumerate(config.zones):
         active_tm = options.fit_thermal_mass and (i not in frozen_zones)
-        cs0 = max(0.5, float(z.c_slab_mj_k))
-        ca0 = max(0.1, float(z.c_air_mj_k))
-        gsa0 = max(10.0, float(z.g_sa_wk))
+        orig_cs = float(z.c_slab_mj_k)
+        orig_ca = float(z.c_air_mj_k)
+        orig_gsa = float(z.g_sa_wk)
+        cs0 = max(0.5, orig_cs)
+        ca0 = max(0.2, orig_ca)
+        gsa0 = max(15.0, orig_gsa)
         c_slab_idx.append(
-            add_log(cs0, max(0.5, 0.4 * cs0), min(120.0, 2.5 * cs0), 5e-3, active=active_tm)
+            add_log(cs0, max(0.5, 0.4 * cs0), min(120.0, 2.5 * cs0), 5e-3, active=active_tm, orig_val=orig_cs)
         )
         c_air_idx.append(
-            add_log(ca0, max(0.2, 0.4 * ca0), min(40.0, 2.5 * ca0), 5e-3, active=active_tm)
+            add_log(ca0, max(0.2, 0.4 * ca0), min(40.0, 2.5 * ca0), 5e-3, active=active_tm, orig_val=orig_ca)
         )
         g_sa_idx.append(
-            add_log(gsa0, max(15.0, 0.4 * gsa0), min(2500.0, 2.5 * gsa0), 5e-3, active=active_tm)
+            add_log(gsa0, max(15.0, 0.4 * gsa0), min(2500.0, 2.5 * gsa0), 5e-3, active=active_tm, orig_val=orig_gsa)
         )
 
     # 4. Outdoor heat loss conductance U_out (W/K)
     u_out_idx: list[int] = []
     for i, z in enumerate(config.zones):
-        u0 = max(1.5, float(z.u_out_wk))
+        orig_u = float(z.u_out_wk)
+        u0 = max(1.5, orig_u)
         active_u = i not in frozen_zones
         u_out_idx.append(
-            add_log(u0, max(1.5, 0.3 * u0), min(200.0, 3.0 * u0), 5e-4, active=active_u)
+            add_log(u0, max(1.5, 0.3 * u0), min(200.0, 3.0 * u0), 5e-4, active=active_u, orig_val=orig_u)
         )
 
     # 5. Configured inter-room couplings G_ij (W/K)
@@ -430,41 +442,49 @@ def _build_model_spec(
         ib = z_idx.get(c.zone_b)
         if ia is not None and ib is not None and ia != ib:
             edge_pairs.append((ia, ib))
-            g0 = max(0.5, float(c.conductance_wk))
+            orig_g = float(c.conductance_wk)
+            g0 = max(0.5, min(200.0, orig_g))
             active_e = (
                 options.fit_couplings
                 and (ia not in frozen_zones)
                 and (ib not in frozen_zones)
             )
-            g_edge_idx.append(add_log(g0, 0.5, 200.0, 5e-4, active=active_e))
+            g_edge_idx.append(add_log(g0, 0.5, 200.0, 5e-4, active=active_e, orig_val=orig_g))
 
     # 6. Solar gain: solar_mult for windowed zones, fallback_solar_area_m2 for windowless
     sol_idx: list[int] = []
     for i, z in enumerate(config.zones):
         active_s = options.fit_solar and (i not in frozen_zones)
         if windowed_zones[i]:
-            s0 = 1.0
-            if not active_s and baseline_solar_mults and z.id in baseline_solar_mults:
-                s0 = float(baseline_solar_mults[z.id])
-            sol_idx.append(add_log(s0, 0.45, 1.60, 1e-3, active=active_s))
+            orig_sm = (
+                float(baseline_solar_mults[z.id])
+                if (baseline_solar_mults and z.id in baseline_solar_mults)
+                else 1.0
+            )
+            s0 = max(0.45, min(1.60, orig_sm))
+            sol_idx.append(add_log(s0, 0.45, 1.60, 1e-3, active=active_s, orig_val=orig_sm))
         else:
-            start_area = float(z.fallback_solar_area_m2)
+            orig_area = float(z.fallback_solar_area_m2)
+            start_area = orig_area
             if active_s and start_area <= 0.0:
                 # Start slightly positive so gradient is active while regularizing toward 0
                 start_area = 0.15
-            sol_idx.append(add_nonneg(start_area, 0.0, 12.0, 5e-4, active=active_s))
+            sol_idx.append(
+                add_nonneg(start_area, 0.0, 12.0, 5e-4, active=active_s, orig_val=orig_area)
+            )
 
     # 7. Baseline internal gain b_int (W)
     b_int_idx: list[int] = []
     b_reg = 5e-3 if t_out_span_c < 4.0 else 5e-4
     for i, z in enumerate(config.zones):
         active_b = options.fit_base_gain and (i not in frozen_zones)
-        b0 = max(-100.0, min(600.0, float(z.base_gain_w)))
-        b_int_idx.append(add_linear(b0, -100.0, 600.0, b_reg, active=active_b))
+        orig_b = float(z.base_gain_w)
+        b0 = max(-100.0, min(600.0, orig_b))
+        b_int_idx.append(add_linear(b0, -100.0, 600.0, b_reg, active=active_b, orig_val=orig_b))
 
     ao_w = max(0.0, float(config.tuning.always_on_weight))
-    prior_weight_sum = sum(max(0.1, float(z.hydraulic_weight)) for z in config.zones) + sum(
-        max(0.1, float(uz.hydraulic_weight)) for uz in config.uncontrolled_zones
+    active_w_prior_sum = sum(
+        slots[idx].orig_val for idx in (w_ctrl_idx + w_unctrl_idx) if slots[idx].active
     )
 
     spec = _ModelSpec(
@@ -473,7 +493,7 @@ def _build_model_spec(
         n_unctrl=n_unctrl,
         n_edges=len(edge_pairs),
         ao_w=ao_w,
-        prior_weight_sum=max(0.1, prior_weight_sum),
+        prior_weight_sum=active_w_prior_sum,
         edge_pairs=edge_pairs,
         windowed_zones=windowed_zones,
         pt_specs=pt_specs,
@@ -500,6 +520,10 @@ def _unpack_theta(
     dp = [0.0] * spec.n_params
     for slot in spec.slots:
         i = slot.idx
+        if not slot.active:
+            p[i] = slot.orig_val
+            dp[i] = 0.0
+            continue
         th = theta[i]
         if slot.kind == "log":
             raw = math.exp(max(-12.0, min(12.0, th)))
@@ -622,12 +646,22 @@ def _loss_and_adjoint(
     sol_p = [p[idx] for idx in spec.sol_idx]
     b_int = [p[idx] for idx in spec.b_int_idx]
 
-    # Hydraulic normalization when always_on_weight == 0
-    if ao_w <= 1e-6:
-        sum_raw = sum(w_raw) + sum(wu_raw)
+    # Hydraulic normalization over active slots only when always_on_weight == 0
+    if ao_w <= 1e-6 and spec.prior_weight_sum > 0.0:
+        sum_raw = sum(
+            w_raw[i] for i, idx in enumerate(spec.w_ctrl_idx) if spec.slots[idx].active
+        ) + sum(
+            wu_raw[u] for u, idx in enumerate(spec.w_unctrl_idx) if spec.slots[idx].active
+        )
         alpha_w = spec.prior_weight_sum / max(1e-9, sum_raw)
-        w_eff = [v * alpha_w for v in w_raw]
-        wu_eff = [v * alpha_w for v in wu_raw]
+        w_eff = [
+            w_raw[i] * alpha_w if spec.slots[spec.w_ctrl_idx[i]].active else w_raw[i]
+            for i in range(n)
+        ]
+        wu_eff = [
+            wu_raw[u] * alpha_w if spec.slots[spec.w_unctrl_idx[u]].active else wu_raw[u]
+            for u in range(nu)
+        ]
     else:
         sum_raw = 1.0
         alpha_w = 1.0
@@ -740,7 +774,8 @@ def _loss_and_adjoint(
         for t in range(start_loss, sb):
             tm_t = t_meas[t]
             for i in range(n):
-                if tm_t[i] is not None:
+                ym = tm_t[i]
+                if ym is not None and math.isfinite(ym):
                     obs_count += 1
     inv_obs = 1.0 / max(1, obs_count)
 
@@ -843,7 +878,7 @@ def _loss_and_adjoint(
             ta_last = ta_hist[last_step]
             for i in range(n):
                 ym = tm_last[i]
-                if ym is not None:
+                if ym is not None and math.isfinite(ym):
                     e = ta_last[i] - ym
                     ae = abs(e)
                     if ae <= huber_delta:
@@ -921,7 +956,7 @@ def _loss_and_adjoint(
                 tm_s = t_meas[t_abs]
                 for i in range(n):
                     ym = tm_s[i]
-                    if ym is not None:
+                    if ym is not None and math.isfinite(ym):
                         e = ta_s[i] - ym
                         ae = abs(e)
                         if ae <= huber_delta:
@@ -977,16 +1012,28 @@ def _loss_and_adjoint(
                 if pt_flags[pi]:
                     adj_w_pass[pi] += adj_num[ps.zone_idx]
 
-    # Map hydraulic adjoints through scale normalization if always_on_weight == 0
-    if ao_w <= 1e-6:
+    # Map hydraulic adjoints through active-only scale normalization if always_on_weight == 0
+    if ao_w <= 1e-6 and spec.prior_weight_sum > 0.0:
         dot_w = 0.0
         for i in range(n):
-            dot_w += adj_w_eff[i] * w_raw[i]
+            if spec.slots[spec.w_ctrl_idx[i]].active:
+                dot_w += adj_w_eff[i] * w_raw[i]
         for u in range(nu):
-            dot_w += adj_wu_eff[u] * wu_raw[u]
+            if spec.slots[spec.w_unctrl_idx[u]].active:
+                dot_w += adj_wu_eff[u] * wu_raw[u]
         inv_s = 1.0 / max(1e-9, sum_raw)
-        adj_w_raw = [alpha_w * (adj_w_eff[i] - dot_w * inv_s) for i in range(n)]
-        adj_wu_raw = [alpha_w * (adj_wu_eff[u] - dot_w * inv_s) for u in range(nu)]
+        adj_w_raw = [
+            alpha_w * (adj_w_eff[i] - dot_w * inv_s)
+            if spec.slots[spec.w_ctrl_idx[i]].active
+            else 0.0
+            for i in range(n)
+        ]
+        adj_wu_raw = [
+            alpha_w * (adj_wu_eff[u] - dot_w * inv_s)
+            if spec.slots[spec.w_unctrl_idx[u]].active
+            else 0.0
+            for u in range(nu)
+        ]
     else:
         adj_w_raw = adj_w_eff
         adj_wu_raw = adj_wu_eff
@@ -1038,18 +1085,34 @@ def _build_calibrated_components(
 
     w_raw = [p[idx] for idx in spec.w_ctrl_idx]
     wu_raw = [p[idx] for idx in spec.w_unctrl_idx]
-    if spec.ao_w <= 1e-6:
-        sum_raw = sum(w_raw) + sum(wu_raw)
+    if spec.ao_w <= 1e-6 and spec.prior_weight_sum > 0.0:
+        sum_raw = sum(
+            w_raw[i] for i, idx in enumerate(spec.w_ctrl_idx) if spec.slots[idx].active
+        ) + sum(
+            wu_raw[u] for u, idx in enumerate(spec.w_unctrl_idx) if spec.slots[idx].active
+        )
         alpha_w = spec.prior_weight_sum / max(1e-9, sum_raw)
-        w_eff = [v * alpha_w for v in w_raw]
-        wu_eff = [v * alpha_w for v in wu_raw]
+        w_eff = [
+            min(20.0, max(0.1, w_raw[i] * alpha_w))
+            if spec.slots[spec.w_ctrl_idx[i]].active
+            else w_raw[i]
+            for i in range(spec.n_zones)
+        ]
+        wu_eff = [
+            min(20.0, max(0.1, wu_raw[u] * alpha_w))
+            if spec.slots[spec.w_unctrl_idx[u]].active
+            else wu_raw[u]
+            for u in range(spec.n_unctrl)
+        ]
     else:
         w_eff = w_raw
         wu_eff = wu_raw
 
-    # Group fitted pass-through weights by (zone_idx, link_idx)
+    # Group fitted pass-through weights by (zone_idx, link_idx) — only when active
     pt_map: dict[tuple[int, int], float] = {
-        (ps.zone_idx, ps.link_idx): p[ps.param_idx] for ps in spec.pt_specs
+        (ps.zone_idx, ps.link_idx): p[ps.param_idx]
+        for ps in spec.pt_specs
+        if spec.slots[ps.param_idx].active
     }
 
     zones_out: list[ZoneConfig] = []
@@ -1058,37 +1121,48 @@ def _build_calibrated_components(
         new_links = [
             PassThroughLink(
                 source=link.source,
-                weight=round(pt_map.get((i, li), link.weight), 3),
+                weight=(
+                    round(pt_map[(i, li)], 3)
+                    if (i, li) in pt_map
+                    else link.weight
+                ),
             )
             for li, link in enumerate(z.pass_through_links)
         ]
+        sol_slot = spec.slots[spec.sol_idx[i]]
         if spec.windowed_zones[i]:
-            solar_mults[z.id] = round(p[spec.sol_idx[i]], 3)
+            solar_mults[z.id] = round(p[sol_slot.idx], 3) if sol_slot.active else sol_slot.orig_val
             fallback_area = z.fallback_solar_area_m2
         else:
             solar_mults[z.id] = 1.0
-            area_val = round(p[spec.sol_idx[i]], 3)
-            fallback_area = 0.0 if area_val < 0.03 else area_val
+            if sol_slot.active:
+                area_val = round(p[sol_slot.idx], 3)
+                fallback_area = 0.0 if area_val < 0.03 else area_val
+            else:
+                fallback_area = z.fallback_solar_area_m2
 
         z_dict = z.to_dict()
-        z_dict.update(
-            {
-                "hydraulic_weight": round(w_eff[i], 3),
-                "pass_through_links": [lnk.to_dict() for lnk in new_links],
-                "c_slab_mj_k": round(p[spec.c_slab_idx[i]], 2),
-                "c_air_mj_k": round(p[spec.c_air_idx[i]], 2),
-                "g_sa_wk": round(p[spec.g_sa_idx[i]], 1),
-                "u_out_wk": round(p[spec.u_out_idx[i]], 2),
-                "base_gain_w": round(p[spec.b_int_idx[i]], 1),
-                "fallback_solar_area_m2": fallback_area,
-            }
-        )
+        if spec.slots[spec.w_ctrl_idx[i]].active:
+            z_dict["hydraulic_weight"] = round(w_eff[i], 3)
+        z_dict["pass_through_links"] = [lnk.to_dict() for lnk in new_links]
+        if spec.slots[spec.c_slab_idx[i]].active:
+            z_dict["c_slab_mj_k"] = round(p[spec.c_slab_idx[i]], 2)
+        if spec.slots[spec.c_air_idx[i]].active:
+            z_dict["c_air_mj_k"] = round(p[spec.c_air_idx[i]], 2)
+        if spec.slots[spec.g_sa_idx[i]].active:
+            z_dict["g_sa_wk"] = round(p[spec.g_sa_idx[i]], 1)
+        if spec.slots[spec.u_out_idx[i]].active:
+            z_dict["u_out_wk"] = round(p[spec.u_out_idx[i]], 2)
+        if spec.slots[spec.b_int_idx[i]].active:
+            z_dict["base_gain_w"] = round(p[spec.b_int_idx[i]], 1)
+        z_dict["fallback_solar_area_m2"] = fallback_area
         zones_out.append(ZoneConfig.from_dict(z_dict))
 
     unctrl_out: list[UncontrolledZoneConfig] = []
     for ui, uz in enumerate(spec.config.uncontrolled_zones):
         uz_dict = uz.to_dict()
-        uz_dict["hydraulic_weight"] = round(wu_eff[ui], 3)
+        if spec.slots[spec.w_unctrl_idx[ui]].active:
+            uz_dict["hydraulic_weight"] = round(wu_eff[ui], 3)
         unctrl_out.append(UncontrolledZoneConfig.from_dict(uz_dict))
 
     z_idx = spec.config.zone_index()
@@ -1098,7 +1172,9 @@ def _build_calibrated_components(
         ia = z_idx.get(c.zone_a)
         ib = z_idx.get(c.zone_b)
         if ia is not None and ib is not None and ia != ib:
-            edge_lookup[ci] = round(p[spec.g_edge_idx[ei]], 2)
+            g_slot = spec.slots[spec.g_edge_idx[ei]]
+            if g_slot.active:
+                edge_lookup[ci] = round(p[g_slot.idx], 2)
             ei += 1
 
     couplings_out = [
@@ -1647,13 +1723,22 @@ def fit_thermal_model(
         u_out_scales=baseline_u_out_scales,
         solar_mults=baseline_solar_mults,
     )
+    cal_u_out_scales = (
+        {
+            z.id: baseline_u_out_scales.get(z.id, 1.0)
+            for i, z in enumerate(config.zones)
+            if i in frozen_zones and z.id in baseline_u_out_scales
+        }
+        if baseline_u_out_scales
+        else None
+    )
     calibrated_metrics = _evaluate_held_out(
         cal_config,
         dataset,
         split_idx,
         total_steps,
         frozen_zones,
-        u_out_scales=None,
+        u_out_scales=cal_u_out_scales,
         solar_mults=solar_mults,
     )
 

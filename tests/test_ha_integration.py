@@ -3108,3 +3108,210 @@ def test_recorder_loader_and_calibration_wizard_and_services():
             init_mod.async_run_calibration = orig_init_run
 
     asyncio.run(_run())
+
+
+def test_calibration_stats_fallback_kw_frozen_observer_and_merge_revert():
+    from datetime import datetime, timedelta, timezone
+
+    states_map = {
+        "binary_sensor.comp": ("off", {}),
+        "sensor.hp_status": ("no_request", {}),
+        "sensor.hp_out": ("0.0", {}),
+        "sensor.t_out": ("3.0", {}),
+        "sensor.t_liv": ("21.0", {}),
+        "sensor.t_bed": ("unavailable", {}),
+        "switch.v_liv": ("off", {}),
+        "switch.v_bed": ("off", {}),
+    }
+
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        ha_exc = types.ModuleType("homeassistant.exceptions")
+        ha_exc.HomeAssistantError = RuntimeError
+        sys.modules["homeassistant.exceptions"] = ha_exc
+
+        ha_rec = types.ModuleType("homeassistant.components.recorder")
+        ha_rec_hist = types.ModuleType("homeassistant.components.recorder.history")
+        ha_rec_stats = types.ModuleType("homeassistant.components.recorder.statistics")
+
+        now_utc = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+        start_utc = now_utc - timedelta(days=14)
+        purge_cutoff = now_utc - timedelta(days=10)
+
+        def _make_state(eid, st, ts, attrs=None):
+            return types.SimpleNamespace(
+                entity_id=eid, state=str(st), last_updated=ts, last_changed=ts, attributes=attrs or {}
+            )
+
+        # Simulate purge_keep_days=10: hundreds of raw states in recent 10 days, None in first 4 days!
+        recent_out = [
+            _make_state("sensor.t_out", 4.0, purge_cutoff + timedelta(hours=h))
+            for h in range(60)
+        ]
+        recent_hp_out = [
+            _make_state("sensor.hp_out", 8.2, purge_cutoff + timedelta(hours=h))
+            for h in range(60)
+        ]
+        hist_map = {
+            "sensor.t_out": recent_out,
+            "sensor.hp_out": recent_hp_out,
+            "binary_sensor.comp": [_make_state("binary_sensor.comp", "on", start_utc)],
+            "sensor.hp_status": [_make_state("sensor.hp_status", "heating", start_utc)],
+            "sensor.t_liv": [_make_state("sensor.t_liv", 21.0, start_utc)],
+            "switch.v_liv": [_make_state("switch.v_liv", "on", start_utc)],
+        }
+        # Hourly statistics cover the older 4 days; rows omit unit_of_measurement (like real HA stats)
+        stats_calls = []
+
+        def _fake_stats(hass, s, e, eids, period, units, types_arg):
+            stats_calls.append(set(eids))
+            out = {}
+            if "sensor.t_out" in eids:
+                out["sensor.t_out"] = [
+                    {"start": start_utc + timedelta(hours=h), "mean": 1.5}
+                    for h in range(24 * 4 + 2)
+                ]
+            if "sensor.hp_out" in eids:
+                out["sensor.hp_out"] = [
+                    {"start": start_utc + timedelta(hours=h), "mean": 7.5}
+                    for h in range(24 * 4 + 2)
+                ]
+            return out
+
+        class _FakeRec:
+            async def async_add_executor_job(self, fn, *args):
+                return fn(*args)
+
+        ha_rec.get_instance = lambda hass: _FakeRec()
+        ha_rec_hist.get_significant_states = lambda hass, s, e, entity_ids=None, **kw: {
+            eid: hist_map.get(eid, []) for eid in (entity_ids or [])
+        }
+        ha_rec_stats.statistics_during_period = _fake_stats
+
+        sys.modules["homeassistant.components.recorder"] = ha_rec
+        sys.modules["homeassistant.components.recorder.history"] = ha_rec_hist
+        sys.modules["homeassistant.components.recorder.statistics"] = ha_rec_stats
+
+        cal_mod = importlib.import_module("custom_components.hydronic_mpc.calibration")
+        eng_cal = importlib.import_module("custom_components.hydronic_mpc.engine.calibration")
+        models_mod = importlib.import_module("custom_components.hydronic_mpc.engine.models")
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+
+        hass = HomeAssistant(states_map)
+        entry_data = {
+            "hub_name": "Test Hub",
+            "compressor_entity": "binary_sensor.comp",
+            "hp_status_entity": "sensor.hp_status",
+            "hp_heat_output_entity": "sensor.hp_out",
+            "outdoor_temp_entity": "sensor.t_out",
+            "zones": [
+                {
+                    "id": "living",
+                    "name": "Living",
+                    "temp_entity": "sensor.t_liv",
+                    "valve_entities": ["switch.v_liv"],
+                    "hydraulic_weight": 5.0,
+                    "u_out_wk": 20.0,
+                },
+                {
+                    "id": "bedroom",
+                    "name": "Bedroom",
+                    "temp_entity": "sensor.t_bed",
+                    "valve_entities": ["switch.v_bed"],
+                    "hydraulic_weight": 2.0,
+                    "u_out_wk": 12.0,
+                },
+            ],
+            "uncontrolled_zones": [],
+            "couplings": [],
+        }
+        entry = ConfigEntry("cal_entry_2", entry_data, options={})
+        hass.config_entries = types.SimpleNamespace(
+            async_entries=lambda dom: [entry],
+            async_update_entry=lambda e, options=None: setattr(e, "options", options),
+        )
+
+        # 1. Verify statistics fallback triggered despite 60 raw points, and 7.5 kW -> 7500 W
+        sys_cfg = cal_mod.build_system_config_from_dict(hass, entry_data, entry_data)
+        ds = await cal_mod.async_load_calibration_dataset(
+            hass, sys_cfg, entry_data, days=14, now_utc=now_utc
+        )
+        assert stats_calls and {"sensor.t_out", "sensor.hp_out"}.issubset(stats_calls[0])
+        assert ds.valid_step[12] is True
+        assert ds.t_out[12] == 1.5
+        assert ds.hp_heat_w[12] == 7500.0
+
+        # 2. Frozen zone preserves its online u_out_scale & solar_mult when applying calibration
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        coord.observer.u_out_scale["living"] = 1.30
+        coord.observer.u_out_scale["bedroom"] = 1.42
+        coord.observer.solar_mult["bedroom"] = 0.78
+
+        diag = eng_cal.CalibrationDiagnostics(
+            total_hours=336.0,
+            usable_hours=336.0,
+            heating_hours=80.0,
+            cooling_excluded_hours=0.0,
+            t_out_min_c=0.0,
+            t_out_max_c=10.0,
+            t_out_span_c=10.0,
+            zone_stats=[
+                eng_cal.ZoneDataStats("living", "Living", 1.0, 0.5, 10, False),
+                eng_cal.ZoneDataStats("bedroom", "Bedroom", 0.05, 0.0, 0, True),
+            ],
+        )
+        res = eng_cal.CalibrationResult(
+            success=True,
+            improved=True,
+            diagnostics=diag,
+            baseline_metrics=eng_cal.ValidationMetrics(0.4, 0.5, 1.0),
+            calibrated_metrics=eng_cal.ValidationMetrics(0.2, 0.25, 0.4),
+            fitted_zones=[
+                models_mod.ZoneConfig(
+                    id="living",
+                    name="Living",
+                    temp_entity="sensor.t_liv",
+                    valve_entities=["switch.v_liv"],
+                    hydraulic_weight=6.0,
+                    u_out_wk=25.0,
+                ),
+                models_mod.ZoneConfig(
+                    id="bedroom",
+                    name="Bedroom",
+                    temp_entity="sensor.t_bed",
+                    valve_entities=["switch.v_bed"],
+                    hydraulic_weight=2.0,
+                    u_out_wk=12.0,
+                ),
+            ],
+            fitted_uncontrolled_zones=[],
+            fitted_couplings=[],
+            fitted_solar_mults={"living": 1.15, "bedroom": 1.0},
+            param_diffs={"zones": [], "couplings": []},
+        )
+        await cal_mod.async_apply_calibration(hass, entry, coord, res, update_entry=True)
+        assert coord.observer.u_out_scale["living"] == 1.0
+        assert coord.observer.solar_mult["living"] == 1.15
+        assert coord.observer.u_out_scale["bedroom"] == 1.42
+        assert coord.observer.solar_mult["bedroom"] == 0.78
+
+        # 3. Adding a new zone after calibration, then reverting, preserves the new zone via ID merge
+        entry.options["zones"].append(
+            {
+                "id": "office",
+                "name": "Office",
+                "temp_entity": "sensor.t_off",
+                "valve_entities": ["switch.v_off"],
+                "hydraulic_weight": 1.5,
+                "u_out_wk": 9.0,
+            }
+        )
+        await cal_mod.async_revert_calibration(hass, entry, coord, update_entry=True)
+        z_ids = [z["id"] for z in entry.options["zones"]]
+        assert z_ids == ["living", "bedroom", "office"]
+        assert entry.options["zones"][0]["u_out_wk"] == 20.0
+        assert entry.options["zones"][0]["hydraulic_weight"] == 5.0
+        assert entry.options["zones"][2]["u_out_wk"] == 9.0
+        assert coord.observer.u_out_scale["living"] == 1.30
+
+    asyncio.run(_run())

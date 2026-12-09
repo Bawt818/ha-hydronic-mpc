@@ -171,7 +171,7 @@
       "same_coupling_zones": "Zone A and Zone B must be different rooms.",
       "same_pass_through_zone": "Receiving zone and active flow source must be different.",
       "missing_state_entities": "Select at least one switch, binary sensor, or climate entity that indicates when this zone is open.",
-      "calibration_failed": "Calibration could not complete: {error_details}",
+      "calibration_failed": "Calibration could not complete — see details above.",
       "calibration_no_backup": "No pre-calibration backup snapshot is available to revert."
     },
     "step": {

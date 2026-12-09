@@ -94,11 +94,48 @@ def _extract_state_points(
     return dedup
 
 
+def _entity_is_kw(
+    hass: HomeAssistant,
+    entity_id: str | None,
+    pts: list[tuple[float, str, dict[str, Any]]],
+) -> bool:
+    """Return True if an entity's live state or historical attributes report kW/kWh."""
+    if entity_id:
+        st = hass.states.get(entity_id)
+        if st is not None and getattr(st, "attributes", None):
+            unit = str(st.attributes.get("unit_of_measurement", "")).strip().lower()
+            if unit in ("kw", "kwh"):
+                return True
+    for _, _, attrs in reversed(pts):
+        unit = str(attrs.get("unit_of_measurement", "")).strip().lower()
+        if unit:
+            return unit in ("kw", "kwh")
+    return False
+
+
+def _normalize_power_val(
+    num: float,
+    unit: str,
+    *,
+    convert_kw: bool,
+    assume_kw: bool,
+) -> float:
+    if not convert_kw:
+        return num
+    low = unit.strip().lower()
+    if low in ("kw", "kwh"):
+        return num * 1000.0
+    if not low and (assume_kw or (0.1 < num < 50.0)):
+        return num * 1000.0
+    return num
+
+
 def _resample_numeric_zoh(
     pts: list[tuple[float, str, dict[str, Any]]],
     grid: list[float],
     *,
     convert_kw: bool = False,
+    assume_kw: bool = False,
 ) -> list[float | None]:
     """Zero-order hold resampling returning None when latest state is unavailable/missing."""
     out: list[float | None] = [None] * len(grid)
@@ -116,11 +153,12 @@ def _resample_numeric_zoh(
                 try:
                     num = float(s_val)
                     if math.isfinite(num):
-                        if convert_kw:
-                            unit = str(attrs.get("unit_of_measurement", "")).strip().lower()
-                            if unit in ("kw", "kwh"):
-                                num *= 1000.0
-                        cur_val = num
+                        cur_val = _normalize_power_val(
+                            num,
+                            str(attrs.get("unit_of_measurement", "")),
+                            convert_kw=convert_kw,
+                            assume_kw=assume_kw,
+                        )
                 except (TypeError, ValueError):
                     pass
             idx += 1
@@ -189,6 +227,7 @@ def _merge_statistics_fallback(
     grid: list[float],
     *,
     convert_kw: bool = False,
+    assume_kw: bool = False,
 ) -> list[float | None]:
     """Fill missing numeric grid slots from Recorder hourly statistics."""
     if not stats_rows:
@@ -207,8 +246,12 @@ def _merge_statistics_fallback(
             continue
         if not math.isfinite(num):
             continue
-        if convert_kw and row.get("unit_of_measurement") in ("kW", "kWh", "kw", "kwh"):
-            num *= 1000.0
+        num = _normalize_power_val(
+            num,
+            str(row.get("unit_of_measurement") or ""),
+            convert_kw=convert_kw,
+            assume_kw=assume_kw,
+        )
         stat_pts.append((t, num))
     if not stat_pts:
         return series
@@ -311,38 +354,39 @@ async def async_load_calibration_dataset(
     n_steps = int(round((end_ts - start_ts) / _DT_S)) + 1
     grid = [start_ts + k * _DT_S for k in range(n_steps)]
 
-    # Numeric sensors with optional long-term statistics fallback
+    # Numeric sensors with optional long-term statistics fallback when grid has gaps
     outdoor_eid = hub_data.get(CONF_OUTDOOR_TEMP_ENTITY)
     heat_out_eid = hub_data.get(CONF_HP_HEAT_OUTPUT_ENTITY)
-    stat_eids: set[str] = set()
-    if isinstance(outdoor_eid, str) and outdoor_eid:
-        stat_eids.add(outdoor_eid)
-    if isinstance(heat_out_eid, str) and heat_out_eid:
-        stat_eids.add(heat_out_eid)
-    for g in config.gains:
-        if g.gain_type == "power_sensor" and g.entity_id:
-            stat_eids.add(g.entity_id)
 
     t_out_raw = (
         _resample_numeric_zoh(points_by_entity.get(outdoor_eid, []), grid)
         if outdoor_eid
         else [None] * n_steps
     )
+    heat_pts = points_by_entity.get(heat_out_eid, []) if heat_out_eid else []
+    heat_is_kw = _entity_is_kw(hass, heat_out_eid, heat_pts) if heat_out_eid else False
     hp_heat_raw = (
-        _resample_numeric_zoh(points_by_entity.get(heat_out_eid, []), grid, convert_kw=True)
+        _resample_numeric_zoh(heat_pts, grid, convert_kw=True, assume_kw=heat_is_kw)
         if heat_out_eid
         else [None] * n_steps
     )
 
-    sparse_stats_eids = [
-        eid
-        for eid in sorted(stat_eids)
-        if sum(
-            1
-            for _ in points_by_entity.get(eid, [])
-        )
-        < max(6, int(days) * 2)
-    ]
+    power_gain_series: dict[str, list[float | None]] = {}
+    for g in config.gains:
+        if g.gain_type == "power_sensor" and g.entity_id and g.entity_id not in power_gain_series:
+            power_gain_series[g.entity_id] = _resample_numeric_zoh(
+                points_by_entity.get(g.entity_id, []), grid
+            )
+
+    sparse_stats_eids: list[str] = []
+    if isinstance(outdoor_eid, str) and outdoor_eid and any(v is None for v in t_out_raw):
+        sparse_stats_eids.append(outdoor_eid)
+    if isinstance(heat_out_eid, str) and heat_out_eid and any(v is None for v in hp_heat_raw):
+        sparse_stats_eids.append(heat_out_eid)
+    for eid, series in sorted(power_gain_series.items()):
+        if eid not in sparse_stats_eids and any(v is None for v in series):
+            sparse_stats_eids.append(eid)
+
     stats_data: dict[str, list[dict[str, Any]]] = {}
     if sparse_stats_eids:
         def _fetch_stats() -> dict[str, list[dict[str, Any]]]:
@@ -365,8 +409,17 @@ async def async_load_calibration_dataset(
         t_out_raw = _merge_statistics_fallback(t_out_raw, stats_data[outdoor_eid], grid)
     if heat_out_eid and heat_out_eid in stats_data:
         hp_heat_raw = _merge_statistics_fallback(
-            hp_heat_raw, stats_data[heat_out_eid], grid, convert_kw=True
+            hp_heat_raw,
+            stats_data[heat_out_eid],
+            grid,
+            convert_kw=True,
+            assume_kw=heat_is_kw,
         )
+    for eid in list(power_gain_series):
+        if eid in stats_data:
+            power_gain_series[eid] = _merge_statistics_fallback(
+                power_gain_series[eid], stats_data[eid], grid
+            )
 
     # Room temperatures
     t_meas_by_zone = [
@@ -570,9 +623,9 @@ async def async_load_calibration_dataset(
         if not gain.entity_id:
             continue
         if gain.gain_type == "power_sensor":
-            num_s = _resample_numeric_zoh(points_by_entity.get(gain.entity_id, []), grid)
-            if gain.entity_id in stats_data:
-                num_s = _merge_statistics_fallback(num_s, stats_data[gain.entity_id], grid)
+            num_s = power_gain_series.get(gain.entity_id) or _resample_numeric_zoh(
+                points_by_entity.get(gain.entity_id, []), grid
+            )
             w_series = [
                 max(0.0, v * gain.efficiency) if (v is not None and math.isfinite(v)) else 0.0
                 for v in num_s
@@ -758,9 +811,17 @@ async def async_apply_calibration(
         ),
     }
 
+    frozen_ids = {
+        zs.zone_id
+        for zs in result.diagnostics.zone_stats
+        if zs.frozen_due_to_missing_data
+    }
     for fz in result.fitted_zones:
+        if fz.id in frozen_ids:
+            continue
         coordinator.observer.u_out_scale[fz.id] = 1.0
-        coordinator.observer.solar_mult[fz.id] = float(result.fitted_solar_mults.get(fz.id, 1.0))
+        if fz.id in result.fitted_solar_mults:
+            coordinator.observer.solar_mult[fz.id] = float(result.fitted_solar_mults[fz.id])
 
     await coordinator.async_save_storage()
     new_options = build_calibrated_options(entry.data, src_opts, result)
@@ -784,19 +845,52 @@ async def async_revert_calibration(
 
     src_opts = base_options if base_options is not None else entry.options
     restored = copy.deepcopy(dict(src_opts))
-    restored[CONF_ZONES] = copy.deepcopy(backup.get("zones", []))
-    restored[CONF_UNCONTROLLED_ZONES] = copy.deepcopy(backup.get("uncontrolled_zones", []))
-    restored[CONF_COUPLINGS] = copy.deepcopy(backup.get("couplings", []))
-    for key in (CONF_WINDOWS, CONF_GAINS):
+    for key in (CONF_ZONES, CONF_UNCONTROLLED_ZONES, CONF_WINDOWS, CONF_GAINS, CONF_COUPLINGS):
         if key not in restored:
             restored[key] = copy.deepcopy(entry.data.get(key, []))
     if CONF_TUNING not in restored:
         restored[CONF_TUNING] = copy.deepcopy(entry.data.get(CONF_TUNING, TuningConfig().to_dict()))
 
+    # Merge backed-up calibrated fields by ID so post-calibration structural edits are preserved
+    backup_z_map = {z.get("id"): z for z in (backup.get("zones") or []) if z.get("id")}
+    for z_dict in restored[CONF_ZONES]:
+        bz = backup_z_map.get(z_dict.get("id"))
+        if bz is None:
+            continue
+        for field_key in (
+            "hydraulic_weight",
+            "pass_through_links",
+            "c_slab_mj_k",
+            "c_air_mj_k",
+            "g_sa_wk",
+            "u_out_wk",
+            "base_gain_w",
+            "fallback_solar_area_m2",
+        ):
+            if field_key in bz:
+                z_dict[field_key] = copy.deepcopy(bz[field_key])
+
+    backup_u_map = {
+        u.get("id"): u for u in (backup.get("uncontrolled_zones") or []) if u.get("id")
+    }
+    for u_dict in restored[CONF_UNCONTROLLED_ZONES]:
+        bu = backup_u_map.get(u_dict.get("id"))
+        if bu is not None and "hydraulic_weight" in bu:
+            u_dict["hydraulic_weight"] = bu["hydraulic_weight"]
+
+    backup_c_map = {c.get("id"): c for c in (backup.get("couplings") or []) if c.get("id")}
+    for c_dict in restored[CONF_COUPLINGS]:
+        bc = backup_c_map.get(c_dict.get("id"))
+        if bc is not None and "conductance_wk" in bc:
+            c_dict["conductance_wk"] = bc["conductance_wk"]
+
+    current_zone_ids = {z.get("id") for z in restored[CONF_ZONES] if z.get("id")}
     for zid, val in (backup.get("u_out_scale") or {}).items():
-        coordinator.observer.u_out_scale[str(zid)] = float(val)
+        if str(zid) in current_zone_ids:
+            coordinator.observer.u_out_scale[str(zid)] = float(val)
     for zid, val in (backup.get("solar_mult") or {}).items():
-        coordinator.observer.solar_mult[str(zid)] = float(val)
+        if str(zid) in current_zone_ids:
+            coordinator.observer.solar_mult[str(zid)] = float(val)
 
     coordinator.calibration_backup = None
     await coordinator.async_save_storage()
