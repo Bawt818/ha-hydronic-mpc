@@ -1,21 +1,5 @@
 # Configuration Reference
 
-## 8. Auto-Calibrate Model from History *(Built-In System Identification)*
-
-Open **Configure → Auto-Calibrate Model from History** to fit your installation's thermal and hydraulic parameters directly from Home Assistant Recorder history in pure Python (no external packages required):
-
-- **Settings:** Choose history window (`3–30` days, default `10`), and toggle which parameter groups to optimize (`fit_hydraulic_weights`, `fit_thermal_mass`, `fit_solar`, plus `fit_couplings` / `fit_pass_through` when configured). Uncheck **Fit Hydraulic Loop Weights** if you entered exact rotameter flow readings.
-- **Windowless Solar Fallback:** Zones with configured **Windows & Shutters** fit `solar_mult`; zones without configured windows fit an effective GHI solar aperture (`fallback_solar_area_m2`) that is automatically superseded as soon as you add real windows later.
-- **Validation & Guarded Apply:** Splits usable history 70% train / 30% held-out validation, reports Baseline vs. Calibrated 4h/6h/open-loop RMSE and a parameter diff, and defaults **Apply** to OFF if held-out 4h RMSE did not improve.
-- **1-Click Revert:** Applying saves a pre-calibration snapshot (`zones`, `uncontrolled_zones`, `couplings`, `u_out_scale`, `solar_mult`) so **Configure → Auto-Calibrate Model → Revert Last Calibration** restores everything cleanly.
-
-### Developer Tools Actions
-
-- `hydronic_mpc.calibrate_model`: Supports `days`, fit toggles, `apply` (default `false` for safe dry-run comparisons), and `force` (default `false` to prevent applying non-improving fits). Returns full diagnostics, validation metrics, and parameter diffs as response data.
-- `hydronic_mpc.revert_calibration`: Restores the pre-calibration backup snapshot.
-
----
-
 [← Getting Started](getting-started.md) | [Back to README](../README.md) | [Next: Scheduling & PV →](scheduling-and-pv.md)
 
 After initial setup, open **Settings → Devices & Services → Hydronic Coupled MPC → Configure** to access the Options menu. Changes are staged across menus and applied together when you choose **Save & Finish**.
@@ -240,7 +224,8 @@ See [Tuning, Advanced Features & Troubleshooting](tuning-and-advanced.md) for wh
 
 Open **Configure → Auto-Calibrate Model from History** to fit your installation's thermal and hydraulic parameters directly from Home Assistant Recorder history in pure Python (no external packages required):
 
-- **Settings:** Choose history window (`3–30` days, default `10`), and toggle which parameter groups to optimize (`fit_hydraulic_weights`, `fit_thermal_mass`, `fit_solar`, plus `fit_couplings` / `fit_pass_through` when configured). Uncheck **Fit Hydraulic Loop Weights** if you entered exact rotameter flow readings.
+- **Settings:** Choose history window (`3–30` days, default `10`), and toggle which parameter groups to optimize (`fit_hydraulic_weights`, `fit_solar`, plus `fit_couplings`, `fit_pass_through`, `exclude_high_watt_gains`, and optional ±25% `fit_thermal_mass` which is off by default). Uncheck **Fit Hydraulic Loop Weights** if you entered exact rotameter flow readings.
+- **High-Wattage Step-Gain Exclusion:** When `exclude_high_watt_gains` is enabled (default), periods where fixed-wattage `state_step` gains ≥ 1500 W (such as a wood stove or fireplace) are active plus a 6-hour thermal cooldown tail are excluded from the loss without breaking multi-day slab continuity.
 - **Windowless Solar Fallback:** Zones with configured **Windows & Shutters** fit `solar_mult`; zones without configured windows fit an effective GHI solar aperture (`fallback_solar_area_m2`) that is automatically superseded as soon as you add real windows later.
 - **Validation & Guarded Apply:** Splits usable history 70% train / 30% held-out validation, reports Baseline vs. Calibrated 4h/6h/open-loop RMSE and a parameter diff, and defaults **Apply** to OFF if held-out 4h RMSE did not improve.
 - **1-Click Revert:** Applying saves a pre-calibration snapshot (`zones`, `uncontrolled_zones`, `couplings`, `u_out_scale`, `solar_mult`) so **Configure → Auto-Calibrate Model → Revert Last Calibration** restores everything cleanly.

@@ -115,6 +115,18 @@ Expand **Thermal & Hydraulic Fine-Tuning** only if:
 
 Once you finish adding your zones, click **Submit**. Your Hub device and one Device per Zone will appear immediately, with **Shadow Mode (Log Only)** turned **ON** by default.
 
+### Step 3: Auto-Calibrate Model from History *(Recommended)*
+
+Before relying on live control, open **Configure → Auto-Calibrate Model from History** (or call `hydronic_mpc.calibrate_model` in **Developer Tools → Actions**) to fit your hydraulic loop weights, outdoor heat loss (`u_out_wk`), baseline internal gains, solar gain (even before adding Windows), configured couplings, and pass-through links directly from Home Assistant Recorder history.
+
+* **When to run:** If your temperature sensors, valve relays, and heat pump entities already have **7–14 days** of heating history in HA Recorder, you can calibrate right away on Day 1. Otherwise, let the integration sit in **Shadow Mode** for a week while your existing thermostats collect clean history first.
+* **What makes good calibration data:** Model accuracy depends heavily on rich, well-excited history:
+  * **Zones opening separately:** History where rooms open and close independently (for example, under existing wall thermostats or VTherm before enabling MPC valve batching) identifies per-room hydraulic weights much more cleanly than history where every valve opens together.
+  * **Minimal unmodeled heat disturbances:** Avoid heavy fireplace/wood-stove use or long open-window periods during the calibration window. (If a fireplace is configured as a ≥ 1500 W `state_step` gain, Auto-Calibrate automatically excludes active burns plus a 6-hour cooldown, though lingering heat in masonry walls can still slightly soften results.)
+  * **Varied outdoor temperatures & active heating:** A wider outdoor temperature swing helps separate outdoor heat loss (`u_out_wk`) from baseline internal gains.
+  * **Calibrating in deep winter is fine:** Even if winter sun is weak (e.g., cloudy December), low-solar zones are automatically guarded against drift, and the live EKF continuously adapts `solar_mult` (and `u_out_scale`) online once sunnier weather arrives.
+* **Safety & Rollback:** Calibration splits history 70% train / 30% strictly held-out validation, previews before/after 4h/6h/open-loop RMSE and parameter tables, and saves a 1-click rollback snapshot (**Revert Last Calibration** / `hydronic_mpc.revert_calibration`) before applying. If you entered measured manifold rotameter flow rates, uncheck **Fit Hydraulic Loop Weights** so they remain fixed.
+
 ---
 
 ## Shadow Mode Onboarding Checklist (3–7 Days)
@@ -141,10 +153,6 @@ During Shadow Mode, verify the following:
 5. **Recommended Valves & Decision Reasons**
    - Inspect `binary_sensor.<zone>_recommended_valve` and `sensor.<zone>_decision_reason` against your intuition (see the [Decision Reason Reference](entities-and-dashboards.md#decision-reason-reference)).
    - Verify `sensor.<hub>_active_hydraulic_flow_fraction` stays healthy and rooms are not constantly stuck in `min_flow_blocked`.
-6. **Auto-Calibrate Model from History *(Recommended after 3–7 days, or Day 1 if Recorder history already exists)***
-   - Open **Configure → Auto-Calibrate Model from History** (or call `hydronic_mpc.calibrate_model` in **Developer Tools → Actions**).
-   - The built-in fitter analyzes up to 10 days of Recorder history (splitting 70% train / 30% strictly held-out validation), fits hydraulic weights, outdoor heat loss, baseline internal gain, solar gain (even before you add Windows), configured couplings, and pass-through links, and shows before/after RMSE before you choose **Apply** (with 1-click **Revert** always available).
-   - If you entered exact rotameter flow readings, simply uncheck **Fit Hydraulic Loop Weights** so they stay fixed while the thermal model calibrates around them.
 
 ---
 

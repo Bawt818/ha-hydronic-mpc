@@ -103,7 +103,7 @@ flowchart LR
 | Guide | What It Covers |
 | :--- | :--- |
 | [**Getting Started**](docs/getting-started.md) | Hardware/topology compatibility matrix, minimal vs. optional sensors, initial setup wizard, and the 3–7 day Shadow Mode onboarding checklist. |
-| [**Configuration Reference**](docs/configuration.md) | Complete UI reference for all 7 Options menus (Hub, Zones, Windows & Shutters, Internal Gains, Inter-Room Couplings, Schedule & PV, Optimizer & Safety Tuning). |
+| [**Configuration Reference**](docs/configuration.md) | Complete UI reference for all 8 Options menus (Hub, Zones, Windows & Shutters, Internal Gains, Inter-Room Couplings, Schedule & PV, Optimizer & Safety Tuning, and Auto-Calibrate). |
 | [**Scheduling & PV Pre-Charging**](docs/scheduling-and-pv.md) | Comfort/Eco presets, HACS Scheduler Card auto-discovery vs. HA `schedule.*` helpers, adaptive cold-weather setback, morning solar forgiveness, and daytime PV pre-charging. |
 | [**Entities & Dashboards**](docs/entities-and-dashboards.md) | Complete catalog of Hub & Zone entities, attributes, all `decision_reason` codes, and copy-pasteable native HA + optional Scheduler Card dashboard YAML. |
 | [**Tuning, Advanced Features & Troubleshooting**](docs/tuning-and-advanced.md) | Hydraulic protection, bounded HP curve nudging, brine-drop trim, post-DHW alignment, passive cooling & dew-point guard, expert weights, and FAQ. |
