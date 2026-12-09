@@ -120,3 +120,45 @@ def test_estimate_pv_watts_day_night_and_clouds():
     assert clear_w > 4000.0
     assert 0.0 < cloudy_w < clear_w * 0.45
 
+
+def test_fallback_solar_area_windowless_and_superseded_by_window():
+    day_dt = datetime(2026, 4, 15, 10, 30, tzinfo=timezone.utc)
+    z_fallback = ZoneConfig(
+        id="office",
+        name="Office",
+        temp_entity="sensor.t_off",
+        valve_entities=["switch.v_off"],
+        fallback_solar_area_m2=1.2,
+    )
+    z_zero = ZoneConfig(
+        id="hall",
+        name="Hall",
+        temp_entity="sensor.t_hall",
+        valve_entities=["switch.v_hall"],
+        fallback_solar_area_m2=0.0,
+    )
+    cfg = SystemConfig(latitude=52.23, longitude=21.01, zones=[z_fallback, z_zero], windows=[])
+    q_sol, ghi_eff = compute_zone_solar_watts(
+        cfg, day_dt, 0.0, "sunny", {}, False, 40.0, solar_multipliers={"office": 1.25}
+    )
+    assert ghi_eff > 200.0
+    assert abs(q_sol["office"] - 1.2 * ghi_eff * 1.25) < 1e-6
+    assert q_sol["hall"] == 0.0
+
+    # Adding an explicit WindowConfig supersedes fallback_solar_area_m2
+    win = WindowConfig(
+        id="w_off",
+        zone_id="office",
+        name="North Window",
+        height_cm=100,
+        width_cm=100,
+        azimuth_deg=0.0,
+        tilt_deg=90.0,
+        shgc=0.5,
+    )
+    cfg_win = SystemConfig(latitude=52.23, longitude=21.01, zones=[z_fallback], windows=[win])
+    q_sol_win, _ = compute_zone_solar_watts(cfg_win, day_dt, 0.0, "sunny", {}, False, 40.0)
+    # North vertical window receives only diffuse + ground reflection (much less than 1.2 * GHI)
+    assert 0.0 < q_sol_win["office"] < 0.4 * (1.2 * ghi_eff)
+
+

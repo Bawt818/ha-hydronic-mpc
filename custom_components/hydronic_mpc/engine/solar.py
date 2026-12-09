@@ -210,6 +210,7 @@ def compute_zone_solar_watts(
         return out, 0.0
 
     night_to_day = is_future_forecast and current_sun_elevation_deg <= 0.0 and el_deg > 5.0
+    windowed_zones = {win.zone_id for win in config.windows}
     for win in config.windows:
         if win.zone_id not in out:
             continue
@@ -240,6 +241,10 @@ def compute_zone_solar_watts(
             * i_poa
         )
         out[win.zone_id] += q_win
+
+    for z in config.zones:
+        if z.id not in windowed_zones and z.fallback_solar_area_m2 > 0.0:
+            out[z.id] = z.fallback_solar_area_m2 * ghi_eff
 
     if solar_multipliers:
         for zid in out:

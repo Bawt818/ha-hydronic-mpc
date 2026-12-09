@@ -153,6 +153,7 @@ class ZoneConfig:
     g_sa_wk: float = 190.0
     u_out_wk: float = 15.0
     base_gain_w: float = 30.0
+    fallback_solar_area_m2: float = 0.0
     operative_alpha: float = 0.72
     target_heat_c: float = 21.5
     target_cool_c: float = 23.5
@@ -197,6 +198,9 @@ class ZoneConfig:
             g_sa_wk=max(10.0, float(data.get("g_sa_wk", 190.0))),
             u_out_wk=max(1.0, float(data.get("u_out_wk", 15.0))),
             base_gain_w=float(data.get("base_gain_w", 30.0)),
+            fallback_solar_area_m2=min(
+                20.0, max(0.0, float(data.get("fallback_solar_area_m2", 0.0)))
+            ),
             operative_alpha=min(0.95, max(0.3, float(data.get("operative_alpha", 0.72)))),
             target_heat_c=float(data.get("target_heat_c", 21.5)),
             target_cool_c=float(data.get("target_cool_c", 23.5)),
