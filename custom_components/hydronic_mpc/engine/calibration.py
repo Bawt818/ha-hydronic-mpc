@@ -20,8 +20,9 @@ _TEMP_MIN_C = 5.0
 _TEMP_MAX_C = 40.0
 _SLAB_MIN_C = 5.0
 _SLAB_MAX_C = 50.0
-_WARMUP_K_AIR = 0.45
-_WARMUP_K_SLAB = 1.50
+_EVAL_OBS_K_AIR = 0.45
+_EVAL_OBS_K_SLAB = 1.50
+_FIRE_AIR_TRACK_K = 0.25
 
 
 @dataclass
@@ -38,11 +39,13 @@ class CalibrationDataset:
     q_sol_base: list[list[float]]  # [T][N] (with solar_mult = 1.0 for windowed zones)
     ghi_eff: list[float]  # [T] effective horizontal GHI (W/m^2)
     q_int: list[list[float]]  # [T][N] mapped explicit internal gains (W)
-    valid_step: list[bool]  # [T] False across gaps, cooling, missing outdoor temp, excluded gains
+    valid_step: list[bool]  # [T] False across gaps, cooling, missing outdoor temp
     has_heat_output_sensor: bool = False
     cooling_excluded_steps: int = 0
     gain_excluded_steps: int = 0
     gain_excluded_names: list[str] = field(default_factory=list)
+    loss_mask: list[bool] | None = None  # [T] False to exclude from loss while keeping rollout continuous
+    air_track_zones: list[list[bool]] | None = None  # [T][N] gentle T_air tracking during active high-watt burns
 
 
 @dataclass
@@ -61,9 +64,9 @@ class CalibrationOptions:
     n_iters: int = 160
     learning_rate: float = 0.05
     huber_delta_c: float = 0.5
-    window_hours: int = 72
-    window_stride_hours: int = 72
-    warmup_hours: int = 4
+    window_hours: int = 168
+    window_stride_hours: int = 168
+    warmup_hours: int = 1
     train_fraction: float = 0.70
     max_elapsed_s: float = 30.0
 
@@ -202,7 +205,12 @@ def analyze_dataset(
     dt_h = dataset.dt_s / 3600.0 if dataset.dt_s > 0 else 0.0
     total_hours = t_len * dt_h
 
-    valid_steps = [i for i, ok in enumerate(dataset.valid_step) if ok]
+    loss_mask = dataset.loss_mask
+    valid_steps = [
+        i
+        for i, ok in enumerate(dataset.valid_step)
+        if ok and (loss_mask is None or loss_mask[i])
+    ]
     usable_hours = len(valid_steps) * dt_h
     heating_steps = sum(1 for i in valid_steps if dataset.hp_heat_w[i] > 1.0)
     heating_hours = heating_steps * dt_h
@@ -377,25 +385,25 @@ def _build_model_spec(
         theta0.append(max(0.0, min(hi, val0)))
         return idx
 
-    # 1. Hydraulic weights (controlled + uncontrolled), aligned with UI selector [0.1, 20.0]
+    # 1. Hydraulic weights (controlled + uncontrolled), bounded sensibly around priors
     w_ctrl_idx: list[int] = []
     for i, z in enumerate(config.zones):
         orig_w = float(z.hydraulic_weight)
         p0 = max(0.1, min(20.0, orig_w))
-        lo = max(0.1, 0.15 * p0)
-        hi = min(20.0, 6.0 * p0)
+        lo = max(0.1, 0.35 * p0)
+        hi = min(20.0, 3.0 * p0)
         active = options.fit_hydraulic_weights and (i not in frozen_zones)
-        reg_w = 5e-3 if zone_transitions[i] == 0 else 5e-4
+        reg_w = 8e-3 if zone_transitions[i] == 0 else 2e-3
         w_ctrl_idx.append(add_log(p0, lo, hi, reg_w, active=active, orig_val=orig_w))
 
     w_unctrl_idx: list[int] = []
     for ui, uz in enumerate(config.uncontrolled_zones):
         orig_uw = float(uz.hydraulic_weight)
         p0 = max(0.1, min(20.0, orig_uw))
-        lo = max(0.1, 0.15 * p0)
-        hi = min(20.0, 6.0 * p0)
+        lo = max(0.1, 0.35 * p0)
+        hi = min(20.0, 3.0 * p0)
         active = options.fit_hydraulic_weights and unctrl_active_varies[ui]
-        w_unctrl_idx.append(add_log(p0, lo, hi, 1e-3, active=active, orig_val=orig_uw))
+        w_unctrl_idx.append(add_log(p0, lo, hi, 2e-3, active=active, orig_val=orig_uw))
 
     ao_w = max(0.0, float(config.tuning.always_on_weight))
 
@@ -811,11 +819,15 @@ def _loss_and_adjoint(
         q_air_const[t] = qa_c
 
     # Count total measured observations after warmup across all windows for loss averaging
+    loss_mask = dataset.loss_mask
+    air_track_zones = dataset.air_track_zones
     obs_count = 0
     for sa, sb in windows:
         w_warmup = min(warmup_steps, max(0, (sb - sa) // 3))
         start_loss = sa + w_warmup
         for t in range(start_loss, sb):
+            if loss_mask is not None and not loss_mask[t]:
+                continue
             tm_t = t_meas[t]
             for i in range(n):
                 ym = tm_t[i]
@@ -848,8 +860,8 @@ def _loss_and_adjoint(
         ts0_unclamped = [False] * n
         for i in range(n):
             raw_ts0 = ta_0[i] + (u_out[i] * (ta_0[i] - tout_0) - b_int[i]) / g_sa[i]
-            lo0 = ta_0[i] - 1.0
-            hi0 = ta_0[i] + 3.0
+            lo0 = ta_0[i] - 0.5
+            hi0 = ta_0[i] + 2.0
             if raw_ts0 <= lo0:
                 ts_0[i] = lo0
             elif raw_ts0 >= hi0:
@@ -862,7 +874,7 @@ def _loss_and_adjoint(
         ts_hist: list[list[float]] = [ts_0] + [[] for _ in range(w_len - 1)]
         ta_unclamped_hist: list[list[bool]] = [[] for _ in range(w_len - 1)]
         ts_unclamped_hist: list[list[bool]] = [[] for _ in range(w_len - 1)]
-        nudged_hist: list[list[bool] | None] = [None] * (w_len - 1)
+        air_tracked_hist: list[list[bool] | None] = [None] * (w_len - 1)
 
         ta_cur = ta_0
         ts_cur = ts_0
@@ -907,17 +919,18 @@ def _loss_and_adjoint(
                     ta_next[i] = ta_raw
                     ta_unc[i] = True
 
-            if step + 1 <= w_warmup:
-                tm_next = t_meas[sa + step + 1]
-                nudged = [False] * n
-                for i in range(n):
-                    ym = tm_next[i]
-                    if ym is not None and math.isfinite(ym):
-                        innov = ym - ta_next[i]
-                        ta_next[i] = ta_next[i] + _WARMUP_K_AIR * innov
-                        ts_next[i] = ts_next[i] + _WARMUP_K_SLAB * innov
-                        nudged[i] = True
-                nudged_hist[step] = nudged
+            if air_track_zones is not None:
+                at_next = air_track_zones[sa + step + 1]
+                if any(at_next):
+                    tm_next = t_meas[sa + step + 1]
+                    tracked = [False] * n
+                    for i in range(n):
+                        if at_next[i]:
+                            ym = tm_next[i]
+                            if ym is not None and math.isfinite(ym):
+                                ta_next[i] = ta_next[i] + _FIRE_AIR_TRACK_K * (ym - ta_next[i])
+                                tracked[i] = True
+                    air_tracked_hist[step] = tracked
 
             ta_hist[step + 1] = ta_next
             ts_hist[step + 1] = ts_next
@@ -931,7 +944,7 @@ def _loss_and_adjoint(
         adj_ts = [0.0] * n
         last_step = w_len - 1
         t_abs_last = sa + last_step
-        if last_step >= w_warmup:
+        if last_step >= w_warmup and (loss_mask is None or loss_mask[t_abs_last]):
             tm_last = t_meas[t_abs_last]
             ta_last = ta_hist[last_step]
             for i in range(n):
@@ -971,10 +984,10 @@ def _loss_and_adjoint(
             adj_q_cpl = [0.0] * n
             adj_q_ufh_t = adj_q_ufh_steps[t_abs]
 
-            nudge_s = nudged_hist[step]
+            tracked_s = air_tracked_hist[step]
             for i in range(n):
-                if nudge_s is not None and nudge_s[i]:
-                    adj_ta_post = (1.0 - _WARMUP_K_AIR) * adj_ta[i] - _WARMUP_K_SLAB * adj_ts[i]
+                if tracked_s is not None and tracked_s[i]:
+                    adj_ta_post = (1.0 - _FIRE_AIR_TRACK_K) * adj_ta[i]
                 else:
                     adj_ta_post = adj_ta[i]
                 adj_ta_raw = adj_ta_post if ta_unc[i] else 0.0
@@ -1014,8 +1027,8 @@ def _loss_and_adjoint(
                 adj_ta_prev[ib] += adj_flow * g_k
                 adj_ta_prev[ia] -= adj_flow * g_k
 
-            # Add observation loss contribution at step (if >= w_warmup)
-            if step >= w_warmup:
+            # Add observation loss contribution at step (if >= w_warmup and unmasked)
+            if step >= w_warmup and (loss_mask is None or loss_mask[t_abs]):
                 tm_s = t_meas[t_abs]
                 for i in range(n):
                     ym = tm_s[i]
@@ -1387,8 +1400,20 @@ def _rollout_eval_states(
                 ym = tm_next[i]
                 if ym is not None and math.isfinite(ym):
                     innov = ym - ta_next[i]
-                    ta_next[i] = max(_TEMP_MIN_C, min(_TEMP_MAX_C, ta_next[i] + _WARMUP_K_AIR * innov))
-                    ts_next[i] = max(_SLAB_MIN_C, min(_SLAB_MAX_C, ts_next[i] + _WARMUP_K_SLAB * innov))
+                    ta_next[i] = max(_TEMP_MIN_C, min(_TEMP_MAX_C, ta_next[i] + _EVAL_OBS_K_AIR * innov))
+                    ts_next[i] = max(_SLAB_MIN_C, min(_SLAB_MAX_C, ts_next[i] + _EVAL_OBS_K_SLAB * innov))
+        elif dataset.air_track_zones is not None:
+            at_next = dataset.air_track_zones[t + 1]
+            if any(at_next):
+                tm_next = dataset.t_meas[t + 1]
+                for i in range(n):
+                    if at_next[i]:
+                        ym = tm_next[i]
+                        if ym is not None and math.isfinite(ym):
+                            ta_next[i] = max(
+                                _TEMP_MIN_C,
+                                min(_TEMP_MAX_C, ta_next[i] + _FIRE_AIR_TRACK_K * (ym - ta_next[i])),
+                            )
 
         ta = ta_next
         ts = ts_next
@@ -1459,6 +1484,7 @@ def _evaluate_held_out(
     r6_sq = 0.0
     r6_cnt = 0
 
+    loss_mask = dataset.loss_mask
     for sa, sb in segments:
         if sb - sa < 2:
             continue
@@ -1488,6 +1514,8 @@ def _evaluate_held_out(
         )
         for off in range(sb - ol_start):
             t_abs = ol_start + off
+            if loss_mask is not None and not loss_mask[t_abs]:
+                continue
             for i in range(n):
                 if i in frozen_zones:
                     continue
@@ -1500,6 +1528,8 @@ def _evaluate_held_out(
         # Rolling 4h
         if sb - sa >= burn_in + h4_steps:
             for s in range(sa + burn_in, sb - h4_steps + 1, steps_per_hour):
+                if loss_mask is not None and not loss_mask[s]:
+                    continue
                 off_s = s - sa
                 p4 = _rollout_eval(
                     config,
@@ -1513,6 +1543,8 @@ def _evaluate_held_out(
                 )
                 for off in range(h4_steps):
                     t_abs = s + off
+                    if loss_mask is not None and not loss_mask[t_abs]:
+                        continue
                     for i in range(n):
                         if i in frozen_zones:
                             continue
@@ -1525,6 +1557,8 @@ def _evaluate_held_out(
         # Rolling 6h
         if sb - sa >= burn_in + h6_steps:
             for s in range(sa + burn_in, sb - h6_steps + 1, steps_per_hour):
+                if loss_mask is not None and not loss_mask[s]:
+                    continue
                 off_s = s - sa
                 p6 = _rollout_eval(
                     config,
@@ -1538,6 +1572,8 @@ def _evaluate_held_out(
                 )
                 for off in range(h6_steps):
                     t_abs = s + off
+                    if loss_mask is not None and not loss_mask[t_abs]:
+                        continue
                     for i in range(n):
                         if i in frozen_zones:
                             continue
@@ -1733,7 +1769,12 @@ def fit_thermal_model(
         )
 
     # Check uncontrolled zone variability
-    valid_steps = [i for i, ok in enumerate(dataset.valid_step) if ok]
+    loss_mask = dataset.loss_mask
+    valid_steps = [
+        i
+        for i, ok in enumerate(dataset.valid_step)
+        if ok and (loss_mask is None or loss_mask[i])
+    ]
     unctrl_varies: list[bool] = []
     for ui in range(len(config.uncontrolled_zones)):
         vals = {dataset.uncontrolled_open[t][ui] for t in valid_steps}

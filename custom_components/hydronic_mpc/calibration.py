@@ -619,15 +619,21 @@ async def async_load_calibration_dataset(
         q_sol_base.append([q_s_map.get(zid, 0.0) for zid in z_ids])
         ghi_eff.append(eff_ghi)
 
-    # Explicit internal heat gains (+ optional masking of high-wattage state_step disturbances)
-    q_int = [[0.0] * len(config.zones) for _ in range(n_steps)]
+    # Explicit internal heat gains (+ optional loss-masking of high-wattage state_step disturbances
+    # without breaking multi-day slab continuity)
+    n_z = len(config.zones)
+    q_int = [[0.0] * n_z for _ in range(n_steps)]
     z_idx = config.zone_index()
     gain_excluded_mask = [False] * n_steps
+    air_track_zones = [[False] * n_z for _ in range(n_steps)]
+    any_air_track = False
     gain_excluded_names: list[str] = []
     cooldown_steps = max(0, int(round(high_watt_gain_cooldown_hours * 3600.0 / _DT_S)))
     for gain in config.gains:
         if not gain.entity_id:
             continue
+        zi = z_idx.get(gain.zone_id)
+        si = z_idx.get(gain.secondary_zone_id) if gain.secondary_zone_id else None
         if gain.gain_type == "power_sensor":
             num_s = power_gain_series.get(gain.entity_id) or _resample_numeric_zoh(
                 points_by_entity.get(gain.entity_id, []), grid
@@ -657,11 +663,15 @@ async def async_load_calibration_dataset(
                     if active_flags[t]:
                         gain_excluded_mask[t] = True
                         cooldown_rem = cooldown_steps
+                        if zi is not None:
+                            air_track_zones[t][zi] = True
+                            any_air_track = True
+                        if si is not None:
+                            air_track_zones[t][si] = True
+                            any_air_track = True
                     elif cooldown_rem > 0:
                         gain_excluded_mask[t] = True
                         cooldown_rem -= 1
-        zi = z_idx.get(gain.zone_id)
-        si = z_idx.get(gain.secondary_zone_id) if gain.secondary_zone_id else None
         frac = max(0.0, min(1.0, gain.secondary_fraction))
         for t in range(n_steps):
             wt = w_series[t]
@@ -674,11 +684,14 @@ async def async_load_calibration_dataset(
             elif zi is not None:
                 q_int[t][zi] += wt
 
+    loss_mask: list[bool] | None = None
     gain_excluded_steps = 0
-    for t in range(n_steps):
-        if gain_excluded_mask[t] and valid_step[t]:
-            valid_step[t] = False
-            gain_excluded_steps += 1
+    if any(gain_excluded_mask):
+        loss_mask = valid_step[:]
+        for t in range(n_steps):
+            if gain_excluded_mask[t] and valid_step[t]:
+                loss_mask[t] = False
+                gain_excluded_steps += 1
 
     return CalibrationDataset(
         dt_s=_DT_S,
@@ -696,6 +709,8 @@ async def async_load_calibration_dataset(
         cooling_excluded_steps=cooling_excluded_steps,
         gain_excluded_steps=gain_excluded_steps,
         gain_excluded_names=gain_excluded_names,
+        loss_mask=loss_mask,
+        air_track_zones=air_track_zones if any_air_track else None,
     )
 
 

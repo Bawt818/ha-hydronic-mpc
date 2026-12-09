@@ -3412,23 +3412,30 @@ def test_calibration_excludes_high_watt_step_gain_cooldown_and_renders_full_summ
         }
         sys_cfg = cal_mod.build_system_config_from_dict(hass, entry_data, entry_data)
 
-        # 1. Default exclude_high_watt_gains=True masks fireplace (10h..12h) + 6h cooldown (..18h) = 8h
+        # 1. Default exclude_high_watt_gains=True masks fireplace (10h..12h) + 6h cooldown (..18h)
+        # in loss_mask while keeping valid_step continuous and tracking air only during active burn
         ds_masked = await cal_mod.async_load_calibration_dataset(
             hass, sys_cfg, entry_data, days=4, now_utc=now_utc, exclude_high_watt_gains=True
         )
         assert ds_masked.gain_excluded_names == ["Fireplace"]
         assert ds_masked.gain_excluded_steps == 8 * 12  # 2h active + 6h cooldown
-        assert ds_masked.valid_step[10 * 12] is False  # active start
-        assert ds_masked.valid_step[17 * 12] is False  # inside 6h cooldown
-        assert ds_masked.valid_step[18 * 12] is True   # after 6h cooldown
-        assert ds_masked.valid_step[30 * 12] is True   # 800W oven is NOT excluded
+        assert ds_masked.valid_step[10 * 12] is True  # rollout stays continuous!
+        assert ds_masked.loss_mask is not None
+        assert ds_masked.loss_mask[10 * 12] is False  # active start excluded from loss
+        assert ds_masked.loss_mask[17 * 12] is False  # inside 6h cooldown excluded from loss
+        assert ds_masked.loss_mask[18 * 12] is True   # after 6h cooldown scored again
+        assert ds_masked.loss_mask[30 * 12] is True   # 800W oven is NOT excluded
+        assert ds_masked.air_track_zones is not None
+        assert ds_masked.air_track_zones[10 * 12][0] is True   # active burn tracks air
+        assert ds_masked.air_track_zones[13 * 12][0] is False  # cooldown is pure open-loop
 
-        # 2. Disabling exclude_high_watt_gains keeps all steps valid
+        # 2. Disabling exclude_high_watt_gains keeps all steps unmasked
         ds_unmasked = await cal_mod.async_load_calibration_dataset(
             hass, sys_cfg, entry_data, days=4, now_utc=now_utc, exclude_high_watt_gains=False
         )
         assert ds_unmasked.gain_excluded_steps == 0
-        assert ds_unmasked.valid_step[10 * 12] is True
+        assert ds_unmasked.loss_mask is None
+        assert ds_unmasked.air_track_zones is None
 
         # 3. Options schema includes exclude_high_watt_gains when has_high_watt_gains=True
         s_with = schemas_mod.calibration_settings_schema(

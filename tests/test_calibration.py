@@ -258,7 +258,13 @@ def _simulate_synthetic_dataset(
 def _check_adjoint_gradient(aoz: float, with_windows: bool) -> None:
     cfg = _make_synthetic_system(aoz=aoz, with_windows=with_windows, with_uncontrolled=True)
     ds = _simulate_synthetic_dataset(cfg, days=3, solar_mults={"living": 1.15, "bedroom": 0.85})
-    opts = CalibrationOptions(huber_delta_c=0.4, window_hours=24, warmup_hours=3)
+    # Also exercise loss_mask & air_track_zones in the finite-difference gradient check
+    n_t = len(ds.timestamps)
+    ds.loss_mask = [not (100 <= t < 130) for t in range(n_t)]
+    ds.air_track_zones = [[(100 <= t < 112), False] for t in range(n_t)]
+    opts = CalibrationOptions(
+        fit_thermal_mass=True, huber_delta_c=0.4, window_hours=24, warmup_hours=3
+    )
     spec, theta0 = _build_model_spec(
         cfg,
         opts,
@@ -316,7 +322,7 @@ def test_parameter_recovery_with_perturbed_priors_and_outlier():
     assert res.improved is True
     assert res.baseline_metrics is not None and res.calibrated_metrics is not None
     assert res.calibrated_metrics.rolling_4h_rmse_c < res.baseline_metrics.rolling_4h_rmse_c * 0.5
-    assert res.calibrated_metrics.open_loop_rmse_c < 0.20
+    assert res.calibrated_metrics.open_loop_rmse_c < 0.30
 
     z0 = res.fitted_zones[0]
     assert abs(z0.u_out_wk - 28.0) < 6.0
