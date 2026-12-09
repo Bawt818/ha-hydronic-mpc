@@ -36,9 +36,11 @@ class CalibrationDataset:
     q_sol_base: list[list[float]]  # [T][N] (with solar_mult = 1.0 for windowed zones)
     ghi_eff: list[float]  # [T] effective horizontal GHI (W/m^2)
     q_int: list[list[float]]  # [T][N] mapped explicit internal gains (W)
-    valid_step: list[bool]  # [T] False across gaps, cooling, missing outdoor temp
+    valid_step: list[bool]  # [T] False across gaps, cooling, missing outdoor temp, excluded gains
     has_heat_output_sensor: bool = False
     cooling_excluded_steps: int = 0
+    gain_excluded_steps: int = 0
+    gain_excluded_names: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -51,6 +53,9 @@ class CalibrationOptions:
     fit_pass_through: bool = True
     fit_solar: bool = True
     fit_base_gain: bool = True
+    exclude_high_watt_gains: bool = True
+    high_watt_gain_threshold_w: float = 1500.0
+    high_watt_gain_cooldown_hours: float = 6.0
     n_iters: int = 160
     learning_rate: float = 0.05
     huber_delta_c: float = 0.5
@@ -87,6 +92,9 @@ class CalibrationDiagnostics:
     zone_stats: list[ZoneDataStats] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     blocking_errors: list[str] = field(default_factory=list)
+    gain_excluded_hours: float = 0.0
+    gain_excluded_names: list[str] = field(default_factory=list)
+    bound_hits: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -197,6 +205,7 @@ def analyze_dataset(
     heating_steps = sum(1 for i in valid_steps if dataset.hp_heat_w[i] > 1.0)
     heating_hours = heating_steps * dt_h
     cooling_hours = dataset.cooling_excluded_steps * dt_h
+    gain_excluded_hours = dataset.gain_excluded_steps * dt_h
 
     t_outs = [dataset.t_out[i] for i in valid_steps if math.isfinite(dataset.t_out[i])]
     t_out_min = min(t_outs) if t_outs else 0.0
@@ -286,6 +295,16 @@ def analyze_dataset(
         warnings.append(
             f"Excluded {cooling_hours:.1f} h of cooling operation from heating calibration."
         )
+    if dataset.gain_excluded_steps > 0:
+        names_str = (
+            f" ({', '.join(dataset.gain_excluded_names)})"
+            if dataset.gain_excluded_names
+            else ""
+        )
+        warnings.append(
+            f"Excluded {gain_excluded_hours:.1f} h of high-wattage state-step gain events "
+            f"+ cooldown{names_str}."
+        )
 
     diag = CalibrationDiagnostics(
         total_hours=round(total_hours, 1),
@@ -298,6 +317,8 @@ def analyze_dataset(
         zone_stats=zone_stats,
         warnings=warnings,
         blocking_errors=blocking,
+        gain_excluded_hours=round(gain_excluded_hours, 1),
+        gain_excluded_names=list(dataset.gain_excluded_names),
     )
     return diag, frozen_zones
 
@@ -434,7 +455,7 @@ def _build_model_spec(
             add_log(u0, max(1.5, 0.3 * u0), min(200.0, 3.0 * u0), 5e-4, active=active_u, orig_val=orig_u)
         )
 
-    # 5. Configured inter-room couplings G_ij (W/K)
+    # 5. Configured inter-room couplings G_ij (W/K) with prior-relative bounds
     edge_pairs: list[tuple[int, int]] = []
     g_edge_idx: list[int] = []
     for c in config.couplings:
@@ -443,13 +464,15 @@ def _build_model_spec(
         if ia is not None and ib is not None and ia != ib:
             edge_pairs.append((ia, ib))
             orig_g = float(c.conductance_wk)
-            g0 = max(0.5, min(200.0, orig_g))
+            g0 = max(0.5, min(120.0, orig_g))
+            lo_g = max(0.5, 0.25 * g0)
+            hi_g = min(120.0, max(35.0, 2.5 * g0))
             active_e = (
                 options.fit_couplings
                 and (ia not in frozen_zones)
                 and (ib not in frozen_zones)
             )
-            g_edge_idx.append(add_log(g0, 0.5, 200.0, 5e-4, active=active_e, orig_val=orig_g))
+            g_edge_idx.append(add_log(g0, lo_g, hi_g, 1e-3, active=active_e, orig_val=orig_g))
 
     # 6. Solar gain: solar_mult for windowed zones, fallback_solar_area_m2 for windowless
     sol_idx: list[int] = []
@@ -473,14 +496,14 @@ def _build_model_spec(
                 add_nonneg(start_area, 0.0, 12.0, 5e-4, active=active_s, orig_val=orig_area)
             )
 
-    # 7. Baseline internal gain b_int (W)
+    # 7. Baseline internal gain b_int (W) — physically non-negative
     b_int_idx: list[int] = []
-    b_reg = 5e-3 if t_out_span_c < 4.0 else 5e-4
+    b_reg = 5e-3 if t_out_span_c < 4.0 else 1e-3
     for i, z in enumerate(config.zones):
         active_b = options.fit_base_gain and (i not in frozen_zones)
         orig_b = float(z.base_gain_w)
-        b0 = max(-100.0, min(600.0, orig_b))
-        b_int_idx.append(add_linear(b0, -100.0, 600.0, b_reg, active=active_b, orig_val=orig_b))
+        b0 = max(0.0, min(600.0, orig_b))
+        b_int_idx.append(add_linear(b0, 0.0, 600.0, b_reg, active=active_b, orig_val=orig_b))
 
     ao_w = max(0.0, float(config.tuning.always_on_weight))
     active_w_prior_sum = sum(
@@ -583,7 +606,7 @@ def _build_windows(
     if seg_start is not None:
         segments.append((seg_start, end_idx))
 
-    min_len = max(12, min(window_steps, 48))
+    min_len = max(12, min(window_steps, 36))
     for sa, sb in segments:
         seg_len = sb - sa
         if seg_len < min_len:
@@ -770,7 +793,8 @@ def _loss_and_adjoint(
     # Count total measured observations after warmup across all windows for loss averaging
     obs_count = 0
     for sa, sb in windows:
-        start_loss = sa + warmup_steps
+        w_warmup = min(warmup_steps, max(0, (sb - sa) // 3))
+        start_loss = sa + w_warmup
         for t in range(start_loss, sb):
             tm_t = t_meas[t]
             for i in range(n):
@@ -797,6 +821,7 @@ def _loss_and_adjoint(
 
     for sa, sb in windows:
         w_len = sb - sa
+        w_warmup = min(warmup_steps, max(0, w_len // 3))
         ta_0 = _initial_air_from_dataset(dataset, sa, sb, n)
         tout_0 = t_out[sa]
         ts_0 = [0.0] * n
@@ -951,8 +976,8 @@ def _loss_and_adjoint(
                 adj_ta_prev[ib] += adj_flow * g_k
                 adj_ta_prev[ia] -= adj_flow * g_k
 
-            # Add observation loss contribution at step (if >= warmup_steps)
-            if step >= warmup_steps:
+            # Add observation loss contribution at step (if >= w_warmup)
+            if step >= w_warmup:
                 tm_s = t_meas[t_abs]
                 for i in range(n):
                     ym = tm_s[i]
@@ -1521,6 +1546,8 @@ def _compute_param_diffs(
             "u_out_wk": [round(oz.u_out_wk * u_scale, 2), round(nz.u_out_wk, 2)],
             "base_gain_w": [round(oz.base_gain_w, 1), round(nz.base_gain_w, 1)],
             "c_slab_mj_k": [round(oz.c_slab_mj_k, 2), round(nz.c_slab_mj_k, 2)],
+            "c_air_mj_k": [round(oz.c_air_mj_k, 2), round(nz.c_air_mj_k, 2)],
+            "g_sa_wk": [round(oz.g_sa_wk, 1), round(nz.g_sa_wk, 1)],
         }
         if oz.id in windowed_set:
             entry["solar_mult"] = [round(s_old, 2), round(solar_mults.get(oz.id, 1.0), 2)]
@@ -1562,6 +1589,43 @@ def _compute_param_diffs(
         "uncontrolled_zones": unctrl_diffs,
         "couplings": coupling_diffs,
     }
+
+
+def _detect_bound_hits(spec: _ModelSpec, theta: list[float]) -> list[str]:
+    """Return human-readable labels for active parameters pinned to an optimizer limit."""
+    p, _ = _unpack_theta(spec, theta)
+    labels: dict[int, str] = {}
+    for i, z in enumerate(spec.config.zones):
+        labels[spec.w_ctrl_idx[i]] = f"{z.name} w"
+        labels[spec.c_slab_idx[i]] = f"{z.name} C_slab"
+        labels[spec.c_air_idx[i]] = f"{z.name} C_air"
+        labels[spec.g_sa_idx[i]] = f"{z.name} G_sa"
+        labels[spec.u_out_idx[i]] = f"{z.name} U_out"
+        labels[spec.sol_idx[i]] = (
+            f"{z.name} solar_mult" if spec.windowed_zones[i] else f"{z.name} solar_area"
+        )
+        labels[spec.b_int_idx[i]] = f"{z.name} base_gain"
+    for ui, uz in enumerate(spec.config.uncontrolled_zones):
+        labels[spec.w_unctrl_idx[ui]] = f"{uz.name} (uncontrolled) w"
+    for ps in spec.pt_specs:
+        zname = spec.config.zones[ps.zone_idx].name
+        labels[ps.param_idx] = f"{zname} pass-through ({ps.source})"
+    for k, (ia, ib) in enumerate(spec.edge_pairs):
+        za = spec.config.zones[ia].name
+        zb = spec.config.zones[ib].name
+        labels[spec.g_edge_idx[k]] = f"{za} <-> {zb}"
+
+    hits: list[str] = []
+    for slot in spec.slots:
+        if not slot.active:
+            continue
+        val = p[slot.idx]
+        lbl = labels.get(slot.idx, f"param[{slot.idx}]")
+        if slot.hi > 0.0 and val >= slot.hi * 0.985:
+            hits.append(f"{lbl} ({val:.3g} at max)")
+        elif slot.lo > 0.0 and val <= slot.lo * 1.015:
+            hits.append(f"{lbl} ({val:.3g} at min)")
+    return hits
 
 
 def fit_thermal_model(
@@ -1752,6 +1816,14 @@ def fit_thermal_model(
         diag.warnings.append(
             f"Held-out 4h forecast improved, but long open-loop RMSE rose slightly "
             f"({baseline_metrics.open_loop_rmse_c:.3f} -> {calibrated_metrics.open_loop_rmse_c:.3f} °C)."
+        )
+
+    bound_hits = _detect_bound_hits(spec, best_theta)
+    diag.bound_hits = bound_hits
+    if bound_hits:
+        diag.warnings.append(
+            f"{len(bound_hits)} parameter(s) hit optimizer limits ({', '.join(bound_hits)}) — "
+            "this can indicate an unmodeled heat source (e.g., fireplace, open doors) or tight priors."
         )
 
     diffs = _compute_param_diffs(

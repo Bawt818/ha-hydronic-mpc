@@ -322,7 +322,7 @@ def test_parameter_recovery_with_perturbed_priors_and_outlier():
     assert abs(z0.u_out_wk - 28.0) < 6.0
     assert abs(z0.hydraulic_weight - 5.0) < 1.5
     assert abs(z0.fallback_solar_area_m2 - 1.4) < 0.35
-    assert res.fitted_couplings[0].conductance_wk > 12.0
+    assert res.fitted_couplings[0].conductance_wk > 9.5
 
 
 def test_locked_rotameter_weights_remain_constant():
@@ -449,4 +449,41 @@ def test_frozen_zone_disabled_groups_bounds_and_nonfinite_tmeas():
     assert 0.1 <= z0.hydraulic_weight <= 20.0
     for lnk in z1.pass_through_links:
         assert 0.05 <= lnk.weight <= 5.0
+
+
+def test_nonnegative_base_gain_relative_coupling_bounds_and_bound_warnings():
+    true_cfg = _make_synthetic_system(aoz=6.0, with_windows=True, with_uncontrolled=False)
+    true_cfg.zones[0].base_gain_w = 0.0
+    true_cfg.zones[1].base_gain_w = 0.0
+    true_cfg.couplings[0].conductance_wk = 60.0  # far above guess 10.0 (max 35.0)
+    ds = _simulate_synthetic_dataset(
+        true_cfg, days=8, solar_mults={"living": 2.2, "bedroom": 1.0}, noise_std=0.02
+    )
+    # Inject a strong extra cooling bias in living room to try pushing base_gain negative
+    for t in range(len(ds.q_int)):
+        ds.q_int[t][0] += 180.0  # model sees +180W extra input that isn't in T_meas
+
+    guess_cfg = _make_synthetic_system(aoz=6.0, with_windows=True, with_uncontrolled=False)
+    guess_cfg.zones[0].base_gain_w = 40.0
+    guess_cfg.couplings[0].conductance_wk = 10.0  # prior-relative max = max(35, 2.5*10) = 35.0
+
+    res = fit_thermal_model(
+        guess_cfg,
+        ds,
+        CalibrationOptions(n_iters=100, learning_rate=0.08),
+    )
+    assert res.success is True
+    # base_gain_w must never go negative
+    for z in res.fitted_zones:
+        assert z.base_gain_w >= 0.0
+    # Coupling stays within prior-relative upper bound (35.0 W/K)
+    assert 2.5 <= res.fitted_couplings[0].conductance_wk <= 35.01
+    # Bound-hit warnings fire for ceiling hits (solar_mult / coupling) and NOT for base_gain == 0
+    assert res.diagnostics.bound_hits
+    assert not any("base_gain" in h and "at min" in h for h in res.diagnostics.bound_hits)
+    assert any("hit optimizer limits" in w for w in res.diagnostics.warnings)
+    # param_diffs includes c_air_mj_k and g_sa_wk
+    zd0 = res.param_diffs["zones"][0]
+    assert "c_air_mj_k" in zd0 and "g_sa_wk" in zd0
+
 
