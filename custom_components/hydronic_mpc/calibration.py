@@ -277,6 +277,9 @@ async def async_load_calibration_dataset(
     *,
     days: int = 10,
     now_utc: datetime | None = None,
+    exclude_high_watt_gains: bool = True,
+    high_watt_gain_threshold_w: float = 1500.0,
+    high_watt_gain_cooldown_hours: float = 6.0,
 ) -> CalibrationDataset:
     """Fetch Recorder history for all configured entities and align onto a 5-min UTC grid."""
     try:
@@ -616,9 +619,12 @@ async def async_load_calibration_dataset(
         q_sol_base.append([q_s_map.get(zid, 0.0) for zid in z_ids])
         ghi_eff.append(eff_ghi)
 
-    # Explicit internal heat gains
+    # Explicit internal heat gains (+ optional masking of high-wattage state_step disturbances)
     q_int = [[0.0] * len(config.zones) for _ in range(n_steps)]
     z_idx = config.zone_index()
+    gain_excluded_mask = [False] * n_steps
+    gain_excluded_names: list[str] = []
+    cooldown_steps = max(0, int(round(high_watt_gain_cooldown_hours * 3600.0 / _DT_S)))
     for gain in config.gains:
         if not gain.entity_id:
             continue
@@ -633,12 +639,27 @@ async def async_load_calibration_dataset(
         else:
             active_set = {s.lower() for s in gain.active_states}
             str_s = _resample_str_zoh(points_by_entity.get(gain.entity_id, []), grid)
-            w_series = [
-                gain.fixed_watts * gain.efficiency
-                if (st_v is not None and st_v.strip().lower() in active_set)
-                else 0.0
-                for st_v, _ in str_s
+            eff_watts = gain.fixed_watts * gain.efficiency
+            active_flags = [
+                st_v is not None and st_v.strip().lower() in active_set for st_v, _ in str_s
             ]
+            w_series = [eff_watts if act else 0.0 for act in active_flags]
+            if (
+                exclude_high_watt_gains
+                and eff_watts >= high_watt_gain_threshold_w
+                and any(active_flags)
+            ):
+                label = gain.name or gain.entity_id
+                if label not in gain_excluded_names:
+                    gain_excluded_names.append(label)
+                cooldown_rem = 0
+                for t in range(n_steps):
+                    if active_flags[t]:
+                        gain_excluded_mask[t] = True
+                        cooldown_rem = cooldown_steps
+                    elif cooldown_rem > 0:
+                        gain_excluded_mask[t] = True
+                        cooldown_rem -= 1
         zi = z_idx.get(gain.zone_id)
         si = z_idx.get(gain.secondary_zone_id) if gain.secondary_zone_id else None
         frac = max(0.0, min(1.0, gain.secondary_fraction))
@@ -652,6 +673,12 @@ async def async_load_calibration_dataset(
                     q_int[t][zi] += wt * (1.0 - frac)
             elif zi is not None:
                 q_int[t][zi] += wt
+
+    gain_excluded_steps = 0
+    for t in range(n_steps):
+        if gain_excluded_mask[t] and valid_step[t]:
+            valid_step[t] = False
+            gain_excluded_steps += 1
 
     return CalibrationDataset(
         dt_s=_DT_S,
@@ -667,6 +694,8 @@ async def async_load_calibration_dataset(
         valid_step=valid_step,
         has_heat_output_sensor=bool(heat_out_eid and any(v is not None for v in hp_heat_raw)),
         cooling_excluded_steps=cooling_excluded_steps,
+        gain_excluded_steps=gain_excluded_steps,
+        gain_excluded_names=gain_excluded_names,
     )
 
 
@@ -705,8 +734,15 @@ async def async_run_calibration(
     """Load Recorder history and execute pure-Python adjoint model calibration."""
     config = system_config_override or coordinator.system_config
     hub_data = hub_data_override if hub_data_override is not None else coordinator.hub_data_dict()
+    opts = options or CalibrationOptions()
     dataset = await async_load_calibration_dataset(
-        hass, config, hub_data, days=max(2, min(30, int(days)))
+        hass,
+        config,
+        hub_data,
+        days=max(2, min(30, int(days))),
+        exclude_high_watt_gains=opts.exclude_high_watt_gains,
+        high_watt_gain_threshold_w=opts.high_watt_gain_threshold_w,
+        high_watt_gain_cooldown_hours=opts.high_watt_gain_cooldown_hours,
     )
     baseline_u = dict(getattr(coordinator.observer, "u_out_scale", {}) or {})
     baseline_s = dict(getattr(coordinator.observer, "solar_mult", {}) or {})
@@ -714,7 +750,7 @@ async def async_run_calibration(
         lambda: fit_thermal_model(
             config,
             dataset,
-            options or CalibrationOptions(),
+            opts,
             baseline_u_out_scales=baseline_u,
             baseline_solar_mults=baseline_s,
         )
@@ -921,22 +957,44 @@ def format_calibration_summary_markdown(result: CalibrationResult) -> str:
         lines.append("**Warnings:**\n" + "\n".join(f"- {w}" for w in d.warnings))
 
     z_lines: list[str] = []
+    pt_lines: list[str] = []
     for zd in result.param_diffs.get("zones", []):
         w0, w1 = zd["hydraulic_weight"]
         u0, u1 = zd["u_out_wk"]
         b0, b1 = zd["base_gain_w"]
-        extra = ""
+        extra_parts: list[str] = []
         if "solar_mult" in zd:
             s0, s1 = zd["solar_mult"]
-            extra = f", solar_mult `{s0}->{s1}`"
+            extra_parts.append(f"solar_mult `{s0}->{s1}`")
         elif "fallback_solar_area_m2" in zd:
             a0, a1 = zd["fallback_solar_area_m2"]
-            extra = f", solar_area `{a0}->{a1} m²`"
+            extra_parts.append(f"solar_area `{a0}->{a1} m²`")
+        cs = zd.get("c_slab_mj_k")
+        ca = zd.get("c_air_mj_k")
+        gsa = zd.get("g_sa_wk")
+        if cs and ca and gsa and (cs[0] != cs[1] or ca[0] != ca[1] or gsa[0] != gsa[1]):
+            extra_parts.append(
+                f"C_slab `{cs[0]}->{cs[1]}`, C_air `{ca[0]}->{ca[1]}`, G_sa `{gsa[0]}->{gsa[1]}`"
+            )
+        extra = (", " + ", ".join(extra_parts)) if extra_parts else ""
         z_lines.append(
             f"- **{zd['name']}**: w `{w0}->{w1}`, U_out `{u0}->{u1} W/K`, base `{b0}->{b1} W`{extra}"
         )
+        for pt in zd.get("pass_through_links") or []:
+            pt_lines.append(
+                f"- **{zd['name']}** (from `{pt['source']}`): `{pt['before']}->{pt['after']}`"
+            )
     if z_lines:
         lines.append("**Zones:**\n" + "\n".join(z_lines))
+    if pt_lines:
+        lines.append("**Pass-Through Links:**\n" + "\n".join(pt_lines))
+
+    u_lines = [
+        f"- **{ud['name']}**: w `{ud['hydraulic_weight'][0]}->{ud['hydraulic_weight'][1]}`"
+        for ud in result.param_diffs.get("uncontrolled_zones", [])
+    ]
+    if u_lines:
+        lines.append("**Uncontrolled Zones:**\n" + "\n".join(u_lines))
 
     c_lines = [
         f"- **{cd['zone_a']} <-> {cd['zone_b']}**: `{cd['conductance_wk'][0]}->{cd['conductance_wk'][1]} W/K`"

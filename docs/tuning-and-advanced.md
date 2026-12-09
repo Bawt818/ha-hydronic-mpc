@@ -109,10 +109,10 @@ All weights under **Optimizer & Safety Tuning → Expert / Cost Weights** are di
 Hydronic Coupled MPC combines two complementary layers of model learning:
 
 1. **Offline Historical Auto-Calibration (`Configure → Auto-Calibrate Model` / `hydronic_mpc.calibrate_model`):**
-   - Pulls 3–30 days of Home Assistant Recorder history (excluding cooling intervals and treating DHW cycles strictly as `0 W`), splits it 70% train / 30% strictly held-out validation, and fits hydraulic weights, `u_out_wk`, `base_gain_w`, solar gain (`solar_mult` for windowed zones or `fallback_solar_area_m2` for windowless zones), configured couplings, configured pass-through links, and tightly regularized thermal mass (`c_slab_mj_k`, `c_air_mj_k`, `g_sa_wk`).
-   - Uses a pure-Python reverse-mode adjoint Adam optimizer with Huber loss ($\delta = 0.5\text{ °C}$) so occasional open windows or unmapped appliances do not skew the fit.
+   - Pulls 3–30 days of Home Assistant Recorder history (excluding cooling intervals, treating DHW cycles strictly as `0 W`, and by default excluding high-wattage `state_step` gain events ≥ 1500 W such as fireplaces/wood stoves plus a 6-hour thermal cooldown tail via `exclude_high_watt_gains`), splits it 70% train / 30% strictly held-out validation, and fits hydraulic weights, `u_out_wk`, non-negative `base_gain_w`, solar gain (`solar_mult` for windowed zones or `fallback_solar_area_m2` for windowless zones), prior-bounded configured couplings, configured pass-through links, and tightly regularized thermal mass (`c_slab_mj_k`, `c_air_mj_k`, `g_sa_wk`).
+   - Uses a pure-Python reverse-mode adjoint Adam optimizer with Huber loss ($\delta = 0.5\text{ °C}$) and flags any fitted parameter that pins against an optimizer bound (a strong signal of an unmodeled heat source or tight prior).
    - When `always_on_weight == 0`, hydraulic weights are normalized to preserve their prior sum (keeping `min_active_flow_weight` and `min_safe_flow_weight` properly scaled).
-   - Applying calibration resets the live EKF's `u_out_scale` to `1.0`, seeds `solar_mult`, and stores a 1-click rollback snapshot (`hydronic_mpc.revert_calibration`).
+   - Applying calibration resets the live EKF's `u_out_scale` to `1.0` (for non-frozen zones), seeds `solar_mult`, and stores a 1-click rollback snapshot (`hydronic_mpc.revert_calibration`).
 
 2. **Continuous Online EKF Adaptation (`u_out_scale`, `solar_mult`):**
    - Between calibrations, the 3N EKF continuously tracks unmeasured disturbances (`d_bias`) and gently shifts steady quiet-period envelope errors into `u_out_scale` and clear-day solar errors into `solar_mult`.

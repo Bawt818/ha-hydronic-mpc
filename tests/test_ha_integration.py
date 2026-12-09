@@ -3315,3 +3315,172 @@ def test_calibration_stats_fallback_kw_frozen_observer_and_merge_revert():
         assert coord.observer.u_out_scale["living"] == 1.30
 
     asyncio.run(_run())
+
+
+def test_calibration_excludes_high_watt_step_gain_cooldown_and_renders_full_summary():
+    from datetime import datetime, timedelta, timezone
+
+    now_utc = datetime(2026, 2, 10, 12, 0, tzinfo=timezone.utc)
+    start_utc = now_utc - timedelta(days=4)
+
+    class _FakeState:
+        def __init__(self, state, dt, attrs=None):
+            self.state = str(state)
+            self.last_changed = dt
+            self.last_updated = dt
+            self.attributes = attrs or {}
+
+    def _hist_fn(hass, start_dt, end_dt, entity_ids=None, **kwargs):
+        # Fireplace ON from hour 10 to hour 12 (2h); oven ON at hour 30..31 (800W, below 1500W)
+        return {
+            "sensor.t_out": [_FakeState("2.0", start_dt)],
+            "sensor.t_liv": [_FakeState("21.5", start_dt)],
+            "switch.v_liv": [_FakeState("on", start_dt)],
+            "binary_sensor.comp": [_FakeState("on", start_dt)],
+            "sensor.hp_status": [_FakeState("heating", start_dt)],
+            "binary_sensor.fireplace": [
+                _FakeState("off", start_dt),
+                _FakeState("on", start_utc + timedelta(hours=10)),
+                _FakeState("off", start_utc + timedelta(hours=12)),
+            ],
+            "sensor.oven": [
+                _FakeState("off", start_dt),
+                _FakeState("on", start_utc + timedelta(hours=30)),
+                _FakeState("off", start_utc + timedelta(hours=31)),
+            ],
+        }
+
+    async def _run():
+        HomeAssistant, _ = _install_ha_mocks({})
+        rec_mod = types.ModuleType("homeassistant.components.recorder")
+        rec_hist = types.ModuleType("homeassistant.components.recorder.history")
+        rec_stats = types.ModuleType("homeassistant.components.recorder.statistics")
+
+        class _FakeRec:
+            async def async_add_executor_job(self, fn, *args):
+                return fn(*args)
+
+        rec_mod.get_instance = lambda hass: _FakeRec()
+        rec_hist.get_significant_states = _hist_fn
+        rec_stats.statistics_during_period = lambda *a, **kw: {}
+        sys.modules["homeassistant.components.recorder"] = rec_mod
+        sys.modules["homeassistant.components.recorder.history"] = rec_hist
+        sys.modules["homeassistant.components.recorder.statistics"] = rec_stats
+
+        cal_mod = importlib.import_module("custom_components.hydronic_mpc.calibration")
+        eng_cal = importlib.import_module("custom_components.hydronic_mpc.engine.calibration")
+        schemas_mod = importlib.import_module("custom_components.hydronic_mpc.config_schemas")
+
+        hass = HomeAssistant({})
+        entry_data = {
+            "hub_name": "Test Hub",
+            "compressor_entity": "binary_sensor.comp",
+            "hp_status_entity": "sensor.hp_status",
+            "outdoor_temp_entity": "sensor.t_out",
+            "zones": [
+                {
+                    "id": "living",
+                    "name": "Living",
+                    "temp_entity": "sensor.t_liv",
+                    "valve_entities": ["switch.v_liv"],
+                    "hydraulic_weight": 5.0,
+                    "u_out_wk": 20.0,
+                },
+            ],
+            "gains": [
+                {
+                    "id": "fp",
+                    "name": "Fireplace",
+                    "zone_id": "living",
+                    "entity_id": "binary_sensor.fireplace",
+                    "gain_type": "state_step",
+                    "fixed_watts": 2400.0,
+                    "efficiency": 1.0,
+                    "active_states": ["on"],
+                },
+                {
+                    "id": "oven",
+                    "name": "Oven",
+                    "zone_id": "living",
+                    "entity_id": "sensor.oven",
+                    "gain_type": "state_step",
+                    "fixed_watts": 800.0,
+                    "efficiency": 1.0,
+                    "active_states": ["on"],
+                },
+            ],
+        }
+        sys_cfg = cal_mod.build_system_config_from_dict(hass, entry_data, entry_data)
+
+        # 1. Default exclude_high_watt_gains=True masks fireplace (10h..12h) + 6h cooldown (..18h) = 8h
+        ds_masked = await cal_mod.async_load_calibration_dataset(
+            hass, sys_cfg, entry_data, days=4, now_utc=now_utc, exclude_high_watt_gains=True
+        )
+        assert ds_masked.gain_excluded_names == ["Fireplace"]
+        assert ds_masked.gain_excluded_steps == 8 * 12  # 2h active + 6h cooldown
+        assert ds_masked.valid_step[10 * 12] is False  # active start
+        assert ds_masked.valid_step[17 * 12] is False  # inside 6h cooldown
+        assert ds_masked.valid_step[18 * 12] is True   # after 6h cooldown
+        assert ds_masked.valid_step[30 * 12] is True   # 800W oven is NOT excluded
+
+        # 2. Disabling exclude_high_watt_gains keeps all steps valid
+        ds_unmasked = await cal_mod.async_load_calibration_dataset(
+            hass, sys_cfg, entry_data, days=4, now_utc=now_utc, exclude_high_watt_gains=False
+        )
+        assert ds_unmasked.gain_excluded_steps == 0
+        assert ds_unmasked.valid_step[10 * 12] is True
+
+        # 3. Options schema includes exclude_high_watt_gains when has_high_watt_gains=True
+        s_with = schemas_mod.calibration_settings_schema(
+            has_couplings=False, has_pass_through=False, has_high_watt_gains=True
+        )
+        s_without = schemas_mod.calibration_settings_schema(
+            has_couplings=False, has_pass_through=False, has_high_watt_gains=False
+        )
+        s_with_keys = getattr(s_with, "schema", s_with)
+        s_without_keys = getattr(s_without, "schema", s_without)
+        assert any(getattr(k, "schema", k) == "exclude_high_watt_gains" for k in s_with_keys)
+        assert not any(getattr(k, "schema", k) == "exclude_high_watt_gains" for k in s_without_keys)
+
+        # 4. Summary markdown renders thermal mass, pass-through links, and uncontrolled zones
+        res = eng_cal.CalibrationResult(
+            success=True,
+            improved=True,
+            diagnostics=eng_cal.CalibrationDiagnostics(
+                total_hours=96.0,
+                usable_hours=88.0,
+                heating_hours=20.0,
+                cooling_excluded_hours=0.0,
+                t_out_min_c=0.0,
+                t_out_max_c=6.0,
+                t_out_span_c=6.0,
+            ),
+            param_diffs={
+                "zones": [
+                    {
+                        "id": "bedroom",
+                        "name": "Bedroom",
+                        "hydraulic_weight": [2.0, 1.8],
+                        "u_out_wk": [13.0, 12.2],
+                        "base_gain_w": [30.0, 18.0],
+                        "c_slab_mj_k": [5.0, 5.4],
+                        "c_air_mj_k": [1.0, 1.1],
+                        "g_sa_wk": [120.0, 128.0],
+                        "pass_through_links": [{"source": "__aoz__", "before": 0.3, "after": 0.42}],
+                    }
+                ],
+                "uncontrolled_zones": [
+                    {"id": "bath", "name": "Bathroom", "hydraulic_weight": [1.5, 1.7]}
+                ],
+                "couplings": [],
+            },
+        )
+        md = cal_mod.format_calibration_summary_markdown(res)
+        assert "C_slab `5.0->5.4`" in md
+        assert "C_air `1.0->1.1`" in md
+        assert "G_sa `120.0->128.0`" in md
+        assert "**Pass-Through Links:**" in md
+        assert "**Uncontrolled Zones:**" in md
+
+    asyncio.run(_run())
+

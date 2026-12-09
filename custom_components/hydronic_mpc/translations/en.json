@@ -752,12 +752,14 @@
           "fit_thermal_mass": "Fit Slab & Air Thermal Mass",
           "fit_solar": "Fit Solar Gain",
           "fit_couplings": "Fit Inter-Room Couplings",
-          "fit_pass_through": "Fit Pass-Through Pipe Links"
+          "fit_pass_through": "Fit Pass-Through Pipe Links",
+          "exclude_high_watt_gains": "Exclude High-Wattage Step Gains (e.g. Fireplace) + 6h Cooldown"
         },
         "data_description": {
           "fit_hydraulic_weights": "Uncheck if you entered measured manifold rotameter flow rates (L/min) and want to keep them fixed.",
           "fit_thermal_mass": "Fits tightly regularized C_slab, C_air, and G_sa around your floor-area priors.",
-          "fit_solar": "Fits solar_mult for zones with Windows, or a fallback GHI solar aperture for zones without Windows."
+          "fit_solar": "Fits solar_mult for zones with Windows, or a fallback GHI solar aperture for zones without Windows.",
+          "exclude_high_watt_gains": "Discards history while fixed-wattage step gains >= 1500 W (such as a fireplace or wood stove) are active plus a 6-hour cooldown so residual wall/chimney heat does not skew UFH or coupling estimates."
         }
       },
       "calibrate_review": {

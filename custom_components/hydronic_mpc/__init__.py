@@ -50,6 +50,7 @@ def _build_calibrate_schema() -> Any:
             vol.Optional("fit_couplings", default=True): bool,
             vol.Optional("fit_pass_through", default=True): bool,
             vol.Optional("fit_solar", default=True): bool,
+            vol.Optional("exclude_high_watt_gains", default=True): bool,
             vol.Optional("apply", default=False): bool,
             vol.Optional("force", default=False): bool,
         }
@@ -98,6 +99,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
             fit_couplings=bool(data.get("fit_couplings", True)),
             fit_pass_through=bool(data.get("fit_pass_through", True)),
             fit_solar=bool(data.get("fit_solar", True)),
+            exclude_high_watt_gains=bool(data.get("exclude_high_watt_gains", True)),
         )
         result = await async_run_calibration(
             hass,

@@ -867,9 +867,15 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         has_pass_through = any(
             bool(z.get("pass_through_links")) for z in draft.get(CONF_ZONES, [])
         )
+        has_high_watt_gains = any(
+            g.get("gain_type") != "power_sensor"
+            and float(g.get("fixed_watts", 0.0)) * float(g.get("efficiency", 1.0)) >= 1500.0
+            for g in draft.get(CONF_GAINS, [])
+        )
         schema = calibration_settings_schema(
             has_couplings=has_couplings,
             has_pass_through=has_pass_through,
+            has_high_watt_gains=has_high_watt_gains,
         )
 
         if user_input is not None:
@@ -890,6 +896,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                 fit_couplings=bool(user_input.get("fit_couplings", True)),
                 fit_pass_through=bool(user_input.get("fit_pass_through", True)),
                 fit_solar=bool(user_input.get("fit_solar", True)),
+                exclude_high_watt_gains=bool(user_input.get("exclude_high_watt_gains", True)),
             )
             try:
                 result = await async_run_calibration(

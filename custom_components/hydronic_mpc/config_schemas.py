@@ -886,6 +886,7 @@ def calibration_settings_schema(
     *,
     has_couplings: bool,
     has_pass_through: bool,
+    has_high_watt_gains: bool = False,
 ) -> vol.Schema:
     """Build Options Flow schema for configuring historical model calibration."""
     fields: dict[Any, Any] = {
@@ -898,6 +899,8 @@ def calibration_settings_schema(
         fields[vol.Required("fit_couplings", default=True)] = BooleanSelector()
     if has_pass_through:
         fields[vol.Required("fit_pass_through", default=True)] = BooleanSelector()
+    if has_high_watt_gains:
+        fields[vol.Required("exclude_high_watt_gains", default=True)] = BooleanSelector()
     return vol.Schema(fields)
 
 

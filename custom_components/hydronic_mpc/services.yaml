@@ -49,6 +49,14 @@ calibrate_model:
       default: true
       selector:
         boolean:
+    exclude_high_watt_gains:
+      name: Exclude High-Wattage State-Step Gains (+6h Cooldown)
+      description: >-
+        Mask periods where high-wattage fixed-step gains (>= 1500 W, e.g. fireplace or wood stove)
+        are active plus a 6-hour thermal cooldown tail so unmodeled burn variance does not distort UFH parameters.
+      default: true
+      selector:
+        boolean:
     apply:
       name: Apply Fitted Parameters
       description: When false (default), runs in dry-run mode and returns comparison metrics only.
