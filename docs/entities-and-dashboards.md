@@ -81,8 +81,8 @@ Hydronic Coupled MPC creates **one central Hub device** and **one Device per con
 | `dwell_hold_open` | Open | Recently opened and held open until `min_dwell_minutes` elapses. |
 | `at_target` | Closed | Operative temperature is comfortably at or above target. |
 | `overheat_guard` | Closed | Predicted 6-hour coasting peak (e.g., incoming sun or warm slab) exceeds the upper comfort bound; closed proactively to prevent overheating. |
-| `night_coast_down` | Closed | Coasting smoothly into or holding an Eco/night setback period. |
-| `day_deferral` | Closed | Low daytime demand deferred until PV surplus or the synchronized afternoon ramp-up. |
+| `night_coast_down` | Closed | Coasting smoothly into or holding an Eco/night setback period while operative temperature is above the effective Eco floor. |
+| `day_deferral` | Closed | Legacy 3-phase daytime schedule holding at or above the Eco floor until PV surplus or the synchronized afternoon ramp-up. |
 | `coast_to_target` | Closed | Slightly below target now, but existing slab inertia / solar gain will coast the room back to target without opening the valve. |
 | `deferred` | Closed | Slightly below target, but the 8-hour optimizer found closing now has lower total cost (e.g., switching/hydraulic penalty outweighs minor deficit). |
 | `min_flow_blocked` | Closed | Room wants heat, but its `hydraulic_weight` alone is below `min_active_flow_weight` and no other room can safely pair with it right now. |

@@ -58,9 +58,9 @@ You can inspect which source is active and when the next transition occurs on `s
 
 Because the optimizer reads the schedule across the full 8-hour horizon:
 
-- **Predictive Night / Eco Coast-Down (`night_coast_down`):** Stops injecting fresh heat shortly before an upcoming Eco step-down so you do not waste a heating cycle right before bedtime, while avoiding premature cooling hours ahead of the transition.
+- **Predictive Night / Eco Coast-Down (`night_coast_down`):** Proactively closes setback zones while operative temperature is still above the effective Eco floor so you do not waste a heating cycle right before or during Eco, without starving rooms that drop below their Eco floor.
 - **Synchronized Pre-Heat Ramp-Up (`ramp_co_open`):** Before an upcoming Eco → Comfort step-up, the optimizer begins warming rooms ahead of time so operative temperature arrives on schedule—coordinating rooms together so small rooms don't short-cycle the heat pump alone.
-- **Daytime Deferral (`day_deferral`):** During low-demand daytime periods when evening Comfort is still far away and no PV surplus is present, defers unnecessary heating until either PV surplus arrives or the synchronized afternoon ramp-up begins.
+- **Daytime Deferral (`day_deferral`):** In the legacy 3-phase schedule, holds setback zones at or above their Eco floor during low-demand daytime periods when evening Comfort is still far away and no PV surplus is present, waiting until PV surplus arrives or the synchronized afternoon ramp-up begins. Per-zone schedules (`schedule.*` / Scheduler Card) use Eco hold (`night_coast_down`) above the Eco floor and open normally once a room falls below its Eco floor.
 - **Morning Solar Eco-Floor Forgiveness (`solar_morning_forgiveness_c`, default `0.25 °C`):** If a room is slightly below its Eco floor in the morning but strong solar gain is forecast to warm it naturally, the optimizer forgives up to `solar_morning_forgiveness_c` instead of firing a short morning heat-pump cycle.
 
 ---
