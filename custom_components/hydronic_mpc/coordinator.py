@@ -175,6 +175,8 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._debounce_handle: Any = None
         self.hub_device_id: str | None = None
         self._weather_fetcher = WeatherForecastFetcher()
+        self.calibration_backup: dict[str, Any] | None = None
+        self.last_calibration_meta: dict[str, Any] | None = None
 
         self._store: Store[dict[str, Any]] = Store(
             hass, STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}_{entry.entry_id}"
@@ -213,6 +215,18 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 return hub_opts[CONF_LEGACY_LUXTRONIK_CORRECTION_ENTITY]
             return self.entry.data.get(CONF_LEGACY_LUXTRONIK_CORRECTION_ENTITY, default)
         return default
+
+    def hub_data_dict(self) -> dict[str, Any]:
+        """Return effective merged hub configuration dictionary."""
+        merged = dict(self.entry.data)
+        hub_opts = self.entry.options.get(CONF_HUB, {})
+        if isinstance(hub_opts, dict):
+            merged.update(hub_opts)
+        if not merged.get(CONF_HP_OFFSET_ENTITY) and merged.get(
+            CONF_LEGACY_LUXTRONIK_CORRECTION_ENTITY
+        ):
+            merged[CONF_HP_OFFSET_ENTITY] = merged[CONF_LEGACY_LUXTRONIK_CORRECTION_ENTITY]
+        return merged
 
     def _merged_section(self, key: str, default: Any) -> Any:
         if key in self.entry.options:
@@ -326,6 +340,10 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._dhw_ended_ts = float(raw_dhw_ts) if raw_dhw_ts is not None else None
         raw_out_temp = stored.get("last_valid_outdoor_temp")
         self._last_valid_outdoor_temp = float(raw_out_temp) if raw_out_temp is not None else None
+        raw_cal_backup = stored.get("calibration_backup")
+        self.calibration_backup = raw_cal_backup if isinstance(raw_cal_backup, dict) else None
+        raw_cal_meta = stored.get("last_calibration_meta")
+        self.last_calibration_meta = raw_cal_meta if isinstance(raw_cal_meta, dict) else None
         self._apply_runtime_zone_overrides()
 
     async def async_save_storage(self) -> None:
@@ -361,6 +379,8 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 "was_comp_on": self._was_comp_on,
                 "dhw_ended_ts": self._dhw_ended_ts,
                 "last_valid_outdoor_temp": self._last_valid_outdoor_temp,
+                "calibration_backup": self.calibration_backup,
+                "last_calibration_meta": self.last_calibration_meta,
             }
         )
 

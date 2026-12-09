@@ -2,22 +2,173 @@
 from __future__ import annotations
 
 import logging
+from typing import TYPE_CHECKING, Any
 
+import voluptuous as vol
+
+from homeassistant import core as ha_core
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 
+try:
+    from homeassistant.exceptions import HomeAssistantError
+except ImportError:  # pragma: no cover - lightweight test stubs
+    class HomeAssistantError(Exception):  # type: ignore[no-redef]
+        pass
+
+if TYPE_CHECKING:
+    from homeassistant.core import ServiceCall
+
+from .calibration import (
+    async_apply_calibration,
+    async_revert_calibration,
+    async_run_calibration,
+)
 from .const import DOMAIN, PLATFORMS
 from .coordinator import HydronicMPCCoordinator
+from .engine.calibration import CalibrationOptions
 
 _LOGGER = logging.getLogger(__name__)
 
 _HA_PLATFORMS = [Platform(p) for p in PLATFORMS]
+SERVICE_CALIBRATE_MODEL = "calibrate_model"
+SERVICE_REVERT_CALIBRATION = "revert_calibration"
+
+def _build_calibrate_schema() -> Any:
+    if hasattr(vol, "All") and hasattr(vol, "Coerce") and hasattr(vol, "Range"):
+        days_validator = vol.All(vol.Coerce(int), vol.Range(min=3, max=30))
+    else:
+        days_validator = int
+    return vol.Schema(
+        {
+            vol.Optional("entry_id"): str,
+            vol.Optional("days", default=10): days_validator,
+            vol.Optional("fit_hydraulic_weights", default=True): bool,
+            vol.Optional("fit_thermal_mass", default=True): bool,
+            vol.Optional("fit_couplings", default=True): bool,
+            vol.Optional("fit_pass_through", default=True): bool,
+            vol.Optional("fit_solar", default=True): bool,
+            vol.Optional("apply", default=False): bool,
+            vol.Optional("force", default=False): bool,
+        }
+    )
+
+
+def _build_revert_schema() -> Any:
+    return vol.Schema({vol.Optional("entry_id"): str})
+
+
+def _resolve_target_entry(hass: HomeAssistant, entry_id: str | None) -> ConfigEntry:
+    entries = hass.config_entries.async_entries(DOMAIN)
+    if not entries:
+        raise HomeAssistantError("No Hydronic Coupled MPC config entries are loaded.")
+    if entry_id:
+        for entry in entries:
+            if entry.entry_id == entry_id:
+                return entry
+        raise HomeAssistantError(f"Unknown Hydronic Coupled MPC entry_id '{entry_id}'.")
+    if len(entries) > 1:
+        raise HomeAssistantError(
+            "Multiple Hydronic Coupled MPC hubs exist; please specify entry_id."
+        )
+    return entries[0]
+
+
+def _async_register_services(hass: HomeAssistant) -> None:
+    if not hasattr(hass.services, "async_register"):
+        return
+    if not hasattr(hass, "data") or not isinstance(hass.data, dict):
+        return
+    domain_data = hass.data.setdefault(DOMAIN, {})
+    if domain_data.get("services_registered"):
+        return
+
+    async def _handle_calibrate(call: ServiceCall) -> dict[str, Any]:
+        data = dict(call.data)
+        entry = _resolve_target_entry(hass, data.get("entry_id"))
+        coordinator = getattr(entry, "runtime_data", None)
+        if coordinator is None:
+            raise HomeAssistantError("Target config entry coordinator is not ready.")
+
+        opts = CalibrationOptions(
+            fit_hydraulic_weights=bool(data.get("fit_hydraulic_weights", True)),
+            fit_thermal_mass=bool(data.get("fit_thermal_mass", True)),
+            fit_couplings=bool(data.get("fit_couplings", True)),
+            fit_pass_through=bool(data.get("fit_pass_through", True)),
+            fit_solar=bool(data.get("fit_solar", True)),
+        )
+        result = await async_run_calibration(
+            hass,
+            coordinator,
+            days=int(data.get("days", 10)),
+            options=opts,
+        )
+        applied = False
+        if data.get("apply", False):
+            await async_apply_calibration(
+                hass,
+                entry,
+                coordinator,
+                result,
+                force=bool(data.get("force", False)),
+                update_entry=True,
+            )
+            applied = True
+        payload = result.to_dict()
+        payload["applied"] = applied
+        return payload
+
+    async def _handle_revert(call: ServiceCall) -> dict[str, Any]:
+        entry = _resolve_target_entry(hass, call.data.get("entry_id"))
+        coordinator = getattr(entry, "runtime_data", None)
+        if coordinator is None:
+            raise HomeAssistantError("Target config entry coordinator is not ready.")
+        await async_revert_calibration(hass, entry, coordinator, update_entry=True)
+        return {"reverted": True, "entry_id": entry.entry_id}
+
+    supports_opt = getattr(ha_core, "SupportsResponse", None)
+    kwargs_cal: dict[str, Any] = {"schema": _build_calibrate_schema()}
+    kwargs_rev: dict[str, Any] = {"schema": _build_revert_schema()}
+    if supports_opt is not None and hasattr(supports_opt, "OPTIONAL"):
+        kwargs_cal["supports_response"] = supports_opt.OPTIONAL
+        kwargs_rev["supports_response"] = supports_opt.OPTIONAL
+
+    for name, handler, kw in (
+        (SERVICE_CALIBRATE_MODEL, _handle_calibrate, kwargs_cal),
+        (SERVICE_REVERT_CALIBRATION, _handle_revert, kwargs_rev),
+    ):
+        try:
+            hass.services.async_register(DOMAIN, name, handler, **kw)
+        except TypeError:
+            hass.services.async_register(DOMAIN, name, handler)
+
+    domain_data["services_registered"] = True
+
+
+def _async_unregister_services_if_unused(hass: HomeAssistant, unloading_entry_id: str) -> None:
+    if not hasattr(hass, "data") or not isinstance(hass.data, dict):
+        return
+    domain_data = hass.data.get(DOMAIN)
+    if not isinstance(domain_data, dict) or not domain_data.get("services_registered"):
+        return
+    if not hasattr(hass, "config_entries") or not hasattr(hass.config_entries, "async_entries"):
+        return
+    remaining = [
+        e for e in hass.config_entries.async_entries(DOMAIN) if e.entry_id != unloading_entry_id
+    ]
+    if remaining:
+        return
+    if hasattr(hass.services, "async_remove"):
+        hass.services.async_remove(DOMAIN, SERVICE_CALIBRATE_MODEL)
+        hass.services.async_remove(DOMAIN, SERVICE_REVERT_CALIBRATION)
+    domain_data["services_registered"] = False
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Hydronic Coupled MPC from a config entry."""
+    _async_register_services(hass)
     coordinator = HydronicMPCCoordinator(hass, entry)
     await coordinator.async_load_storage()
     await coordinator.async_config_entry_first_refresh()
@@ -49,7 +200,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         coordinator.async_teardown_listeners()
         await coordinator.async_save_storage()
 
-    return await hass.config_entries.async_unload_platforms(entry, _HA_PLATFORMS)
+    unloaded = await hass.config_entries.async_unload_platforms(entry, _HA_PLATFORMS)
+    if unloaded:
+        _async_unregister_services_if_unused(hass, entry.entry_id)
+    return unloaded
 
 
 async def _async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:

@@ -1,0 +1,854 @@
+"""Home Assistant Recorder history loader and calibration apply/revert helpers."""
+from __future__ import annotations
+
+import copy
+from datetime import datetime, timedelta, timezone
+import logging
+import math
+from typing import Any
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+
+try:
+    from homeassistant.exceptions import HomeAssistantError
+except ImportError:  # pragma: no cover - lightweight test stubs
+    class HomeAssistantError(Exception):  # type: ignore[no-redef]
+        pass
+
+from .const import (
+    CONF_CLOUD_COVERAGE_ENTITY,
+    CONF_COMPRESSOR_ENTITY,
+    CONF_COOLING_ACTIVE_ENTITY,
+    CONF_COUPLINGS,
+    CONF_GAINS,
+    CONF_HP_HEAT_OUTPUT_ENTITY,
+    CONF_HP_STATUS_ENTITY,
+    CONF_OUTDOOR_TEMP_ENTITY,
+    CONF_SOLAR_IRRADIANCE_ENTITY,
+    CONF_TUNING,
+    CONF_UNCONTROLLED_ZONES,
+    CONF_WEATHER_ENTITY,
+    CONF_WINDOWS,
+    CONF_ZONES,
+)
+from .engine.calibration import (
+    CalibrationDataset,
+    CalibrationOptions,
+    CalibrationResult,
+    fit_thermal_model,
+)
+from .engine.models import SystemConfig, TuningConfig
+from .engine.solar import compute_zone_solar_watts, solar_position
+from .telemetry import UNAVAILABLE_STATES
+
+_LOGGER = logging.getLogger(__name__)
+_DT_S = 300.0
+
+
+def _parse_ts(raw_ts: Any) -> float | None:
+    if raw_ts is None:
+        return None
+    if isinstance(raw_ts, datetime):
+        dt = raw_ts if raw_ts.tzinfo else raw_ts.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    if isinstance(raw_ts, (int, float)):
+        val = float(raw_ts)
+        return val / 1000.0 if val > 1e11 else val
+    if isinstance(raw_ts, str):
+        try:
+            dt = datetime.fromisoformat(raw_ts)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _extract_state_points(
+    states: list[Any],
+) -> list[tuple[float, str, dict[str, Any]]]:
+    """Normalize Recorder State objects or serialized state dicts into sorted tuples."""
+    pts: list[tuple[float, str, dict[str, Any]]] = []
+    for st in states:
+        if isinstance(st, dict):
+            ts_raw = st.get("last_updated") or st.get("last_changed")
+            val_raw = st.get("state")
+            attrs = st.get("attributes") or {}
+        else:
+            ts_raw = getattr(st, "last_updated", None) or getattr(st, "last_changed", None)
+            val_raw = getattr(st, "state", None)
+            attrs = getattr(st, "attributes", None) or {}
+        ts = _parse_ts(ts_raw)
+        if ts is None or val_raw is None:
+            continue
+        pts.append((ts, str(val_raw), dict(attrs) if isinstance(attrs, dict) else {}))
+    pts.sort(key=lambda x: x[0])
+    dedup: list[tuple[float, str, dict[str, Any]]] = []
+    for item in pts:
+        if not dedup or item[0] > dedup[-1][0]:
+            dedup.append(item)
+        else:
+            dedup[-1] = item
+    return dedup
+
+
+def _resample_numeric_zoh(
+    pts: list[tuple[float, str, dict[str, Any]]],
+    grid: list[float],
+    *,
+    convert_kw: bool = False,
+) -> list[float | None]:
+    """Zero-order hold resampling returning None when latest state is unavailable/missing."""
+    out: list[float | None] = [None] * len(grid)
+    if not pts:
+        return out
+    idx = 0
+    n = len(pts)
+    cur_val: float | None = None
+    for gi, t in enumerate(grid):
+        while idx < n and pts[idx][0] <= t:
+            _, s_val, attrs = pts[idx]
+            if s_val.strip().lower() in UNAVAILABLE_STATES:
+                cur_val = None
+            else:
+                try:
+                    num = float(s_val)
+                    if math.isfinite(num):
+                        if convert_kw:
+                            unit = str(attrs.get("unit_of_measurement", "")).strip().lower()
+                            if unit in ("kw", "kwh"):
+                                num *= 1000.0
+                        cur_val = num
+                except (TypeError, ValueError):
+                    pass
+            idx += 1
+        out[gi] = cur_val
+    return out
+
+
+def _resample_str_zoh(
+    pts: list[tuple[float, str, dict[str, Any]]],
+    grid: list[float],
+) -> list[tuple[str | None, dict[str, Any]]]:
+    """Zero-order hold resampling for string states and attributes."""
+    out: list[tuple[str | None, dict[str, Any]]] = [(None, {})] * len(grid)
+    if not pts:
+        return out
+    idx = 0
+    n = len(pts)
+    cur_state: str | None = None
+    cur_attrs: dict[str, Any] = {}
+    for gi, t in enumerate(grid):
+        while idx < n and pts[idx][0] <= t:
+            _, s_val, attrs = pts[idx]
+            if s_val.strip().lower() in UNAVAILABLE_STATES:
+                cur_state = None
+                cur_attrs = {}
+            else:
+                cur_state = s_val
+                cur_attrs = attrs
+            idx += 1
+        out[gi] = (cur_state, cur_attrs)
+    return out
+
+
+def _resample_bool_zoh(
+    pts: list[tuple[float, str, dict[str, Any]]],
+    grid: list[float],
+    *,
+    normally_closed: bool = True,
+    carry_forward: bool = True,
+) -> list[bool | None]:
+    """Zero-order hold resampling for binary/switch states."""
+    out: list[bool | None] = [None] * len(grid)
+    if not pts:
+        return out
+    idx = 0
+    n = len(pts)
+    cur_val: bool | None = None
+    for gi, t in enumerate(grid):
+        while idx < n and pts[idx][0] <= t:
+            _, s_val, _ = pts[idx]
+            low = s_val.strip().lower()
+            if low in UNAVAILABLE_STATES:
+                if not carry_forward:
+                    cur_val = None
+            else:
+                raw_on = low == "on"
+                cur_val = raw_on if normally_closed else (not raw_on)
+            idx += 1
+        out[gi] = cur_val
+    return out
+
+
+def _merge_statistics_fallback(
+    series: list[float | None],
+    stats_rows: list[dict[str, Any]],
+    grid: list[float],
+    *,
+    convert_kw: bool = False,
+) -> list[float | None]:
+    """Fill missing numeric grid slots from Recorder hourly statistics."""
+    if not stats_rows:
+        return series
+    stat_pts: list[tuple[float, float]] = []
+    for row in stats_rows:
+        t = _parse_ts(row.get("start"))
+        val = row.get("mean")
+        if val is None:
+            val = row.get("state")
+        if t is None or val is None:
+            continue
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(num):
+            continue
+        if convert_kw and row.get("unit_of_measurement") in ("kW", "kWh", "kw", "kwh"):
+            num *= 1000.0
+        stat_pts.append((t, num))
+    if not stat_pts:
+        return series
+    stat_pts.sort(key=lambda x: x[0])
+
+    out = series[:]
+    si = 0
+    ns = len(stat_pts)
+    for gi, t in enumerate(grid):
+        if out[gi] is not None:
+            continue
+        while si + 1 < ns and stat_pts[si + 1][0] <= t:
+            si += 1
+        if abs(t - stat_pts[si][0]) <= 5400.0:
+            out[gi] = stat_pts[si][1]
+    return out
+
+
+async def async_load_calibration_dataset(
+    hass: HomeAssistant,
+    config: SystemConfig,
+    hub_data: dict[str, Any],
+    *,
+    days: int = 10,
+    now_utc: datetime | None = None,
+) -> CalibrationDataset:
+    """Fetch Recorder history for all configured entities and align onto a 5-min UTC grid."""
+    try:
+        from homeassistant.components.recorder import get_instance
+        from homeassistant.components.recorder.history import get_significant_states
+        from homeassistant.components.recorder.statistics import statistics_during_period
+    except ImportError as err:
+        raise HomeAssistantError(
+            "Home Assistant Recorder component is required for historical calibration."
+        ) from err
+
+    rec = get_instance(hass)
+    if rec is None:
+        raise HomeAssistantError("Home Assistant Recorder is not initialized.")
+
+    end_dt = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    # Snap grid to exact 5-minute boundaries
+    end_ts = math.floor(end_dt.timestamp() / _DT_S) * _DT_S
+    start_ts = end_ts - max(1, int(days)) * 86400.0
+    start_dt = datetime.fromtimestamp(start_ts, tz=timezone.utc)
+    end_snap_dt = datetime.fromtimestamp(end_ts, tz=timezone.utc)
+
+    entity_set: set[str] = set()
+    for key in (
+        CONF_COMPRESSOR_ENTITY,
+        CONF_HP_STATUS_ENTITY,
+        CONF_OUTDOOR_TEMP_ENTITY,
+        CONF_HP_HEAT_OUTPUT_ENTITY,
+        CONF_COOLING_ACTIVE_ENTITY,
+        CONF_WEATHER_ENTITY,
+        CONF_CLOUD_COVERAGE_ENTITY,
+        CONF_SOLAR_IRRADIANCE_ENTITY,
+    ):
+        eid = hub_data.get(key)
+        if isinstance(eid, str) and eid:
+            entity_set.add(eid)
+
+    for z in config.zones:
+        if z.temp_entity:
+            entity_set.add(z.temp_entity)
+        for v in z.valve_entities:
+            if v:
+                entity_set.add(v)
+    for uz in config.uncontrolled_zones:
+        for e in uz.state_entities:
+            if e:
+                entity_set.add(e)
+    for w in config.windows:
+        if w.shutter_entity:
+            entity_set.add(w.shutter_entity)
+    for g in config.gains:
+        if g.entity_id:
+            entity_set.add(g.entity_id)
+
+    entity_ids = sorted(entity_set)
+    if not entity_ids:
+        raise HomeAssistantError("No entities configured to load calibration history.")
+
+    def _fetch_history() -> dict[str, list[Any]]:
+        return get_significant_states(
+            hass,
+            start_dt,
+            end_snap_dt,
+            entity_ids=entity_ids,
+            include_start_time_state=True,
+            significant_changes_only=False,
+            minimal_response=False,
+        )
+
+    raw_states = await rec.async_add_executor_job(_fetch_history)
+    points_by_entity = {
+        eid: _extract_state_points(raw_states.get(eid, [])) for eid in entity_ids
+    }
+
+    n_steps = int(round((end_ts - start_ts) / _DT_S)) + 1
+    grid = [start_ts + k * _DT_S for k in range(n_steps)]
+
+    # Numeric sensors with optional long-term statistics fallback
+    outdoor_eid = hub_data.get(CONF_OUTDOOR_TEMP_ENTITY)
+    heat_out_eid = hub_data.get(CONF_HP_HEAT_OUTPUT_ENTITY)
+    stat_eids: set[str] = set()
+    if isinstance(outdoor_eid, str) and outdoor_eid:
+        stat_eids.add(outdoor_eid)
+    if isinstance(heat_out_eid, str) and heat_out_eid:
+        stat_eids.add(heat_out_eid)
+    for g in config.gains:
+        if g.gain_type == "power_sensor" and g.entity_id:
+            stat_eids.add(g.entity_id)
+
+    t_out_raw = (
+        _resample_numeric_zoh(points_by_entity.get(outdoor_eid, []), grid)
+        if outdoor_eid
+        else [None] * n_steps
+    )
+    hp_heat_raw = (
+        _resample_numeric_zoh(points_by_entity.get(heat_out_eid, []), grid, convert_kw=True)
+        if heat_out_eid
+        else [None] * n_steps
+    )
+
+    sparse_stats_eids = [
+        eid
+        for eid in sorted(stat_eids)
+        if sum(
+            1
+            for _ in points_by_entity.get(eid, [])
+        )
+        < max(6, int(days) * 2)
+    ]
+    stats_data: dict[str, list[dict[str, Any]]] = {}
+    if sparse_stats_eids:
+        def _fetch_stats() -> dict[str, list[dict[str, Any]]]:
+            return statistics_during_period(
+                hass,
+                start_dt,
+                end_snap_dt,
+                set(sparse_stats_eids),
+                "hour",
+                None,
+                {"mean", "state"},
+            )
+
+        try:
+            stats_data = await rec.async_add_executor_job(_fetch_stats) or {}
+        except Exception as err:  # pragma: no cover - recorder stats are optional fallback
+            _LOGGER.debug("Recorder statistics fallback skipped: %s", err)
+
+    if outdoor_eid and outdoor_eid in stats_data:
+        t_out_raw = _merge_statistics_fallback(t_out_raw, stats_data[outdoor_eid], grid)
+    if heat_out_eid and heat_out_eid in stats_data:
+        hp_heat_raw = _merge_statistics_fallback(
+            hp_heat_raw, stats_data[heat_out_eid], grid, convert_kw=True
+        )
+
+    # Room temperatures
+    t_meas_by_zone = [
+        _resample_numeric_zoh(points_by_entity.get(z.temp_entity, []), grid)
+        for z in config.zones
+    ]
+    t_meas = [[t_meas_by_zone[zi][t] for zi in range(len(config.zones))] for t in range(n_steps)]
+
+    # Controlled valves (OR across valve_entities, respecting normally_closed)
+    valve_open_by_zone: list[list[bool]] = []
+    for z in config.zones:
+        if not z.valve_entities:
+            valve_open_by_zone.append([False] * n_steps)
+            continue
+        series_list = [
+            _resample_bool_zoh(
+                points_by_entity.get(ve, []),
+                grid,
+                normally_closed=z.normally_closed,
+                carry_forward=True,
+            )
+            for ve in z.valve_entities
+        ]
+        valve_open_by_zone.append(
+            [any(bool(s[t]) for s in series_list) for t in range(n_steps)]
+        )
+    valve_open = [
+        [valve_open_by_zone[zi][t] for zi in range(len(config.zones))]
+        for t in range(n_steps)
+    ]
+
+    # Uncontrolled zones (switch / binary_sensor / climate)
+    unctrl_open_by_u: list[list[bool]] = []
+    for uz in config.uncontrolled_zones:
+        if not uz.state_entities:
+            unctrl_open_by_u.append([False] * n_steps)
+            continue
+        ent_series: list[list[bool]] = []
+        for eid in uz.state_entities:
+            if eid.startswith("climate."):
+                str_s = _resample_str_zoh(points_by_entity.get(eid, []), grid)
+                vals: list[bool] = []
+                for st_val, attrs in str_s:
+                    action = attrs.get("hvac_action")
+                    if action is not None and str(action).strip().lower() not in UNAVAILABLE_STATES:
+                        vals.append(
+                            str(action).strip().lower() in {"heating", "preheating", "cooling"}
+                        )
+                    elif st_val is not None:
+                        vals.append(
+                            st_val.strip().lower() in {"heating", "preheating", "cooling", "on"}
+                        )
+                    else:
+                        vals.append(False)
+                ent_series.append(vals)
+            else:
+                b_s = _resample_bool_zoh(
+                    points_by_entity.get(eid, []),
+                    grid,
+                    normally_closed=uz.normally_closed,
+                    carry_forward=True,
+                )
+                ent_series.append([bool(v) for v in b_s])
+        unctrl_open_by_u.append([any(s[t] for s in ent_series) for t in range(n_steps)])
+    uncontrolled_open = [
+        [unctrl_open_by_u[ui][t] for ui in range(len(config.uncontrolled_zones))]
+        for t in range(n_steps)
+    ]
+
+    # Heat pump compressor, status, cooling, and heat output
+    comp_eid = hub_data.get(CONF_COMPRESSOR_ENTITY)
+    status_eid = hub_data.get(CONF_HP_STATUS_ENTITY)
+    cool_eid = hub_data.get(CONF_COOLING_ACTIVE_ENTITY)
+    comp_series = (
+        _resample_bool_zoh(points_by_entity.get(comp_eid, []), grid, carry_forward=True)
+        if comp_eid
+        else [False] * n_steps
+    )
+    status_series = (
+        _resample_str_zoh(points_by_entity.get(status_eid, []), grid)
+        if status_eid
+        else [(None, {})] * n_steps
+    )
+    cool_series = (
+        _resample_str_zoh(points_by_entity.get(cool_eid, []), grid)
+        if cool_eid
+        else [(None, {})] * n_steps
+    )
+
+    hp_heat_w: list[float] = [0.0] * n_steps
+    t_out: list[float] = [5.0] * n_steps
+    valid_step: list[bool] = [True] * n_steps
+    cooling_excluded_steps = 0
+
+    for t in range(n_steps):
+        tout_v = t_out_raw[t]
+        if tout_v is None or not math.isfinite(tout_v):
+            valid_step[t] = False
+        else:
+            t_out[t] = float(tout_v)
+
+        hp_st_raw, _ = status_series[t]
+        hp_st = hp_st_raw.strip().lower() if hp_st_raw else ""
+
+        cool_st_raw, cool_attrs = cool_series[t]
+        is_cooling = hp_st == "cooling"
+        if cool_st_raw is not None:
+            if str(cool_attrs.get("hvac_action", "")).lower() == "cooling":
+                is_cooling = True
+            elif cool_st_raw.strip().lower() in {"on", "true", "cool", "cooling", "active"}:
+                is_cooling = True
+        if is_cooling:
+            valid_step[t] = False
+            cooling_excluded_steps += 1
+            continue
+
+        if comp_series[t] and hp_st == "heating":
+            hw = hp_heat_raw[t]
+            if hw is not None and math.isfinite(hw) and hw > 500.0:
+                hp_heat_w[t] = float(hw)
+            else:
+                hp_heat_w[t] = config.tuning.nominal_hp_power_w
+
+    # Weather, shutters, solar irradiance override -> q_sol_base & ghi_eff
+    weather_eid = hub_data.get(CONF_WEATHER_ENTITY)
+    cloud_eid = hub_data.get(CONF_CLOUD_COVERAGE_ENTITY)
+    irrad_eid = hub_data.get(CONF_SOLAR_IRRADIANCE_ENTITY)
+
+    weather_series = (
+        _resample_str_zoh(points_by_entity.get(weather_eid, []), grid)
+        if weather_eid
+        else [(None, {})] * n_steps
+    )
+    cloud_series = (
+        _resample_numeric_zoh(points_by_entity.get(cloud_eid, []), grid)
+        if cloud_eid
+        else [None] * n_steps
+    )
+    irrad_series = (
+        _resample_numeric_zoh(points_by_entity.get(irrad_eid, []), grid)
+        if irrad_eid
+        else [None] * n_steps
+    )
+    shutter_series: dict[str, list[float]] = {}
+    for w in config.windows:
+        se = w.shutter_entity
+        if se and se not in shutter_series:
+            raw_sh = _resample_str_zoh(points_by_entity.get(se, []), grid)
+            vals_sh: list[float] = []
+            for st_s, attrs in raw_sh:
+                pos = attrs.get("current_position")
+                if pos is not None:
+                    try:
+                        vals_sh.append(max(0.0, min(1.0, 1.0 - float(pos) / 100.0)))
+                        continue
+                    except (TypeError, ValueError):
+                        pass
+                vals_sh.append(1.0 if (st_s or "").strip().lower() == "closed" else 0.0)
+            shutter_series[se] = vals_sh
+
+    q_sol_base: list[list[float]] = []
+    ghi_eff: list[float] = []
+    z_ids = [z.id for z in config.zones]
+    for t in range(n_steps):
+        dt_t = datetime.fromtimestamp(grid[t], tz=timezone.utc)
+        w_cond, w_attrs = weather_series[t]
+        cloud_pct = cloud_series[t]
+        if cloud_pct is None and "cloud_coverage" in w_attrs:
+            try:
+                c_val = float(w_attrs["cloud_coverage"])
+                if math.isfinite(c_val):
+                    cloud_pct = c_val
+            except (TypeError, ValueError):
+                pass
+        closures_t = {se: vals[t] for se, vals in shutter_series.items()}
+        el_deg, _ = solar_position(dt_t, config.latitude, config.longitude)
+        q_s_map, ghi_now = compute_zone_solar_watts(
+            config,
+            dt_t,
+            cloud_pct,
+            w_cond,
+            closures_t,
+            is_future_forecast=False,
+            current_sun_elevation_deg=el_deg,
+            solar_multipliers=None,
+        )
+        irrad_v = irrad_series[t]
+        eff_ghi = ghi_now
+        if irrad_v is not None and irrad_v >= 0.0:
+            eff_ghi = irrad_v
+            if el_deg > 5.0 and ghi_now > 20.0:
+                scale = max(0.1, min(1.5, irrad_v / ghi_now))
+                q_s_map = {zid: val * scale for zid, val in q_s_map.items()}
+        q_sol_base.append([q_s_map.get(zid, 0.0) for zid in z_ids])
+        ghi_eff.append(eff_ghi)
+
+    # Explicit internal heat gains
+    q_int = [[0.0] * len(config.zones) for _ in range(n_steps)]
+    z_idx = config.zone_index()
+    for gain in config.gains:
+        if not gain.entity_id:
+            continue
+        if gain.gain_type == "power_sensor":
+            num_s = _resample_numeric_zoh(points_by_entity.get(gain.entity_id, []), grid)
+            if gain.entity_id in stats_data:
+                num_s = _merge_statistics_fallback(num_s, stats_data[gain.entity_id], grid)
+            w_series = [
+                max(0.0, v * gain.efficiency) if (v is not None and math.isfinite(v)) else 0.0
+                for v in num_s
+            ]
+        else:
+            active_set = {s.lower() for s in gain.active_states}
+            str_s = _resample_str_zoh(points_by_entity.get(gain.entity_id, []), grid)
+            w_series = [
+                gain.fixed_watts * gain.efficiency
+                if (st_v is not None and st_v.strip().lower() in active_set)
+                else 0.0
+                for st_v, _ in str_s
+            ]
+        zi = z_idx.get(gain.zone_id)
+        si = z_idx.get(gain.secondary_zone_id) if gain.secondary_zone_id else None
+        frac = max(0.0, min(1.0, gain.secondary_fraction))
+        for t in range(n_steps):
+            wt = w_series[t]
+            if wt <= 0.0:
+                continue
+            if si is not None:
+                q_int[t][si] += wt * frac
+                if zi is not None:
+                    q_int[t][zi] += wt * (1.0 - frac)
+            elif zi is not None:
+                q_int[t][zi] += wt
+
+    return CalibrationDataset(
+        dt_s=_DT_S,
+        timestamps=grid,
+        t_meas=t_meas,
+        valve_open=valve_open,
+        uncontrolled_open=uncontrolled_open,
+        hp_heat_w=hp_heat_w,
+        t_out=t_out,
+        q_sol_base=q_sol_base,
+        ghi_eff=ghi_eff,
+        q_int=q_int,
+        valid_step=valid_step,
+        has_heat_output_sensor=bool(heat_out_eid and any(v is not None for v in hp_heat_raw)),
+        cooling_excluded_steps=cooling_excluded_steps,
+    )
+
+
+def build_system_config_from_dict(
+    hass: HomeAssistant, raw: dict[str, Any], hub_data: dict[str, Any]
+) -> SystemConfig:
+    """Build a SystemConfig from an OptionsFlow draft or entry options/data dict."""
+    tuning = dict(raw.get(CONF_TUNING) or {})
+    tuning.setdefault("always_on_weight", hub_data.get("always_on_weight", 6.0))
+    tuning.setdefault("nominal_hp_power_w", hub_data.get("nominal_hp_power_w", 10500.0))
+    tuning.setdefault("min_safe_flow_weight", hub_data.get("min_safe_flow_weight", 0.0))
+    tuning.setdefault("min_safe_flow_mode", hub_data.get("min_safe_flow_mode", "always"))
+    return SystemConfig.from_dict(
+        {
+            "latitude": getattr(hass.config, "latitude", 52.23),
+            "longitude": getattr(hass.config, "longitude", 21.01),
+            "zones": raw.get(CONF_ZONES, []),
+            "uncontrolled_zones": raw.get(CONF_UNCONTROLLED_ZONES, []),
+            "windows": raw.get(CONF_WINDOWS, []),
+            "gains": raw.get(CONF_GAINS, []),
+            "couplings": raw.get(CONF_COUPLINGS, []),
+            "tuning": tuning,
+        }
+    )
+
+
+async def async_run_calibration(
+    hass: HomeAssistant,
+    coordinator: Any,
+    *,
+    days: int = 10,
+    options: CalibrationOptions | None = None,
+    system_config_override: SystemConfig | None = None,
+    hub_data_override: dict[str, Any] | None = None,
+) -> CalibrationResult:
+    """Load Recorder history and execute pure-Python adjoint model calibration."""
+    config = system_config_override or coordinator.system_config
+    hub_data = hub_data_override if hub_data_override is not None else coordinator.hub_data_dict()
+    dataset = await async_load_calibration_dataset(
+        hass, config, hub_data, days=max(2, min(30, int(days)))
+    )
+    baseline_u = dict(getattr(coordinator.observer, "u_out_scale", {}) or {})
+    baseline_s = dict(getattr(coordinator.observer, "solar_mult", {}) or {})
+    return await hass.async_add_executor_job(
+        lambda: fit_thermal_model(
+            config,
+            dataset,
+            options or CalibrationOptions(),
+            baseline_u_out_scales=baseline_u,
+            baseline_solar_mults=baseline_s,
+        )
+    )
+
+
+def build_calibrated_options(
+    entry_data: dict[str, Any],
+    entry_options: dict[str, Any],
+    result: CalibrationResult,
+) -> dict[str, Any]:
+    """Merge fitted zone, uncontrolled zone, and coupling params into an options dict."""
+    merged = copy.deepcopy(dict(entry_options))
+    for key in (CONF_ZONES, CONF_UNCONTROLLED_ZONES, CONF_WINDOWS, CONF_GAINS, CONF_COUPLINGS):
+        if key not in merged:
+            merged[key] = copy.deepcopy(entry_data.get(key, []))
+    if CONF_TUNING not in merged:
+        merged[CONF_TUNING] = copy.deepcopy(entry_data.get(CONF_TUNING, TuningConfig().to_dict()))
+
+    fitted_z_map = {z.id: z for z in result.fitted_zones}
+    for z_dict in merged[CONF_ZONES]:
+        fz = fitted_z_map.get(z_dict.get("id"))
+        if fz is None:
+            continue
+        z_dict["hydraulic_weight"] = fz.hydraulic_weight
+        z_dict["pass_through_links"] = [lnk.to_dict() for lnk in fz.pass_through_links]
+        z_dict["c_slab_mj_k"] = fz.c_slab_mj_k
+        z_dict["c_air_mj_k"] = fz.c_air_mj_k
+        z_dict["g_sa_wk"] = fz.g_sa_wk
+        z_dict["u_out_wk"] = fz.u_out_wk
+        z_dict["base_gain_w"] = fz.base_gain_w
+        z_dict["fallback_solar_area_m2"] = fz.fallback_solar_area_m2
+
+    fitted_u_map = {u.id: u for u in result.fitted_uncontrolled_zones}
+    for u_dict in merged[CONF_UNCONTROLLED_ZONES]:
+        fu = fitted_u_map.get(u_dict.get("id"))
+        if fu is not None:
+            u_dict["hydraulic_weight"] = fu.hydraulic_weight
+
+    fitted_c_map = {c.id: c for c in result.fitted_couplings}
+    for c_dict in merged[CONF_COUPLINGS]:
+        fc = fitted_c_map.get(c_dict.get("id"))
+        if fc is not None:
+            c_dict["conductance_wk"] = fc.conductance_wk
+
+    return merged
+
+
+async def async_apply_calibration(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    coordinator: Any,
+    result: CalibrationResult,
+    *,
+    force: bool = False,
+    update_entry: bool = True,
+    base_options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate gate, save 1-click rollback snapshot, update observer scales & options."""
+    if not result.success:
+        msg = "; ".join(result.diagnostics.blocking_errors) or "Calibration did not succeed."
+        raise HomeAssistantError(msg)
+    if not result.improved and not force:
+        raise HomeAssistantError(
+            "Calibration did not improve held-out 4h RMSE over baseline. "
+            "Pass force=true (or explicitly confirm in the UI) to apply anyway."
+        )
+
+    src_opts = base_options if base_options is not None else entry.options
+    backup_zones = copy.deepcopy(src_opts.get(CONF_ZONES, entry.data.get(CONF_ZONES, [])))
+    backup_unctrl = copy.deepcopy(
+        src_opts.get(CONF_UNCONTROLLED_ZONES, entry.data.get(CONF_UNCONTROLLED_ZONES, []))
+    )
+    backup_couplings = copy.deepcopy(
+        src_opts.get(CONF_COUPLINGS, entry.data.get(CONF_COUPLINGS, []))
+    )
+
+    coordinator.calibration_backup = {
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "zones": backup_zones,
+        "uncontrolled_zones": backup_unctrl,
+        "couplings": backup_couplings,
+        "u_out_scale": dict(coordinator.observer.u_out_scale),
+        "solar_mult": dict(coordinator.observer.solar_mult),
+    }
+    coordinator.last_calibration_meta = {
+        "timestamp_utc": coordinator.calibration_backup["timestamp_utc"],
+        "usable_hours": result.diagnostics.usable_hours,
+        "rolling_4h_rmse_c": (
+            result.calibrated_metrics.rolling_4h_rmse_c if result.calibrated_metrics else None
+        ),
+        "open_loop_rmse_c": (
+            result.calibrated_metrics.open_loop_rmse_c if result.calibrated_metrics else None
+        ),
+    }
+
+    for fz in result.fitted_zones:
+        coordinator.observer.u_out_scale[fz.id] = 1.0
+        coordinator.observer.solar_mult[fz.id] = float(result.fitted_solar_mults.get(fz.id, 1.0))
+
+    await coordinator.async_save_storage()
+    new_options = build_calibrated_options(entry.data, src_opts, result)
+    if update_entry:
+        hass.config_entries.async_update_entry(entry, options=new_options)
+    return new_options
+
+
+async def async_revert_calibration(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    coordinator: Any,
+    *,
+    update_entry: bool = True,
+    base_options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Restore pre-calibration parameters and observer scales from storage backup."""
+    backup = coordinator.calibration_backup
+    if not backup:
+        raise HomeAssistantError("No pre-calibration backup snapshot is available to revert.")
+
+    src_opts = base_options if base_options is not None else entry.options
+    restored = copy.deepcopy(dict(src_opts))
+    restored[CONF_ZONES] = copy.deepcopy(backup.get("zones", []))
+    restored[CONF_UNCONTROLLED_ZONES] = copy.deepcopy(backup.get("uncontrolled_zones", []))
+    restored[CONF_COUPLINGS] = copy.deepcopy(backup.get("couplings", []))
+    for key in (CONF_WINDOWS, CONF_GAINS):
+        if key not in restored:
+            restored[key] = copy.deepcopy(entry.data.get(key, []))
+    if CONF_TUNING not in restored:
+        restored[CONF_TUNING] = copy.deepcopy(entry.data.get(CONF_TUNING, TuningConfig().to_dict()))
+
+    for zid, val in (backup.get("u_out_scale") or {}).items():
+        coordinator.observer.u_out_scale[str(zid)] = float(val)
+    for zid, val in (backup.get("solar_mult") or {}).items():
+        coordinator.observer.solar_mult[str(zid)] = float(val)
+
+    coordinator.calibration_backup = None
+    await coordinator.async_save_storage()
+    if update_entry:
+        hass.config_entries.async_update_entry(entry, options=restored)
+    return restored
+
+
+def format_calibration_summary_markdown(result: CalibrationResult) -> str:
+    """Format a compact, readable validation and parameter-diff summary for the Options UI."""
+    d = result.diagnostics
+    lines: list[str] = [
+        f"**History analyzed:** {d.usable_hours:.1f} h usable ({d.heating_hours:.1f} h heating, "
+        f"outdoor {d.t_out_min_c:.1f}–{d.t_out_max_c:.1f} °C) in {result.elapsed_s:.1f}s "
+        f"({result.iterations_run} steps).",
+    ]
+    if result.baseline_metrics and result.calibrated_metrics:
+        b = result.baseline_metrics
+        c = result.calibrated_metrics
+        verdict = "Improved" if result.improved else "Did not improve — Apply disabled by default"
+        lines.append(
+            f"**Held-out validation ({verdict}):**\n"
+            f"- 4h forecast RMSE: `{b.rolling_4h_rmse_c:.3f} °C` -> **`{c.rolling_4h_rmse_c:.3f} °C`**\n"
+            f"- 6h forecast RMSE: `{b.rolling_6h_rmse_c:.3f} °C` -> **`{c.rolling_6h_rmse_c:.3f} °C`**\n"
+            f"- Open-loop RMSE: `{b.open_loop_rmse_c:.3f} °C` -> **`{c.open_loop_rmse_c:.3f} °C`**"
+        )
+    if d.warnings:
+        lines.append("**Warnings:**\n" + "\n".join(f"- {w}" for w in d.warnings))
+
+    z_lines: list[str] = []
+    for zd in result.param_diffs.get("zones", []):
+        w0, w1 = zd["hydraulic_weight"]
+        u0, u1 = zd["u_out_wk"]
+        b0, b1 = zd["base_gain_w"]
+        extra = ""
+        if "solar_mult" in zd:
+            s0, s1 = zd["solar_mult"]
+            extra = f", solar_mult `{s0}->{s1}`"
+        elif "fallback_solar_area_m2" in zd:
+            a0, a1 = zd["fallback_solar_area_m2"]
+            extra = f", solar_area `{a0}->{a1} m²`"
+        z_lines.append(
+            f"- **{zd['name']}**: w `{w0}->{w1}`, U_out `{u0}->{u1} W/K`, base `{b0}->{b1} W`{extra}"
+        )
+    if z_lines:
+        lines.append("**Zones:**\n" + "\n".join(z_lines))
+
+    c_lines = [
+        f"- **{cd['zone_a']} <-> {cd['zone_b']}**: `{cd['conductance_wk'][0]}->{cd['conductance_wk'][1]} W/K`"
+        for cd in result.param_diffs.get("couplings", [])
+    ]
+    if c_lines:
+        lines.append("**Couplings:**\n" + "\n".join(c_lines))
+
+    return "\n\n".join(lines)

@@ -1,0 +1,73 @@
+calibrate_model:
+  name: Auto-Calibrate Thermal Model
+  description: >-
+    Fit thermal and hydraulic parameters from Home Assistant Recorder history,
+    evaluate on held-out data, and optionally apply the fitted parameters.
+  fields:
+    entry_id:
+      name: Config Entry ID
+      description: Optional hub config entry ID (required only when multiple hubs exist).
+      selector:
+        text:
+    days:
+      name: History Window (Days)
+      description: Number of recent days of Recorder history to analyze (train/validation split 70/30).
+      default: 10
+      selector:
+        number:
+          min: 3
+          max: 30
+          step: 1
+          unit_of_measurement: days
+    fit_hydraulic_weights:
+      name: Fit Hydraulic Weights
+      description: Disable to hold manually entered rotameter loop weights constant.
+      default: true
+      selector:
+        boolean:
+    fit_thermal_mass:
+      name: Fit Slab & Air Thermal Mass
+      description: Fit tightly regularized C_slab, C_air, and G_sa around floor-area priors.
+      default: true
+      selector:
+        boolean:
+    fit_couplings:
+      name: Fit Inter-Room Couplings
+      description: Optimize conductance for configured inter-room adjacency edges.
+      default: true
+      selector:
+        boolean:
+    fit_pass_through:
+      name: Fit Pass-Through Pipe Links
+      description: Optimize weight of configured transit pipe links.
+      default: true
+      selector:
+        boolean:
+    fit_solar:
+      name: Fit Solar Gain
+      description: Fit solar_mult for windowed zones and fallback GHI aperture for windowless zones.
+      default: true
+      selector:
+        boolean:
+    apply:
+      name: Apply Fitted Parameters
+      description: When false (default), runs in dry-run mode and returns comparison metrics only.
+      default: false
+      selector:
+        boolean:
+    force:
+      name: Force Apply Without RMSE Improvement
+      description: Override the safety gate when apply=true even if held-out 4h RMSE did not improve.
+      default: false
+      selector:
+        boolean:
+
+revert_calibration:
+  name: Revert Last Calibration
+  description: Restore thermal, hydraulic, and observer parameters saved before the most recent applied calibration.
+  fields:
+    entry_id:
+      name: Config Entry ID
+      description: Optional hub config entry ID (required only when multiple hubs exist).
+      selector:
+        text:
