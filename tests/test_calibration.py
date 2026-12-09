@@ -485,5 +485,11 @@ def test_nonnegative_base_gain_relative_coupling_bounds_and_bound_warnings():
     # param_diffs includes c_air_mj_k and g_sa_wk
     zd0 = res.param_diffs["zones"][0]
     assert "c_air_mj_k" in zd0 and "g_sa_wk" in zd0
+    # fit_thermal_mass defaults to False so C_slab/C_air/G_sa stay unchanged
+    assert res.fitted_zones[0].c_slab_mj_k == guess_cfg.zones[0].c_slab_mj_k
+    # Pass-through link is capped physically relative to prior & source loop
+    for lnk in res.fitted_zones[1].pass_through_links:
+        assert lnk.weight <= 1.0
+
 
 

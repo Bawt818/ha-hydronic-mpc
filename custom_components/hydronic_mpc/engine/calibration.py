@@ -20,6 +20,8 @@ _TEMP_MIN_C = 5.0
 _TEMP_MAX_C = 40.0
 _SLAB_MIN_C = 5.0
 _SLAB_MAX_C = 50.0
+_WARMUP_K_AIR = 0.45
+_WARMUP_K_SLAB = 1.50
 
 
 @dataclass
@@ -48,7 +50,7 @@ class CalibrationOptions:
     """User-configurable calibration settings and optimizer hyperparameters."""
 
     fit_hydraulic_weights: bool = True
-    fit_thermal_mass: bool = True
+    fit_thermal_mass: bool = False
     fit_couplings: bool = True
     fit_pass_through: bool = True
     fit_solar: bool = True
@@ -330,6 +332,7 @@ def _build_model_spec(
     zone_transitions: list[int],
     unctrl_active_varies: list[bool],
     t_out_span_c: float,
+    baseline_u_out_scales: dict[str, float] | None = None,
     baseline_solar_mults: dict[str, float] | None = None,
 ) -> tuple[_ModelSpec, list[float]]:
     """Construct flat parameter specification and initial theta vector."""
@@ -394,7 +397,9 @@ def _build_model_spec(
         active = options.fit_hydraulic_weights and unctrl_active_varies[ui]
         w_unctrl_idx.append(add_log(p0, lo, hi, 1e-3, active=active, orig_val=orig_uw))
 
-    # 2. Modern PassThroughLinks only, aligned with UI selector [0.05, 5.0]
+    ao_w = max(0.0, float(config.tuning.always_on_weight))
+
+    # 2. Modern PassThroughLinks only, capped physically relative to prior & source loop weight
     pt_specs: list[_PassThroughSpec] = []
     for i, z in enumerate(config.zones):
         for li, link in enumerate(z.pass_through_links):
@@ -409,8 +414,18 @@ def _build_model_spec(
                 continue
             orig_pt = float(link.weight)
             p0 = max(0.05, min(5.0, orig_pt))
+            lo_pt = max(0.05, 0.3 * p0)
+            if src_c is not None:
+                src_cap = max(0.25, 0.5 * float(config.zones[src_c].hydraulic_weight))
+            elif src_u is not None:
+                src_cap = max(0.25, 0.5 * float(config.uncontrolled_zones[src_u].hydraulic_weight))
+            elif src == "__aoz__" and ao_w > 0.0:
+                src_cap = max(0.25, 0.5 * ao_w)
+            else:
+                src_cap = 1.0
+            hi_pt = max(p0, min(1.0, src_cap, max(0.35, 2.5 * p0)))
             active = options.fit_pass_through and (i not in frozen_zones)
-            pidx = add_log(p0, 0.05, 5.0, 1e-3, active=active, orig_val=orig_pt)
+            pidx = add_log(p0, lo_pt, hi_pt, 5e-3, active=active, orig_val=orig_pt)
             pt_specs.append(
                 _PassThroughSpec(
                     zone_idx=i,
@@ -423,7 +438,7 @@ def _build_model_spec(
                 )
             )
 
-    # 3. Slab / air / G_sa thermal dynamics
+    # 3. Slab / air / G_sa thermal dynamics (tightly bounded opt-in to avoid scale degeneracy)
     c_slab_idx: list[int] = []
     c_air_idx: list[int] = []
     g_sa_idx: list[int] = []
@@ -436,20 +451,26 @@ def _build_model_spec(
         ca0 = max(0.2, orig_ca)
         gsa0 = max(15.0, orig_gsa)
         c_slab_idx.append(
-            add_log(cs0, max(0.5, 0.4 * cs0), min(120.0, 2.5 * cs0), 5e-3, active=active_tm, orig_val=orig_cs)
+            add_log(cs0, max(0.5, 0.75 * cs0), min(120.0, 1.25 * cs0), 2e-2, active=active_tm, orig_val=orig_cs)
         )
         c_air_idx.append(
-            add_log(ca0, max(0.2, 0.4 * ca0), min(40.0, 2.5 * ca0), 5e-3, active=active_tm, orig_val=orig_ca)
+            add_log(ca0, max(0.2, 0.75 * ca0), min(40.0, 1.25 * ca0), 2e-2, active=active_tm, orig_val=orig_ca)
         )
         g_sa_idx.append(
-            add_log(gsa0, max(15.0, 0.4 * gsa0), min(2500.0, 2.5 * gsa0), 5e-3, active=active_tm, orig_val=orig_gsa)
+            add_log(gsa0, max(15.0, 0.75 * gsa0), min(2500.0, 1.25 * gsa0), 2e-2, active=active_tm, orig_val=orig_gsa)
         )
 
-    # 4. Outdoor heat loss conductance U_out (W/K)
+    # 4. Outdoor heat loss conductance U_out (W/K), seeded from effective EKF-scaled U_out
     u_out_idx: list[int] = []
     for i, z in enumerate(config.zones):
         orig_u = float(z.u_out_wk)
-        u0 = max(1.5, orig_u)
+        u_scale = (
+            float(baseline_u_out_scales[z.id])
+            if (baseline_u_out_scales and z.id in baseline_u_out_scales)
+            else 1.0
+        )
+        eff_u = orig_u * max(0.5, min(2.0, u_scale))
+        u0 = max(1.5, eff_u)
         active_u = i not in frozen_zones
         u_out_idx.append(
             add_log(u0, max(1.5, 0.3 * u0), min(200.0, 3.0 * u0), 5e-4, active=active_u, orig_val=orig_u)
@@ -498,14 +519,13 @@ def _build_model_spec(
 
     # 7. Baseline internal gain b_int (W) — physically non-negative
     b_int_idx: list[int] = []
-    b_reg = 5e-3 if t_out_span_c < 4.0 else 1e-3
+    b_reg = 8e-3 if t_out_span_c < 4.0 else 3e-3
     for i, z in enumerate(config.zones):
         active_b = options.fit_base_gain and (i not in frozen_zones)
         orig_b = float(z.base_gain_w)
         b0 = max(0.0, min(600.0, orig_b))
         b_int_idx.append(add_linear(b0, 0.0, 600.0, b_reg, active=active_b, orig_val=orig_b))
 
-    ao_w = max(0.0, float(config.tuning.always_on_weight))
     active_w_prior_sum = sum(
         slots[idx].orig_val for idx in (w_ctrl_idx + w_unctrl_idx) if slots[idx].active
     )
@@ -550,35 +570,35 @@ def _unpack_theta(
         th = theta[i]
         if slot.kind == "log":
             raw = math.exp(max(-12.0, min(12.0, th)))
-            if raw <= slot.lo:
+            if raw < slot.lo - 1e-12:
                 p[i] = slot.lo
                 dp[i] = 0.0
-            elif raw >= slot.hi:
+            elif raw > slot.hi + 1e-12:
                 p[i] = slot.hi
                 dp[i] = 0.0
             else:
-                p[i] = raw
-                dp[i] = raw
+                p[i] = max(slot.lo, min(slot.hi, raw))
+                dp[i] = p[i]
         elif slot.kind == "linear":
             raw = th * 100.0
-            if raw <= slot.lo:
+            if raw < slot.lo - 1e-12:
                 p[i] = slot.lo
                 dp[i] = 0.0
-            elif raw >= slot.hi:
+            elif raw > slot.hi + 1e-12:
                 p[i] = slot.hi
                 dp[i] = 0.0
             else:
-                p[i] = raw
+                p[i] = max(slot.lo, min(slot.hi, raw))
                 dp[i] = 100.0
         else:  # nonneg
-            if th <= slot.lo:
+            if th < slot.lo - 1e-12:
                 p[i] = slot.lo
                 dp[i] = 0.0
-            elif th >= slot.hi:
+            elif th > slot.hi + 1e-12:
                 p[i] = slot.hi
                 dp[i] = 0.0
             else:
-                p[i] = th
+                p[i] = max(slot.lo, min(slot.hi, th))
                 dp[i] = 1.0
     return p, dp
 
@@ -827,7 +847,7 @@ def _loss_and_adjoint(
         ts_0 = [0.0] * n
         ts0_unclamped = [False] * n
         for i in range(n):
-            raw_ts0 = ta_0[i] + u_out[i] * (ta_0[i] - tout_0) / g_sa[i]
+            raw_ts0 = ta_0[i] + (u_out[i] * (ta_0[i] - tout_0) - b_int[i]) / g_sa[i]
             lo0 = ta_0[i] - 1.0
             hi0 = ta_0[i] + 3.0
             if raw_ts0 <= lo0:
@@ -842,6 +862,7 @@ def _loss_and_adjoint(
         ts_hist: list[list[float]] = [ts_0] + [[] for _ in range(w_len - 1)]
         ta_unclamped_hist: list[list[bool]] = [[] for _ in range(w_len - 1)]
         ts_unclamped_hist: list[list[bool]] = [[] for _ in range(w_len - 1)]
+        nudged_hist: list[list[bool] | None] = [None] * (w_len - 1)
 
         ta_cur = ta_0
         ts_cur = ts_0
@@ -886,6 +907,18 @@ def _loss_and_adjoint(
                     ta_next[i] = ta_raw
                     ta_unc[i] = True
 
+            if step + 1 <= w_warmup:
+                tm_next = t_meas[sa + step + 1]
+                nudged = [False] * n
+                for i in range(n):
+                    ym = tm_next[i]
+                    if ym is not None and math.isfinite(ym):
+                        innov = ym - ta_next[i]
+                        ta_next[i] = ta_next[i] + _WARMUP_K_AIR * innov
+                        ts_next[i] = ts_next[i] + _WARMUP_K_SLAB * innov
+                        nudged[i] = True
+                nudged_hist[step] = nudged
+
             ta_hist[step + 1] = ta_next
             ts_hist[step + 1] = ts_next
             ta_unclamped_hist[step] = ta_unc
@@ -898,7 +931,7 @@ def _loss_and_adjoint(
         adj_ts = [0.0] * n
         last_step = w_len - 1
         t_abs_last = sa + last_step
-        if last_step >= warmup_steps:
+        if last_step >= w_warmup:
             tm_last = t_meas[t_abs_last]
             ta_last = ta_hist[last_step]
             for i in range(n):
@@ -938,8 +971,13 @@ def _loss_and_adjoint(
             adj_q_cpl = [0.0] * n
             adj_q_ufh_t = adj_q_ufh_steps[t_abs]
 
+            nudge_s = nudged_hist[step]
             for i in range(n):
-                adj_ta_raw = adj_ta[i] if ta_unc[i] else 0.0
+                if nudge_s is not None and nudge_s[i]:
+                    adj_ta_post = (1.0 - _WARMUP_K_AIR) * adj_ta[i] - _WARMUP_K_SLAB * adj_ts[i]
+                else:
+                    adj_ta_post = adj_ta[i]
+                adj_ta_raw = adj_ta_post if ta_unc[i] else 0.0
                 adj_ts_raw = adj_ts[i] if ts_unc[i] else 0.0
 
                 tai = ta_s[i]
@@ -999,7 +1037,8 @@ def _loss_and_adjoint(
             if ts0_unclamped[i]:
                 d_temp = ta_0[i] - tout_0
                 adj_u_out[i] += adj_ts[i] * d_temp / g_sa[i]
-                adj_g_sa[i] -= adj_ts[i] * u_out[i] * d_temp / (g_sa[i] * g_sa[i])
+                adj_b_int[i] -= adj_ts[i] / g_sa[i]
+                adj_g_sa[i] -= adj_ts[i] * (u_out[i] * d_temp - b_int[i]) / (g_sa[i] * g_sa[i])
 
     # Propagate adj_q_ufh_steps back to hydraulic weights & pass-through weights
     for t in range(t_min, t_max):
@@ -1275,7 +1314,10 @@ def _rollout_eval_states(
         ts = init_ts[:]
     else:
         ts = [
-            max(ta[i] - 1.0, min(ta[i] + 3.0, ta[i] + u_out[i] * (ta[i] - tout_0) / g_sa[i]))
+            max(
+                ta[i] - 1.0,
+                min(ta[i] + 3.0, ta[i] + (u_out[i] * (ta[i] - tout_0) - b_int[i]) / g_sa[i]),
+            )
             for i in range(n)
         ]
 
@@ -1345,8 +1387,8 @@ def _rollout_eval_states(
                 ym = tm_next[i]
                 if ym is not None and math.isfinite(ym):
                     innov = ym - ta_next[i]
-                    ta_next[i] = max(_TEMP_MIN_C, min(_TEMP_MAX_C, ta_next[i] + 0.65 * innov))
-                    ts_next[i] = max(_SLAB_MIN_C, min(_SLAB_MAX_C, ts_next[i] + 0.15 * innov))
+                    ta_next[i] = max(_TEMP_MIN_C, min(_TEMP_MAX_C, ta_next[i] + _WARMUP_K_AIR * innov))
+                    ts_next[i] = max(_SLAB_MIN_C, min(_SLAB_MAX_C, ts_next[i] + _WARMUP_K_SLAB * innov))
 
         ta = ta_next
         ts = ts_next
@@ -1420,20 +1462,8 @@ def _evaluate_held_out(
     for sa, sb in segments:
         if sb - sa < 2:
             continue
-        preds = _rollout_eval(config, dataset, sa, sb, u_out_scales, solar_mults)
-        for off in range(sb - sa):
-            t_abs = sa + off
-            for i in range(n):
-                if i in frozen_zones:
-                    continue
-                ym = dataset.t_meas[t_abs][i]
-                if ym is not None and math.isfinite(ym):
-                    err = preds[off][i] - ym
-                    ol_sq[i] += err * err
-                    ol_cnt[i] += 1
-
         # Track latent slab temperature via lightweight 2-node observer (no d_bias)
-        # so rolling 4h/6h starts use realistic T_slab just like live MPC.
+        # so open-loop and rolling 4h/6h starts use realistic T_slab just like live MPC.
         obs_ta_hist, obs_ts_hist = _rollout_eval_states(
             config,
             dataset,
@@ -1445,6 +1475,27 @@ def _evaluate_held_out(
         )
 
         burn_in = min(steps_per_hour * 3, max(0, (sb - sa) // 4))
+        ol_start = sa + burn_in
+        preds = _rollout_eval(
+            config,
+            dataset,
+            ol_start,
+            sb,
+            u_out_scales,
+            solar_mults,
+            init_ta=obs_ta_hist[burn_in],
+            init_ts=obs_ts_hist[burn_in],
+        )
+        for off in range(sb - ol_start):
+            t_abs = ol_start + off
+            for i in range(n):
+                if i in frozen_zones:
+                    continue
+                ym = dataset.t_meas[t_abs][i]
+                if ym is not None and math.isfinite(ym):
+                    err = preds[off][i] - ym
+                    ol_sq[i] += err * err
+                    ol_cnt[i] += 1
 
         # Rolling 4h
         if sb - sa >= burn_in + h4_steps:
@@ -1621,9 +1672,9 @@ def _detect_bound_hits(spec: _ModelSpec, theta: list[float]) -> list[str]:
             continue
         val = p[slot.idx]
         lbl = labels.get(slot.idx, f"param[{slot.idx}]")
-        if slot.hi > 0.0 and val >= slot.hi * 0.985:
+        if slot.hi > 0.0 and val >= slot.hi * 0.985 and slot.orig_val < slot.hi * 0.985:
             hits.append(f"{lbl} ({val:.3g} at max)")
-        elif slot.lo > 0.0 and val <= slot.lo * 1.015:
+        elif slot.lo > 0.0 and val <= slot.lo * 1.015 and slot.orig_val > slot.lo * 1.015:
             hits.append(f"{lbl} ({val:.3g} at min)")
     return hits
 
@@ -1696,6 +1747,7 @@ def fit_thermal_model(
         zone_transitions,
         unctrl_varies,
         diag.t_out_span_c,
+        baseline_u_out_scales=baseline_u_out_scales,
         baseline_solar_mults=baseline_solar_mults,
     )
 
@@ -1741,13 +1793,22 @@ def fit_thermal_model(
             v_hat = vj / b2_corr
             th_new = theta[j] - lr * m_hat / (math.sqrt(v_hat) + eps)
             if slot.kind == "log":
-                lo_t = math.log(max(1e-6, slot.lo)) - 0.5
-                hi_t = math.log(max(1e-6, slot.hi)) + 0.5
-                th_new = max(lo_t, min(hi_t, th_new))
+                lo_t = math.log(max(1e-6, slot.lo))
+                hi_t = math.log(max(1e-6, slot.hi))
             elif slot.kind == "linear":
-                th_new = max(slot.lo / 100.0 - 0.5, min(slot.hi / 100.0 + 0.5, th_new))
+                lo_t = slot.lo / 100.0
+                hi_t = slot.hi / 100.0
             else:
-                th_new = max(-0.5, min(slot.hi + 0.5, th_new))
+                lo_t = slot.lo
+                hi_t = slot.hi
+            if th_new <= lo_t:
+                th_new = lo_t
+                if m[j] > 0.0:
+                    m[j] = 0.0
+            elif th_new >= hi_t:
+                th_new = hi_t
+                if m[j] < 0.0:
+                    m[j] = 0.0
             theta[j] = th_new
 
         cur_loss, grad = _loss_and_adjoint(
