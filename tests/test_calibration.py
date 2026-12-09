@@ -1,0 +1,398 @@
+"""Tests for pure-Python reverse-mode adjoint calibration engine."""
+from __future__ import annotations
+
+import math
+from pathlib import Path
+import random
+import sys
+
+ENGINE_PARENT = Path(__file__).resolve().parents[1] / "custom_components" / "hydronic_mpc"
+if str(ENGINE_PARENT) not in sys.path:
+    sys.path.insert(0, str(ENGINE_PARENT))
+
+from engine.calibration import (  # noqa: E402
+    CalibrationDataset,
+    CalibrationOptions,
+    _build_model_spec,
+    _build_windows,
+    _loss_and_adjoint,
+    fit_thermal_model,
+)
+from engine.models import (  # noqa: E402
+    CouplingConfig,
+    PassThroughLink,
+    SystemConfig,
+    TuningConfig,
+    UncontrolledZoneConfig,
+    WindowConfig,
+    ZoneConfig,
+)
+from engine.thermal import SOLAR_SLAB_FRACTION  # noqa: E402
+
+
+def _make_synthetic_system(
+    *,
+    aoz: float = 6.0,
+    with_windows: bool = True,
+    with_uncontrolled: bool = True,
+) -> SystemConfig:
+    z1 = ZoneConfig(
+        id="living",
+        name="Living",
+        temp_entity="sensor.t_liv",
+        valve_entities=["switch.v_liv"],
+        hydraulic_weight=5.0,
+        c_slab_mj_k=14.0,
+        c_air_mj_k=3.0,
+        g_sa_wk=350.0,
+        u_out_wk=28.0,
+        base_gain_w=120.0,
+        fallback_solar_area_m2=0.0 if with_windows else 1.4,
+    )
+    z2 = ZoneConfig(
+        id="bedroom",
+        name="Bedroom",
+        temp_entity="sensor.t_bed",
+        valve_entities=["switch.v_bed"],
+        hydraulic_weight=2.5,
+        pass_through_links=[
+            PassThroughLink(source="__aoz__" if aoz > 0 else "living", weight=0.45),
+            *(
+                [PassThroughLink(source="bath", weight=0.35)]
+                if with_uncontrolled
+                else []
+            ),
+        ],
+        c_slab_mj_k=6.0,
+        c_air_mj_k=1.5,
+        g_sa_wk=150.0,
+        u_out_wk=14.0,
+        base_gain_w=40.0,
+        fallback_solar_area_m2=0.0 if with_windows else 0.4,
+    )
+    windows = (
+        [
+            WindowConfig(
+                id="w_liv",
+                zone_id="living",
+                name="Living S",
+                height_cm=200,
+                width_cm=250,
+                azimuth_deg=180.0,
+            ),
+            WindowConfig(
+                id="w_bed",
+                zone_id="bedroom",
+                name="Bed E",
+                height_cm=140,
+                width_cm=120,
+                azimuth_deg=90.0,
+            ),
+        ]
+        if with_windows
+        else []
+    )
+    unctrl = (
+        [
+            UncontrolledZoneConfig(
+                id="bath",
+                name="Bathroom",
+                state_entities=["switch.v_bath"],
+                hydraulic_weight=1.8,
+            )
+        ]
+        if with_uncontrolled
+        else []
+    )
+    couplings = [
+        CouplingConfig(id="c_lb", zone_a="living", zone_b="bedroom", conductance_wk=22.0)
+    ]
+    return SystemConfig(
+        latitude=52.23,
+        longitude=21.01,
+        zones=[z1, z2],
+        uncontrolled_zones=unctrl,
+        windows=windows,
+        couplings=couplings,
+        tuning=TuningConfig(always_on_weight=aoz, nominal_hp_power_w=10000.0),
+    )
+
+
+def _simulate_synthetic_dataset(
+    cfg: SystemConfig,
+    *,
+    days: int = 10,
+    solar_mults: dict[str, float] | None = None,
+    noise_std: float = 0.0,
+    outlier_step: int | None = None,
+    seed: int = 42,
+) -> CalibrationDataset:
+    rng = random.Random(seed)
+    dt_s = 300.0
+    steps = days * 288
+    n = len(cfg.zones)
+    nu = len(cfg.uncontrolled_zones)
+    ao_w = cfg.tuning.always_on_weight
+
+    timestamps = [1700000000.0 + t * dt_s for t in range(steps)]
+    t_out = [
+        4.0 + 6.0 * math.sin(2.0 * math.pi * t / 288.0 - 1.2) + 2.5 * math.sin(2.0 * math.pi * t / (4 * 288.0))
+        for t in range(steps)
+    ]
+    ghi_eff = [
+        max(0.0, 480.0 * math.sin(2.0 * math.pi * (t % 288 - 84) / 288.0))
+        if 84 <= (t % 288) <= 192
+        else 0.0
+        for t in range(steps)
+    ]
+    q_sol_base = [
+        [ghi_eff[t] * (1.8 if i == 0 else 1.2) for i in range(n)]
+        for t in range(steps)
+    ]
+    q_int = [
+        [250.0 if (t % 288 in range(210, 234) and i == 0) else 0.0 for i in range(n)]
+        for t in range(steps)
+    ]
+
+    valve_open = []
+    unctrl_open = []
+    hp_heat_w = []
+    ta = [22.0 if i == 0 else 19.5 for i in range(n)]
+    ts = [ta[i] + 0.8 for i in range(n)]
+    t_meas: list[list[float | None]] = []
+
+    z_idx = cfg.zone_index()
+    u_idx = {u.id: idx for idx, u in enumerate(cfg.uncontrolled_zones)}
+    windowed_set = {w.zone_id for w in cfg.windows}
+
+    hp_on = False
+    for t in range(steps):
+        # Realistic thermostatic cycling with room setpoint contrast so couplings & weights are identifiable
+        if ta[0] < 21.6 or (n > 1 and ta[1] < 19.2):
+            hp_on = True
+        elif ta[0] > 22.4 and (n <= 1 or ta[1] > 19.9):
+            hp_on = False
+        phase = (t // 16) % 4
+        v0 = (phase in (0, 1, 2) and ta[0] < 22.3) or ta[0] < 21.5
+        v1 = (phase in (1, 2, 3) and ta[min(1, n - 1)] < 20.1) or ta[min(1, n - 1)] < 19.1
+        if not v0 and not v1:
+            v0 = (t % 24) < 12
+        valve_open.append([v0, v1][:n])
+        u0 = ((t // 30) % 2) == 0
+        unctrl_open.append([u0][:nu])
+        hp_heat_w.append(3500.0 + 300.0 * math.sin(t / 40.0) if hp_on else 0.0)
+        if outlier_step is not None and t == outlier_step:
+            t_meas.append([ta[0] - 3.2 if i == 0 else ta[i] for i in range(n)])
+        elif t % 97 == 50:
+            t_meas.append([None if i == 1 else ta[i] + rng.gauss(0.0, noise_std) for i in range(n)])
+        else:
+            t_meas.append([ta[i] + rng.gauss(0.0, noise_std) for i in range(n)])
+
+        if t == steps - 1:
+            break
+
+        q_ufh = [0.0] * n
+        if hp_heat_w[t] > 0.0:
+            open_c = sum(cfg.zones[i].hydraulic_weight for i in range(n) if valve_open[t][i])
+            open_u = sum(
+                cfg.uncontrolled_zones[u].hydraulic_weight
+                for u in range(nu)
+                if unctrl_open[t][u]
+            )
+            denom = ao_w + open_u + open_c
+            if denom > 1e-6:
+                for i, z in enumerate(cfg.zones):
+                    pw = 0.0
+                    for lnk in z.pass_through_links:
+                        if lnk.source == "__aoz__" and ao_w > 1e-6:
+                            pw += lnk.weight
+                        elif lnk.source in u_idx and unctrl_open[t][u_idx[lnk.source]]:
+                            pw += lnk.weight
+                        elif lnk.source in z_idx and valve_open[t][z_idx[lnk.source]]:
+                            pw += lnk.weight
+                    own = z.hydraulic_weight if valve_open[t][i] else 0.0
+                    q_ufh[i] = hp_heat_w[t] * min(1.0, (own + pw) / denom)
+
+        q_cpl = [0.0] * n
+        for c in cfg.couplings:
+            ia, ib = z_idx[c.zone_a], z_idx[c.zone_b]
+            fl = c.conductance_wk * (ta[ib] - ta[ia])
+            q_cpl[ia] += fl
+            q_cpl[ib] -= fl
+
+        ta_next = [0.0] * n
+        ts_next = [0.0] * n
+        for i, z in enumerate(cfg.zones):
+            sm = (solar_mults or {}).get(z.id, 1.0)
+            q_s = (
+                q_sol_base[t][i] * sm
+                if z.id in windowed_set
+                else ghi_eff[t] * z.fallback_solar_area_m2 * sm
+            )
+            q_sa = z.g_sa_wk * (ts[i] - ta[i])
+            ts_next[i] = ts[i] + (dt_s / (z.c_slab_mj_k * 1e6)) * (
+                q_ufh[i] + SOLAR_SLAB_FRACTION * q_s - q_sa
+            )
+            ta_next[i] = ta[i] + (dt_s / (z.c_air_mj_k * 1e6)) * (
+                q_sa - z.u_out_wk * (ta[i] - t_out[t]) + q_cpl[i] + (1.0 - SOLAR_SLAB_FRACTION) * q_s + q_int[t][i] + z.base_gain_w
+            )
+        ta = ta_next
+        ts = ts_next
+
+    return CalibrationDataset(
+        dt_s=dt_s,
+        timestamps=timestamps,
+        t_meas=t_meas,
+        valve_open=valve_open,
+        uncontrolled_open=unctrl_open,
+        hp_heat_w=hp_heat_w,
+        t_out=t_out,
+        q_sol_base=q_sol_base,
+        ghi_eff=ghi_eff,
+        q_int=q_int,
+        valid_step=[True] * steps,
+        has_heat_output_sensor=True,
+    )
+
+
+def _check_adjoint_gradient(aoz: float, with_windows: bool) -> None:
+    cfg = _make_synthetic_system(aoz=aoz, with_windows=with_windows, with_uncontrolled=True)
+    ds = _simulate_synthetic_dataset(cfg, days=3, solar_mults={"living": 1.15, "bedroom": 0.85})
+    opts = CalibrationOptions(huber_delta_c=0.4, window_hours=24, warmup_hours=3)
+    spec, theta0 = _build_model_spec(
+        cfg,
+        opts,
+        frozen_zones=set(),
+        zone_transitions=[10, 10],
+        unctrl_active_varies=[True],
+        t_out_span_c=12.0,
+    )
+    # Perturb theta so residuals hit both quadratic and linear Huber regimes
+    theta = [t + (0.07 if j % 2 == 0 else -0.05) for j, t in enumerate(theta0)]
+    windows = _build_windows(ds.valid_step, 0, len(ds.timestamps), 24 * 12, 12 * 12)
+    _, grad = _loss_and_adjoint(spec, ds, windows, 36, opts.huber_delta_c, theta)
+
+    eps = 1e-6
+    for j in range(spec.n_params):
+        tp = theta[:]
+        tm = theta[:]
+        tp[j] += eps
+        tm[j] -= eps
+        lp, _ = _loss_and_adjoint(spec, ds, windows, 36, opts.huber_delta_c, tp)
+        lm, _ = _loss_and_adjoint(spec, ds, windows, 36, opts.huber_delta_c, tm)
+        fd = (lp - lm) / (2.0 * eps)
+        denom = max(1e-5, abs(fd), abs(grad[j]))
+        rel_err = abs(grad[j] - fd) / denom
+        assert rel_err < 1e-4, f"slot {j} ({spec.slots[j]}): grad={grad[j]} fd={fd} rel_err={rel_err}"
+
+
+def test_adjoint_gradients_match_finite_differences():
+    _check_adjoint_gradient(aoz=6.0, with_windows=True)
+    _check_adjoint_gradient(aoz=0.0, with_windows=False)
+
+
+def test_parameter_recovery_with_perturbed_priors_and_outlier():
+    true_cfg = _make_synthetic_system(aoz=6.0, with_windows=False, with_uncontrolled=True)
+    ds = _simulate_synthetic_dataset(
+        true_cfg, days=10, noise_std=0.03, outlier_step=600, seed=7
+    )
+
+    # Corrupt initial guesses significantly
+    guess_cfg = _make_synthetic_system(aoz=6.0, with_windows=False, with_uncontrolled=True)
+    guess_cfg.zones[0].hydraulic_weight = 2.5  # true 5.0
+    guess_cfg.zones[0].u_out_wk = 45.0  # true 28.0
+    guess_cfg.zones[0].base_gain_w = 20.0  # true 120.0
+    guess_cfg.zones[0].fallback_solar_area_m2 = 0.2  # true 1.4
+    guess_cfg.zones[1].u_out_wk = 8.0  # true 14.0
+    guess_cfg.zones[1].pass_through_links[0].weight = 0.1  # true 0.45
+    guess_cfg.couplings[0].conductance_wk = 6.0  # true 22.0
+
+    res = fit_thermal_model(
+        guess_cfg,
+        ds,
+        CalibrationOptions(n_iters=160, learning_rate=0.06),
+    )
+    assert res.success is True
+    assert res.improved is True
+    assert res.baseline_metrics is not None and res.calibrated_metrics is not None
+    assert res.calibrated_metrics.rolling_4h_rmse_c < res.baseline_metrics.rolling_4h_rmse_c * 0.5
+    assert res.calibrated_metrics.open_loop_rmse_c < 0.20
+
+    z0 = res.fitted_zones[0]
+    assert abs(z0.u_out_wk - 28.0) < 6.0
+    assert abs(z0.hydraulic_weight - 5.0) < 1.5
+    assert abs(z0.fallback_solar_area_m2 - 1.4) < 0.35
+    assert res.fitted_couplings[0].conductance_wk > 12.0
+
+
+def test_locked_rotameter_weights_remain_constant():
+    true_cfg = _make_synthetic_system(aoz=6.0, with_windows=True, with_uncontrolled=False)
+    ds = _simulate_synthetic_dataset(
+        true_cfg, days=10, solar_mults={"living": 1.35, "bedroom": 0.70}
+    )
+
+    guess_cfg = _make_synthetic_system(aoz=6.0, with_windows=True, with_uncontrolled=False)
+    guess_cfg.zones[0].u_out_wk = 42.0
+    guess_cfg.zones[1].u_out_wk = 8.0
+    orig_w0 = guess_cfg.zones[0].hydraulic_weight
+    orig_w1 = guess_cfg.zones[1].hydraulic_weight
+
+    res = fit_thermal_model(
+        guess_cfg,
+        ds,
+        CalibrationOptions(fit_hydraulic_weights=False, n_iters=120, learning_rate=0.06),
+    )
+    assert res.success is True
+    assert res.improved is True
+    assert res.fitted_zones[0].hydraulic_weight == orig_w0
+    assert res.fitted_zones[1].hydraulic_weight == orig_w1
+    assert res.fitted_solar_mults["living"] > 1.15
+    assert res.fitted_solar_mults["bedroom"] < 0.85
+
+
+def test_aoz_zero_normalizes_weights_and_improves_fit():
+    true_cfg = _make_synthetic_system(aoz=0.0, with_windows=False, with_uncontrolled=False)
+    # Remove pass-through & coupling in this 2-zone AOZ=0 fixture so w0/w1 ratio is directly identifiable
+    true_cfg.zones[1].pass_through_links = []
+    true_cfg.couplings = []
+    ds = _simulate_synthetic_dataset(true_cfg, days=10, noise_std=0.02)
+
+    guess_cfg = _make_synthetic_system(aoz=0.0, with_windows=False, with_uncontrolled=False)
+    guess_cfg.zones[1].pass_through_links = []
+    guess_cfg.couplings = []
+    guess_cfg.zones[0].hydraulic_weight = 3.75  # sum=7.5, true ratio 5.0:2.5
+    guess_cfg.zones[1].hydraulic_weight = 3.75
+    guess_cfg.zones[0].u_out_wk = 40.0
+
+    res = fit_thermal_model(guess_cfg, ds, CalibrationOptions(n_iters=140, learning_rate=0.06))
+    assert res.success is True
+    assert res.improved is True
+    total_w = sum(z.hydraulic_weight for z in res.fitted_zones)
+    assert abs(total_w - 7.5) < 0.05
+    ratio = res.fitted_zones[0].hydraulic_weight / res.fitted_zones[1].hydraulic_weight
+    assert ratio > 1.40
+    assert res.calibrated_metrics is not None
+    assert res.calibrated_metrics.rolling_4h_rmse_c < 0.20
+    assert res.calibrated_metrics.open_loop_rmse_c < 0.35
+
+
+def test_safety_gates_block_short_or_cooling_datasets():
+    cfg = _make_synthetic_system(aoz=6.0, with_windows=False, with_uncontrolled=False)
+    short_ds = _simulate_synthetic_dataset(cfg, days=1)
+    res_short = fit_thermal_model(cfg, short_ds)
+    assert res_short.success is False
+    assert any("48 h" in e for e in res_short.diagnostics.blocking_errors)
+
+    # 5 days, but all marked cooling/invalid
+    ds_cool = _simulate_synthetic_dataset(cfg, days=5)
+    ds_cool.valid_step = [False] * len(ds_cool.valid_step)
+    ds_cool.cooling_excluded_steps = len(ds_cool.valid_step)
+    res_cool = fit_thermal_model(cfg, ds_cool)
+    assert res_cool.success is False
+    assert len(res_cool.diagnostics.blocking_errors) >= 1
+
+    # Already-exact model should report improved=False
+    exact_ds = _simulate_synthetic_dataset(cfg, days=8, noise_std=0.0)
+    res_exact = fit_thermal_model(cfg, exact_ds, CalibrationOptions(n_iters=40))
+    assert res_exact.success is True
+    assert res_exact.improved is False

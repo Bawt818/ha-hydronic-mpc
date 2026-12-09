@@ -1,0 +1,1694 @@
+"""Pure-Python reverse-mode adjoint system identification for Hydronic Coupled MPC."""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+import math
+import time
+from typing import Any
+
+from .models import (
+    CouplingConfig,
+    PassThroughLink,
+    SystemConfig,
+    UncontrolledZoneConfig,
+    ZoneConfig,
+)
+from .thermal import SOLAR_SLAB_FRACTION
+
+_AIR_SOLAR_FRACTION = 1.0 - SOLAR_SLAB_FRACTION
+_TEMP_MIN_C = 5.0
+_TEMP_MAX_C = 40.0
+_SLAB_MIN_C = 5.0
+_SLAB_MAX_C = 50.0
+
+
+@dataclass
+class CalibrationDataset:
+    """5-minute aligned historical dataset ready for thermal model fitting."""
+
+    dt_s: float
+    timestamps: list[float]
+    t_meas: list[list[float | None]]  # [T][N]
+    valve_open: list[list[bool]]  # [T][N]
+    uncontrolled_open: list[list[bool]]  # [T][U]
+    hp_heat_w: list[float]  # [T]
+    t_out: list[float]  # [T]
+    q_sol_base: list[list[float]]  # [T][N] (with solar_mult = 1.0 for windowed zones)
+    ghi_eff: list[float]  # [T] effective horizontal GHI (W/m^2)
+    q_int: list[list[float]]  # [T][N] mapped explicit internal gains (W)
+    valid_step: list[bool]  # [T] False across gaps, cooling, missing outdoor temp
+    has_heat_output_sensor: bool = False
+    cooling_excluded_steps: int = 0
+
+
+@dataclass
+class CalibrationOptions:
+    """User-configurable calibration settings and optimizer hyperparameters."""
+
+    fit_hydraulic_weights: bool = True
+    fit_thermal_mass: bool = True
+    fit_couplings: bool = True
+    fit_pass_through: bool = True
+    fit_solar: bool = True
+    fit_base_gain: bool = True
+    n_iters: int = 160
+    learning_rate: float = 0.05
+    huber_delta_c: float = 0.5
+    window_hours: int = 72
+    window_stride_hours: int = 72
+    warmup_hours: int = 4
+    train_fraction: float = 0.70
+    max_elapsed_s: float = 30.0
+
+
+@dataclass
+class ZoneDataStats:
+    """Per-zone historical data coverage statistics."""
+
+    zone_id: str
+    zone_name: str
+    valid_temp_fraction: float
+    valve_open_fraction: float
+    valve_transitions: int
+    frozen_due_to_missing_data: bool = False
+
+
+@dataclass
+class CalibrationDiagnostics:
+    """Dataset quality metrics, warnings, and hard blocking errors."""
+
+    total_hours: float
+    usable_hours: float
+    heating_hours: float
+    cooling_excluded_hours: float
+    t_out_min_c: float
+    t_out_max_c: float
+    t_out_span_c: float
+    zone_stats: list[ZoneDataStats] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    blocking_errors: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ValidationMetrics:
+    """Held-out evaluation metrics (RMSE in °C)."""
+
+    rolling_4h_rmse_c: float
+    rolling_6h_rmse_c: float
+    open_loop_rmse_c: float
+    per_zone_4h_rmse_c: dict[str, float] = field(default_factory=dict)
+    per_zone_open_loop_rmse_c: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass
+class CalibrationResult:
+    """Complete outcome of historical model identification and validation."""
+
+    success: bool
+    improved: bool
+    diagnostics: CalibrationDiagnostics
+    baseline_metrics: ValidationMetrics | None = None
+    calibrated_metrics: ValidationMetrics | None = None
+    fitted_zones: list[ZoneConfig] = field(default_factory=list)
+    fitted_uncontrolled_zones: list[UncontrolledZoneConfig] = field(default_factory=list)
+    fitted_couplings: list[CouplingConfig] = field(default_factory=list)
+    fitted_solar_mults: dict[str, float] = field(default_factory=dict)
+    param_diffs: dict[str, Any] = field(default_factory=dict)
+    iterations_run: int = 0
+    elapsed_s: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize result to JSON-compatible dict for HA service responses."""
+        return {
+            "success": self.success,
+            "improved": self.improved,
+            "iterations_run": self.iterations_run,
+            "elapsed_s": round(self.elapsed_s, 3),
+            "diagnostics": asdict(self.diagnostics),
+            "baseline_metrics": asdict(self.baseline_metrics) if self.baseline_metrics else None,
+            "calibrated_metrics": (
+                asdict(self.calibrated_metrics) if self.calibrated_metrics else None
+            ),
+            "fitted_solar_mults": {
+                k: round(v, 3) for k, v in self.fitted_solar_mults.items()
+            },
+            "param_diffs": self.param_diffs,
+        }
+
+
+@dataclass
+class _ParamSlot:
+    kind: str  # "log" | "linear" | "nonneg"
+    idx: int
+    theta0: float
+    lo: float
+    hi: float
+    reg_weight: float
+    active: bool = True
+
+
+@dataclass
+class _PassThroughSpec:
+    zone_idx: int
+    link_idx: int
+    source: str
+    src_ctrl_idx: int | None
+    src_unctrl_idx: int | None
+    prior_weight: float
+    param_idx: int
+
+
+@dataclass
+class _ModelSpec:
+    config: SystemConfig
+    n_zones: int
+    n_unctrl: int
+    n_edges: int
+    ao_w: float
+    prior_weight_sum: float
+    edge_pairs: list[tuple[int, int]]
+    windowed_zones: list[bool]
+    pt_specs: list[_PassThroughSpec]
+    slots: list[_ParamSlot]
+    w_ctrl_idx: list[int]
+    w_unctrl_idx: list[int]
+    c_slab_idx: list[int]
+    c_air_idx: list[int]
+    g_sa_idx: list[int]
+    u_out_idx: list[int]
+    g_edge_idx: list[int]
+    sol_idx: list[int]
+    b_int_idx: list[int]
+    n_params: int
+
+
+def analyze_dataset(
+    config: SystemConfig, dataset: CalibrationDataset
+) -> tuple[CalibrationDiagnostics, set[int]]:
+    """Inspect dataset coverage, identify bad sensors, and return diagnostics + frozen zones."""
+    t_len = len(dataset.timestamps)
+    n_zones = len(config.zones)
+    dt_h = dataset.dt_s / 3600.0 if dataset.dt_s > 0 else 0.0
+    total_hours = t_len * dt_h
+
+    valid_steps = [i for i, ok in enumerate(dataset.valid_step) if ok]
+    usable_hours = len(valid_steps) * dt_h
+    heating_steps = sum(1 for i in valid_steps if dataset.hp_heat_w[i] > 1.0)
+    heating_hours = heating_steps * dt_h
+    cooling_hours = dataset.cooling_excluded_steps * dt_h
+
+    t_outs = [dataset.t_out[i] for i in valid_steps if math.isfinite(dataset.t_out[i])]
+    t_out_min = min(t_outs) if t_outs else 0.0
+    t_out_max = max(t_outs) if t_outs else 0.0
+    t_out_span = t_out_max - t_out_min
+
+    warnings: list[str] = []
+    blocking: list[str] = []
+    frozen_zones: set[int] = set()
+    zone_stats: list[ZoneDataStats] = []
+
+    if n_zones == 0:
+        blocking.append("No controlled zones are configured.")
+    if usable_hours < 48.0:
+        blocking.append(
+            f"Only {usable_hours:.1f} h of usable heating/idle history found (minimum 48 h required)."
+        )
+    if heating_hours < 2.0:
+        blocking.append(
+            f"Only {heating_hours:.1f} h of active heating found (minimum 2.0 h required)."
+        )
+
+    n_valid_zones = 0
+    for zi, z in enumerate(config.zones):
+        if not valid_steps:
+            cov = 0.0
+            open_frac = 0.0
+            transitions = 0
+        else:
+            valid_cnt = sum(
+                1
+                for t in valid_steps
+                if dataset.t_meas[t][zi] is not None and math.isfinite(dataset.t_meas[t][zi])  # type: ignore[arg-type]
+            )
+            cov = valid_cnt / len(valid_steps)
+            open_cnt = sum(1 for t in valid_steps if dataset.valve_open[t][zi])
+            open_frac = open_cnt / len(valid_steps)
+            transitions = 0
+            prev = dataset.valve_open[valid_steps[0]][zi]
+            for t in valid_steps[1:]:
+                cur = dataset.valve_open[t][zi]
+                if cur != prev:
+                    transitions += 1
+                prev = cur
+
+        frozen = cov < 0.20
+        if frozen:
+            frozen_zones.add(zi)
+            warnings.append(
+                f"Zone '{z.name}' has only {cov * 100:.0f}% valid temperature readings; "
+                "keeping its parameters at prior values."
+            )
+        else:
+            n_valid_zones += 1
+            if transitions == 0:
+                warnings.append(
+                    f"Zone '{z.name}' had 0 valve state transitions; its hydraulic weight "
+                    "will remain tightly anchored to its prior."
+                )
+
+        zone_stats.append(
+            ZoneDataStats(
+                zone_id=z.id,
+                zone_name=z.name,
+                valid_temp_fraction=round(cov, 3),
+                valve_open_fraction=round(open_frac, 3),
+                valve_transitions=transitions,
+                frozen_due_to_missing_data=frozen,
+            )
+        )
+
+    if n_zones > 0 and n_valid_zones == 0:
+        blocking.append(
+            "No controlled zone has at least 20% valid temperature readings in the selected window."
+        )
+
+    if valid_steps and t_out_span < 4.0:
+        warnings.append(
+            f"Narrow outdoor temperature range ({t_out_span:.1f} °C span); "
+            "heat loss and baseline gain separation relies more heavily on priors."
+        )
+    if not dataset.has_heat_output_sensor:
+        warnings.append(
+            "No live thermal output sensor configured; using nominal_hp_power_w during heating."
+        )
+    if dataset.cooling_excluded_steps > 0:
+        warnings.append(
+            f"Excluded {cooling_hours:.1f} h of cooling operation from heating calibration."
+        )
+
+    diag = CalibrationDiagnostics(
+        total_hours=round(total_hours, 1),
+        usable_hours=round(usable_hours, 1),
+        heating_hours=round(heating_hours, 1),
+        cooling_excluded_hours=round(cooling_hours, 1),
+        t_out_min_c=round(t_out_min, 2),
+        t_out_max_c=round(t_out_max, 2),
+        t_out_span_c=round(t_out_span, 2),
+        zone_stats=zone_stats,
+        warnings=warnings,
+        blocking_errors=blocking,
+    )
+    return diag, frozen_zones
+
+
+def _build_model_spec(
+    config: SystemConfig,
+    options: CalibrationOptions,
+    frozen_zones: set[int],
+    zone_transitions: list[int],
+    unctrl_active_varies: list[bool],
+    t_out_span_c: float,
+    baseline_solar_mults: dict[str, float] | None = None,
+) -> tuple[_ModelSpec, list[float]]:
+    """Construct flat parameter specification and initial theta vector."""
+    n_zones = len(config.zones)
+    n_unctrl = len(config.uncontrolled_zones)
+    z_idx = config.zone_index()
+    u_idx = {u.id: idx for idx, u in enumerate(config.uncontrolled_zones)}
+    windowed_set = {w.zone_id for w in config.windows}
+    windowed_zones = [z.id in windowed_set for z in config.zones]
+
+    slots: list[_ParamSlot] = []
+    theta0: list[float] = []
+
+    def add_log(
+        val0: float, lo: float, hi: float, reg_w: float, active: bool = True
+    ) -> int:
+        idx = len(slots)
+        v_clamped = max(lo * 1.001, min(hi * 0.999, val0)) if hi > lo * 1.002 else val0
+        t0 = math.log(max(1e-6, v_clamped))
+        slots.append(_ParamSlot("log", idx, t0, lo, hi, reg_w, active))
+        theta0.append(t0)
+        return idx
+
+    def add_linear(
+        val0: float, lo: float, hi: float, reg_w: float, active: bool = True
+    ) -> int:
+        idx = len(slots)
+        t0 = val0 / 100.0
+        slots.append(_ParamSlot("linear", idx, t0, lo, hi, reg_w, active))
+        theta0.append(t0)
+        return idx
+
+    def add_nonneg(
+        val0: float, prior0: float, hi: float, reg_w: float, active: bool = True
+    ) -> int:
+        idx = len(slots)
+        slots.append(_ParamSlot("nonneg", idx, prior0, 0.0, hi, reg_w, active))
+        theta0.append(val0)
+        return idx
+
+    # 1. Hydraulic weights (controlled + uncontrolled)
+    w_ctrl_idx: list[int] = []
+    for i, z in enumerate(config.zones):
+        p0 = max(0.1, float(z.hydraulic_weight))
+        lo = max(0.1, 0.15 * p0)
+        hi = min(30.0, 6.0 * p0)
+        active = options.fit_hydraulic_weights and (i not in frozen_zones)
+        reg_w = 5e-3 if zone_transitions[i] == 0 else 5e-4
+        w_ctrl_idx.append(add_log(p0, lo, hi, reg_w, active=active))
+
+    w_unctrl_idx: list[int] = []
+    for ui, uz in enumerate(config.uncontrolled_zones):
+        p0 = max(0.1, float(uz.hydraulic_weight))
+        lo = max(0.1, 0.15 * p0)
+        hi = min(30.0, 6.0 * p0)
+        active = options.fit_hydraulic_weights and unctrl_active_varies[ui]
+        w_unctrl_idx.append(add_log(p0, lo, hi, 1e-3, active=active))
+
+    # 2. Modern PassThroughLinks only
+    pt_specs: list[_PassThroughSpec] = []
+    for i, z in enumerate(config.zones):
+        for li, link in enumerate(z.pass_through_links):
+            if not link.source or link.weight <= 0.0:
+                continue
+            src = link.source
+            src_c = z_idx.get(src) if src not in ("__aoz__", "__any__") else None
+            src_u = u_idx.get(src) if src not in ("__aoz__", "__any__") else None
+            if src not in ("__aoz__", "__any__") and src_c is None and src_u is None:
+                continue
+            if src_c == i:
+                continue
+            p0 = max(0.02, float(link.weight))
+            active = options.fit_pass_through and (i not in frozen_zones)
+            pidx = add_log(p0, 0.02, 5.0, 1e-3, active=active)
+            pt_specs.append(
+                _PassThroughSpec(
+                    zone_idx=i,
+                    link_idx=li,
+                    source=src,
+                    src_ctrl_idx=src_c,
+                    src_unctrl_idx=src_u,
+                    prior_weight=p0,
+                    param_idx=pidx,
+                )
+            )
+
+    # 3. Slab / air / G_sa thermal dynamics
+    c_slab_idx: list[int] = []
+    c_air_idx: list[int] = []
+    g_sa_idx: list[int] = []
+    for i, z in enumerate(config.zones):
+        active_tm = options.fit_thermal_mass and (i not in frozen_zones)
+        cs0 = max(0.5, float(z.c_slab_mj_k))
+        ca0 = max(0.1, float(z.c_air_mj_k))
+        gsa0 = max(10.0, float(z.g_sa_wk))
+        c_slab_idx.append(
+            add_log(cs0, max(0.5, 0.4 * cs0), min(120.0, 2.5 * cs0), 5e-3, active=active_tm)
+        )
+        c_air_idx.append(
+            add_log(ca0, max(0.2, 0.4 * ca0), min(40.0, 2.5 * ca0), 5e-3, active=active_tm)
+        )
+        g_sa_idx.append(
+            add_log(gsa0, max(15.0, 0.4 * gsa0), min(2500.0, 2.5 * gsa0), 5e-3, active=active_tm)
+        )
+
+    # 4. Outdoor heat loss conductance U_out (W/K)
+    u_out_idx: list[int] = []
+    for i, z in enumerate(config.zones):
+        u0 = max(1.5, float(z.u_out_wk))
+        active_u = i not in frozen_zones
+        u_out_idx.append(
+            add_log(u0, max(1.5, 0.3 * u0), min(200.0, 3.0 * u0), 5e-4, active=active_u)
+        )
+
+    # 5. Configured inter-room couplings G_ij (W/K)
+    edge_pairs: list[tuple[int, int]] = []
+    g_edge_idx: list[int] = []
+    for c in config.couplings:
+        ia = z_idx.get(c.zone_a)
+        ib = z_idx.get(c.zone_b)
+        if ia is not None and ib is not None and ia != ib:
+            edge_pairs.append((ia, ib))
+            g0 = max(0.5, float(c.conductance_wk))
+            active_e = (
+                options.fit_couplings
+                and (ia not in frozen_zones)
+                and (ib not in frozen_zones)
+            )
+            g_edge_idx.append(add_log(g0, 0.5, 200.0, 5e-4, active=active_e))
+
+    # 6. Solar gain: solar_mult for windowed zones, fallback_solar_area_m2 for windowless
+    sol_idx: list[int] = []
+    for i, z in enumerate(config.zones):
+        active_s = options.fit_solar and (i not in frozen_zones)
+        if windowed_zones[i]:
+            s0 = 1.0
+            if not active_s and baseline_solar_mults and z.id in baseline_solar_mults:
+                s0 = float(baseline_solar_mults[z.id])
+            sol_idx.append(add_log(s0, 0.45, 1.60, 1e-3, active=active_s))
+        else:
+            start_area = float(z.fallback_solar_area_m2)
+            if active_s and start_area <= 0.0:
+                # Start slightly positive so gradient is active while regularizing toward 0
+                start_area = 0.15
+            sol_idx.append(add_nonneg(start_area, 0.0, 12.0, 5e-4, active=active_s))
+
+    # 7. Baseline internal gain b_int (W)
+    b_int_idx: list[int] = []
+    b_reg = 5e-3 if t_out_span_c < 4.0 else 5e-4
+    for i, z in enumerate(config.zones):
+        active_b = options.fit_base_gain and (i not in frozen_zones)
+        b0 = max(-100.0, min(600.0, float(z.base_gain_w)))
+        b_int_idx.append(add_linear(b0, -100.0, 600.0, b_reg, active=active_b))
+
+    ao_w = max(0.0, float(config.tuning.always_on_weight))
+    prior_weight_sum = sum(max(0.1, float(z.hydraulic_weight)) for z in config.zones) + sum(
+        max(0.1, float(uz.hydraulic_weight)) for uz in config.uncontrolled_zones
+    )
+
+    spec = _ModelSpec(
+        config=config,
+        n_zones=n_zones,
+        n_unctrl=n_unctrl,
+        n_edges=len(edge_pairs),
+        ao_w=ao_w,
+        prior_weight_sum=max(0.1, prior_weight_sum),
+        edge_pairs=edge_pairs,
+        windowed_zones=windowed_zones,
+        pt_specs=pt_specs,
+        slots=slots,
+        w_ctrl_idx=w_ctrl_idx,
+        w_unctrl_idx=w_unctrl_idx,
+        c_slab_idx=c_slab_idx,
+        c_air_idx=c_air_idx,
+        g_sa_idx=g_sa_idx,
+        u_out_idx=u_out_idx,
+        g_edge_idx=g_edge_idx,
+        sol_idx=sol_idx,
+        b_int_idx=b_int_idx,
+        n_params=len(slots),
+    )
+    return spec, theta0
+
+
+def _unpack_theta(
+    spec: _ModelSpec, theta: list[float]
+) -> tuple[list[float], list[float]]:
+    """Map unconstrained theta to bounded physical parameters and local derivatives dp/dtheta."""
+    p = [0.0] * spec.n_params
+    dp = [0.0] * spec.n_params
+    for slot in spec.slots:
+        i = slot.idx
+        th = theta[i]
+        if slot.kind == "log":
+            raw = math.exp(max(-12.0, min(12.0, th)))
+            if raw <= slot.lo:
+                p[i] = slot.lo
+                dp[i] = 0.0
+            elif raw >= slot.hi:
+                p[i] = slot.hi
+                dp[i] = 0.0
+            else:
+                p[i] = raw
+                dp[i] = raw
+        elif slot.kind == "linear":
+            raw = th * 100.0
+            if raw <= slot.lo:
+                p[i] = slot.lo
+                dp[i] = 0.0
+            elif raw >= slot.hi:
+                p[i] = slot.hi
+                dp[i] = 0.0
+            else:
+                p[i] = raw
+                dp[i] = 100.0
+        else:  # nonneg
+            if th <= slot.lo:
+                p[i] = slot.lo
+                dp[i] = 0.0
+            elif th >= slot.hi:
+                p[i] = slot.hi
+                dp[i] = 0.0
+            else:
+                p[i] = th
+                dp[i] = 1.0
+    return p, dp
+
+
+def _build_windows(
+    valid_step: list[bool],
+    start_idx: int,
+    end_idx: int,
+    window_steps: int,
+    stride_steps: int,
+) -> list[tuple[int, int]]:
+    """Collect contiguous valid training windows [s, e) within [start_idx, end_idx)."""
+    windows: list[tuple[int, int]] = []
+    # Identify contiguous valid segments in [start_idx, end_idx)
+    segments: list[tuple[int, int]] = []
+    seg_start: int | None = None
+    for t in range(start_idx, end_idx):
+        if valid_step[t]:
+            if seg_start is None:
+                seg_start = t
+        else:
+            if seg_start is not None:
+                segments.append((seg_start, t))
+                seg_start = None
+    if seg_start is not None:
+        segments.append((seg_start, end_idx))
+
+    min_len = max(12, min(window_steps, 48))
+    for sa, sb in segments:
+        seg_len = sb - sa
+        if seg_len < min_len:
+            continue
+        if seg_len <= window_steps:
+            windows.append((sa, sb))
+            continue
+        s = sa
+        while s + window_steps <= sb:
+            windows.append((s, s + window_steps))
+            s += stride_steps
+        if windows[-1][1] < sb and (sb - sa) >= window_steps:
+            windows.append((sb - window_steps, sb))
+    return windows
+
+
+def _initial_air_from_dataset(
+    dataset: CalibrationDataset, start_t: int, end_t: int, n_zones: int
+) -> list[float]:
+    """Initialize window T_air[0] from measurement at start_t or nearest valid measurement."""
+    t0 = [21.0] * n_zones
+    for i in range(n_zones):
+        v = dataset.t_meas[start_t][i]
+        if v is not None and math.isfinite(v):
+            t0[i] = float(v)
+            continue
+        for t in range(start_t + 1, end_t):
+            vt = dataset.t_meas[t][i]
+            if vt is not None and math.isfinite(vt):
+                t0[i] = float(vt)
+                break
+    return t0
+
+
+def _loss_and_adjoint(
+    spec: _ModelSpec,
+    dataset: CalibrationDataset,
+    windows: list[tuple[int, int]],
+    warmup_steps: int,
+    huber_delta: float,
+    theta: list[float],
+) -> tuple[float, list[float]]:
+    """Compute regularized Huber loss across training windows + exact reverse-mode gradient."""
+    n = spec.n_zones
+    nu = spec.n_unctrl
+    ne = spec.n_edges
+    dt_s = dataset.dt_s
+    ao_w = spec.ao_w
+
+    p, dp_dth = _unpack_theta(spec, theta)
+
+    w_raw = [p[idx] for idx in spec.w_ctrl_idx]
+    wu_raw = [p[idx] for idx in spec.w_unctrl_idx]
+    w_pass = [p[ps.param_idx] for ps in spec.pt_specs]
+    c_slab = [p[idx] for idx in spec.c_slab_idx]
+    c_air = [p[idx] for idx in spec.c_air_idx]
+    g_sa = [p[idx] for idx in spec.g_sa_idx]
+    u_out = [p[idx] for idx in spec.u_out_idx]
+    g_edge = [p[idx] for idx in spec.g_edge_idx]
+    sol_p = [p[idx] for idx in spec.sol_idx]
+    b_int = [p[idx] for idx in spec.b_int_idx]
+
+    # Hydraulic normalization when always_on_weight == 0
+    if ao_w <= 1e-6:
+        sum_raw = sum(w_raw) + sum(wu_raw)
+        alpha_w = spec.prior_weight_sum / max(1e-9, sum_raw)
+        w_eff = [v * alpha_w for v in w_raw]
+        wu_eff = [v * alpha_w for v in wu_raw]
+    else:
+        sum_raw = 1.0
+        alpha_w = 1.0
+        w_eff = w_raw
+        wu_eff = wu_raw
+
+    dt_c_slab = [dt_s / (cs * 1e6) for cs in c_slab]
+    dt_c_air = [dt_s / (ca * 1e6) for ca in c_air]
+
+    # Collect unique steps touched by windows
+    t_min = min(sa for sa, _ in windows)
+    t_max = max(sb for _, sb in windows)
+
+    t_meas = dataset.t_meas
+    valve_open = dataset.valve_open
+    unctrl_open = dataset.uncontrolled_open
+    hp_heat_w = dataset.hp_heat_w
+    t_out = dataset.t_out
+    q_sol_base = dataset.q_sol_base
+    ghi_eff = dataset.ghi_eff
+    q_int = dataset.q_int
+    windowed_zones = spec.windowed_zones
+    pt_specs = spec.pt_specs
+    edge_pairs = spec.edge_pairs
+
+    # Precompute per-step q_ufh, hydraulics cache, and air/slab exogenous inputs
+    q_slab_in: list[list[float]] = [[] for _ in range(t_max)]
+    q_air_const: list[list[float]] = [[] for _ in range(t_max)]
+    hyd_denom: list[float] = [0.0] * t_max
+    hyd_frac: list[list[float]] = [[] for _ in range(t_max)]
+    pt_active_cache: list[list[bool]] = [[] for _ in range(t_max)]
+
+    n_pt = len(pt_specs)
+    aoz_active = ao_w > 1e-6
+
+    for t in range(t_min, t_max):
+        vo_t = valve_open[t]
+        uo_t = unctrl_open[t]
+        hp_w = hp_heat_w[t]
+
+        if hp_w > 0.0:
+            open_ctrl_w = 0.0
+            for i in range(n):
+                if vo_t[i]:
+                    open_ctrl_w += w_eff[i]
+            open_u_w = 0.0
+            for u in range(nu):
+                if uo_t[u]:
+                    open_u_w += wu_eff[u]
+            denom = ao_w + open_u_w + open_ctrl_w
+            hyd_denom[t] = denom
+            if denom > 1e-6:
+                inv_d = 1.0 / denom
+                pt_flags = [False] * n_pt
+                pt_sum = [0.0] * n
+                other_flow_base = ao_w + open_u_w
+                for pi, ps in enumerate(pt_specs):
+                    act = False
+                    if ps.source == "__aoz__":
+                        act = aoz_active
+                    elif ps.source == "__any__":
+                        if other_flow_base > 1e-6:
+                            act = True
+                        else:
+                            # Any controlled zone other than ps.zone_idx open
+                            for j in range(n):
+                                if j != ps.zone_idx and vo_t[j]:
+                                    act = True
+                                    break
+                    elif ps.src_unctrl_idx is not None:
+                        act = uo_t[ps.src_unctrl_idx]
+                    elif ps.src_ctrl_idx is not None:
+                        act = vo_t[ps.src_ctrl_idx]
+                    if act:
+                        pt_flags[pi] = True
+                        pt_sum[ps.zone_idx] += w_pass[pi]
+                pt_active_cache[t] = pt_flags
+                frac_t = [0.0] * n
+                q_ufh_t = [0.0] * n
+                for i in range(n):
+                    num_i = (w_eff[i] if vo_t[i] else 0.0) + pt_sum[i]
+                    f_i = num_i * inv_d
+                    if f_i > 1.0:
+                        f_i = 1.0
+                    frac_t[i] = f_i
+                    q_ufh_t[i] = hp_w * f_i
+                hyd_frac[t] = frac_t
+            else:
+                q_ufh_t = [0.0] * n
+                hyd_frac[t] = [0.0] * n
+        else:
+            q_ufh_t = [0.0] * n
+
+        qsb_t = q_sol_base[t]
+        ghi_t = ghi_eff[t]
+        qi_t = q_int[t]
+        qs_in = [0.0] * n
+        qa_c = [0.0] * n
+        for i in range(n):
+            q_s_i = (qsb_t[i] if windowed_zones[i] else ghi_t) * sol_p[i]
+            qs_in[i] = q_ufh_t[i] + SOLAR_SLAB_FRACTION * q_s_i
+            qa_c[i] = _AIR_SOLAR_FRACTION * q_s_i + qi_t[i] + b_int[i]
+        q_slab_in[t] = qs_in
+        q_air_const[t] = qa_c
+
+    # Count total measured observations after warmup across all windows for loss averaging
+    obs_count = 0
+    for sa, sb in windows:
+        start_loss = sa + warmup_steps
+        for t in range(start_loss, sb):
+            tm_t = t_meas[t]
+            for i in range(n):
+                if tm_t[i] is not None:
+                    obs_count += 1
+    inv_obs = 1.0 / max(1, obs_count)
+
+    # Accumulators in physical parameter space
+    adj_w_eff = [0.0] * n
+    adj_wu_eff = [0.0] * nu
+    adj_w_pass = [0.0] * n_pt
+    adj_dt_c_slab = [0.0] * n
+    adj_dt_c_air = [0.0] * n
+    adj_g_sa = [0.0] * n
+    adj_u_out = [0.0] * n
+    adj_g_edge = [0.0] * ne
+    adj_sol_p = [0.0] * n
+    adj_b_int = [0.0] * n
+
+    adj_q_ufh_steps: list[list[float]] = [[0.0] * n for _ in range(t_max)]
+
+    total_huber = 0.0
+
+    for sa, sb in windows:
+        w_len = sb - sa
+        ta_0 = _initial_air_from_dataset(dataset, sa, sb, n)
+        tout_0 = t_out[sa]
+        ts_0 = [0.0] * n
+        ts0_unclamped = [False] * n
+        for i in range(n):
+            raw_ts0 = ta_0[i] + u_out[i] * (ta_0[i] - tout_0) / g_sa[i]
+            lo0 = ta_0[i] - 1.0
+            hi0 = ta_0[i] + 3.0
+            if raw_ts0 <= lo0:
+                ts_0[i] = lo0
+            elif raw_ts0 >= hi0:
+                ts_0[i] = hi0
+            else:
+                ts_0[i] = raw_ts0
+                ts0_unclamped[i] = True
+
+        ta_hist: list[list[float]] = [ta_0] + [[] for _ in range(w_len - 1)]
+        ts_hist: list[list[float]] = [ts_0] + [[] for _ in range(w_len - 1)]
+        ta_unclamped_hist: list[list[bool]] = [[] for _ in range(w_len - 1)]
+        ts_unclamped_hist: list[list[bool]] = [[] for _ in range(w_len - 1)]
+
+        ta_cur = ta_0
+        ts_cur = ts_0
+        for step in range(w_len - 1):
+            t_abs = sa + step
+            tout_t = t_out[t_abs]
+            qs_in = q_slab_in[t_abs]
+            qa_c = q_air_const[t_abs]
+
+            q_cpl = [0.0] * n
+            for k in range(ne):
+                ia, ib = edge_pairs[k]
+                flow = g_edge[k] * (ta_cur[ib] - ta_cur[ia])
+                q_cpl[ia] += flow
+                q_cpl[ib] -= flow
+
+            ta_next = [0.0] * n
+            ts_next = [0.0] * n
+            ta_unc = [False] * n
+            ts_unc = [False] * n
+            for i in range(n):
+                tai = ta_cur[i]
+                tsi = ts_cur[i]
+                q_sa_i = g_sa[i] * (tsi - tai)
+                ts_raw = tsi + dt_c_slab[i] * (qs_in[i] - q_sa_i)
+                ta_raw = tai + dt_c_air[i] * (
+                    q_sa_i - u_out[i] * (tai - tout_t) + q_cpl[i] + qa_c[i]
+                )
+                if ts_raw <= _SLAB_MIN_C:
+                    ts_next[i] = _SLAB_MIN_C
+                elif ts_raw >= _SLAB_MAX_C:
+                    ts_next[i] = _SLAB_MAX_C
+                else:
+                    ts_next[i] = ts_raw
+                    ts_unc[i] = True
+
+                if ta_raw <= _TEMP_MIN_C:
+                    ta_next[i] = _TEMP_MIN_C
+                elif ta_raw >= _TEMP_MAX_C:
+                    ta_next[i] = _TEMP_MAX_C
+                else:
+                    ta_next[i] = ta_raw
+                    ta_unc[i] = True
+
+            ta_hist[step + 1] = ta_next
+            ts_hist[step + 1] = ts_next
+            ta_unclamped_hist[step] = ta_unc
+            ts_unclamped_hist[step] = ts_unc
+            ta_cur = ta_next
+            ts_cur = ts_next
+
+        # Accumulate loss & initialize terminal adjoints
+        adj_ta = [0.0] * n
+        adj_ts = [0.0] * n
+        last_step = w_len - 1
+        t_abs_last = sa + last_step
+        if last_step >= warmup_steps:
+            tm_last = t_meas[t_abs_last]
+            ta_last = ta_hist[last_step]
+            for i in range(n):
+                ym = tm_last[i]
+                if ym is not None:
+                    e = ta_last[i] - ym
+                    ae = abs(e)
+                    if ae <= huber_delta:
+                        total_huber += 0.5 * e * e * inv_obs
+                        adj_ta[i] += e * inv_obs
+                    else:
+                        total_huber += huber_delta * (ae - 0.5 * huber_delta) * inv_obs
+                        adj_ta[i] += (huber_delta if e > 0.0 else -huber_delta) * inv_obs
+
+        # Reverse-mode adjoint sweep
+        for step in range(w_len - 2, -1, -1):
+            t_abs = sa + step
+            tout_t = t_out[t_abs]
+            ta_s = ta_hist[step]
+            ts_s = ts_hist[step]
+            ta_unc = ta_unclamped_hist[step]
+            ts_unc = ts_unclamped_hist[step]
+            qs_in = q_slab_in[t_abs]
+            qa_c = q_air_const[t_abs]
+            qsb_t = q_sol_base[t_abs]
+            ghi_t = ghi_eff[t_abs]
+
+            q_cpl = [0.0] * n
+            for k in range(ne):
+                ia, ib = edge_pairs[k]
+                flow = g_edge[k] * (ta_s[ib] - ta_s[ia])
+                q_cpl[ia] += flow
+                q_cpl[ib] -= flow
+
+            adj_ta_prev = [0.0] * n
+            adj_ts_prev = [0.0] * n
+            adj_q_cpl = [0.0] * n
+            adj_q_ufh_t = adj_q_ufh_steps[t_abs]
+
+            for i in range(n):
+                adj_ta_raw = adj_ta[i] if ta_unc[i] else 0.0
+                adj_ts_raw = adj_ts[i] if ts_unc[i] else 0.0
+
+                tai = ta_s[i]
+                tsi = ts_s[i]
+                q_sa_i = g_sa[i] * (tsi - tai)
+                rhs_s = qs_in[i] - q_sa_i
+                rhs_a = q_sa_i - u_out[i] * (tai - tout_t) + q_cpl[i] + qa_c[i]
+
+                adj_dt_c_slab[i] += adj_ts_raw * rhs_s
+                adj_dt_c_air[i] += adj_ta_raw * rhs_a
+
+                adj_q_slab_in = adj_ts_raw * dt_c_slab[i]
+                adj_rhs_a = adj_ta_raw * dt_c_air[i]
+
+                adj_q_sa = adj_rhs_a - adj_q_slab_in
+                adj_u_out[i] -= adj_rhs_a * (tai - tout_t)
+                adj_q_cpl[i] = adj_rhs_a
+                adj_b_int[i] += adj_rhs_a
+
+                adj_q_ufh_t[i] += adj_q_slab_in
+                adj_q_sol_i = SOLAR_SLAB_FRACTION * adj_q_slab_in + _AIR_SOLAR_FRACTION * adj_rhs_a
+                s_base = qsb_t[i] if windowed_zones[i] else ghi_t
+                adj_sol_p[i] += adj_q_sol_i * s_base
+
+                adj_g_sa[i] += adj_q_sa * (tsi - tai)
+                adj_ts_prev[i] = adj_ts_raw + adj_q_sa * g_sa[i]
+                adj_ta_prev[i] = adj_ta_raw - adj_q_sa * g_sa[i] - adj_rhs_a * u_out[i]
+
+            for k in range(ne):
+                ia, ib = edge_pairs[k]
+                adj_flow = adj_q_cpl[ia] - adj_q_cpl[ib]
+                adj_g_edge[k] += adj_flow * (ta_s[ib] - ta_s[ia])
+                g_k = g_edge[k]
+                adj_ta_prev[ib] += adj_flow * g_k
+                adj_ta_prev[ia] -= adj_flow * g_k
+
+            # Add observation loss contribution at step (if >= warmup_steps)
+            if step >= warmup_steps:
+                tm_s = t_meas[t_abs]
+                for i in range(n):
+                    ym = tm_s[i]
+                    if ym is not None:
+                        e = ta_s[i] - ym
+                        ae = abs(e)
+                        if ae <= huber_delta:
+                            total_huber += 0.5 * e * e * inv_obs
+                            adj_ta_prev[i] += e * inv_obs
+                        else:
+                            total_huber += huber_delta * (ae - 0.5 * huber_delta) * inv_obs
+                            adj_ta_prev[i] += (huber_delta if e > 0.0 else -huber_delta) * inv_obs
+
+            adj_ta = adj_ta_prev
+            adj_ts = adj_ts_prev
+
+        # Propagate adj_ts[0] through T_slab[0] initialization
+        for i in range(n):
+            if ts0_unclamped[i]:
+                d_temp = ta_0[i] - tout_0
+                adj_u_out[i] += adj_ts[i] * d_temp / g_sa[i]
+                adj_g_sa[i] -= adj_ts[i] * u_out[i] * d_temp / (g_sa[i] * g_sa[i])
+
+    # Propagate adj_q_ufh_steps back to hydraulic weights & pass-through weights
+    for t in range(t_min, t_max):
+        hp_w = hp_heat_w[t]
+        denom = hyd_denom[t]
+        if hp_w <= 0.0 or denom <= 1e-6:
+            continue
+        adj_q_t = adj_q_ufh_steps[t]
+        frac_t = hyd_frac[t]
+        vo_t = valve_open[t]
+        uo_t = unctrl_open[t]
+        inv_d = 1.0 / denom
+
+        adj_num = [0.0] * n
+        adj_denom = 0.0
+        has_nonzero = False
+        for i in range(n):
+            if frac_t[i] < 1.0 - 1e-12 and adj_q_t[i] != 0.0:
+                adj_f = hp_w * adj_q_t[i]
+                adj_num[i] = adj_f * inv_d
+                adj_denom -= adj_f * frac_t[i] * inv_d
+                has_nonzero = True
+        if not has_nonzero:
+            continue
+
+        for i in range(n):
+            if vo_t[i]:
+                adj_w_eff[i] += adj_num[i] + adj_denom
+        for u in range(nu):
+            if uo_t[u]:
+                adj_wu_eff[u] += adj_denom
+        pt_flags = pt_active_cache[t]
+        if pt_flags:
+            for pi, ps in enumerate(pt_specs):
+                if pt_flags[pi]:
+                    adj_w_pass[pi] += adj_num[ps.zone_idx]
+
+    # Map hydraulic adjoints through scale normalization if always_on_weight == 0
+    if ao_w <= 1e-6:
+        dot_w = 0.0
+        for i in range(n):
+            dot_w += adj_w_eff[i] * w_raw[i]
+        for u in range(nu):
+            dot_w += adj_wu_eff[u] * wu_raw[u]
+        inv_s = 1.0 / max(1e-9, sum_raw)
+        adj_w_raw = [alpha_w * (adj_w_eff[i] - dot_w * inv_s) for i in range(n)]
+        adj_wu_raw = [alpha_w * (adj_wu_eff[u] - dot_w * inv_s) for u in range(nu)]
+    else:
+        adj_w_raw = adj_w_eff
+        adj_wu_raw = adj_wu_eff
+
+    # Assemble parameter-space adjoint vector adj_p
+    adj_p = [0.0] * spec.n_params
+    for i, idx in enumerate(spec.w_ctrl_idx):
+        adj_p[idx] = adj_w_raw[i]
+    for u, idx in enumerate(spec.w_unctrl_idx):
+        adj_p[idx] = adj_wu_raw[u]
+    for pi, ps in enumerate(pt_specs):
+        adj_p[ps.param_idx] = adj_w_pass[pi]
+    for i in range(n):
+        adj_p[spec.c_slab_idx[i]] = -adj_dt_c_slab[i] * dt_c_slab[i] / c_slab[i]
+        adj_p[spec.c_air_idx[i]] = -adj_dt_c_air[i] * dt_c_air[i] / c_air[i]
+        adj_p[spec.g_sa_idx[i]] = adj_g_sa[i]
+        adj_p[spec.u_out_idx[i]] = adj_u_out[i]
+        adj_p[spec.sol_idx[i]] = adj_sol_p[i]
+        adj_p[spec.b_int_idx[i]] = adj_b_int[i]
+    for k, idx in enumerate(spec.g_edge_idx):
+        adj_p[idx] = adj_g_edge[k]
+
+    # Chain rule to theta + L2 prior regularization
+    grad = [0.0] * spec.n_params
+    reg_loss = 0.0
+    n_active = max(1, sum(1 for s in spec.slots if s.active))
+    inv_reg_n = 1.0 / n_active
+    for slot in spec.slots:
+        if not slot.active:
+            continue
+        i = slot.idx
+        diff = theta[i] - slot.theta0
+        reg_loss += slot.reg_weight * diff * diff * inv_reg_n
+        grad[i] = adj_p[i] * dp_dth[i] + 2.0 * slot.reg_weight * diff * inv_reg_n
+
+    return total_huber + reg_loss, grad
+
+
+def _build_calibrated_components(
+    spec: _ModelSpec, theta: list[float]
+) -> tuple[
+    list[ZoneConfig],
+    list[UncontrolledZoneConfig],
+    list[CouplingConfig],
+    dict[str, float],
+]:
+    """Convert fitted theta back into ZoneConfig, UncontrolledZoneConfig, CouplingConfig, solar_mult."""
+    p, _ = _unpack_theta(spec, theta)
+
+    w_raw = [p[idx] for idx in spec.w_ctrl_idx]
+    wu_raw = [p[idx] for idx in spec.w_unctrl_idx]
+    if spec.ao_w <= 1e-6:
+        sum_raw = sum(w_raw) + sum(wu_raw)
+        alpha_w = spec.prior_weight_sum / max(1e-9, sum_raw)
+        w_eff = [v * alpha_w for v in w_raw]
+        wu_eff = [v * alpha_w for v in wu_raw]
+    else:
+        w_eff = w_raw
+        wu_eff = wu_raw
+
+    # Group fitted pass-through weights by (zone_idx, link_idx)
+    pt_map: dict[tuple[int, int], float] = {
+        (ps.zone_idx, ps.link_idx): p[ps.param_idx] for ps in spec.pt_specs
+    }
+
+    zones_out: list[ZoneConfig] = []
+    solar_mults: dict[str, float] = {}
+    for i, z in enumerate(spec.config.zones):
+        new_links = [
+            PassThroughLink(
+                source=link.source,
+                weight=round(pt_map.get((i, li), link.weight), 3),
+            )
+            for li, link in enumerate(z.pass_through_links)
+        ]
+        if spec.windowed_zones[i]:
+            solar_mults[z.id] = round(p[spec.sol_idx[i]], 3)
+            fallback_area = z.fallback_solar_area_m2
+        else:
+            solar_mults[z.id] = 1.0
+            area_val = round(p[spec.sol_idx[i]], 3)
+            fallback_area = 0.0 if area_val < 0.03 else area_val
+
+        z_dict = z.to_dict()
+        z_dict.update(
+            {
+                "hydraulic_weight": round(w_eff[i], 3),
+                "pass_through_links": [lnk.to_dict() for lnk in new_links],
+                "c_slab_mj_k": round(p[spec.c_slab_idx[i]], 2),
+                "c_air_mj_k": round(p[spec.c_air_idx[i]], 2),
+                "g_sa_wk": round(p[spec.g_sa_idx[i]], 1),
+                "u_out_wk": round(p[spec.u_out_idx[i]], 2),
+                "base_gain_w": round(p[spec.b_int_idx[i]], 1),
+                "fallback_solar_area_m2": fallback_area,
+            }
+        )
+        zones_out.append(ZoneConfig.from_dict(z_dict))
+
+    unctrl_out: list[UncontrolledZoneConfig] = []
+    for ui, uz in enumerate(spec.config.uncontrolled_zones):
+        uz_dict = uz.to_dict()
+        uz_dict["hydraulic_weight"] = round(wu_eff[ui], 3)
+        unctrl_out.append(UncontrolledZoneConfig.from_dict(uz_dict))
+
+    z_idx = spec.config.zone_index()
+    edge_lookup: dict[int, float] = {}
+    ei = 0
+    for ci, c in enumerate(spec.config.couplings):
+        ia = z_idx.get(c.zone_a)
+        ib = z_idx.get(c.zone_b)
+        if ia is not None and ib is not None and ia != ib:
+            edge_lookup[ci] = round(p[spec.g_edge_idx[ei]], 2)
+            ei += 1
+
+    couplings_out = [
+        CouplingConfig(
+            id=c.id,
+            zone_a=c.zone_a,
+            zone_b=c.zone_b,
+            conductance_wk=edge_lookup.get(ci, c.conductance_wk),
+        )
+        for ci, c in enumerate(spec.config.couplings)
+    ]
+    return zones_out, unctrl_out, couplings_out, solar_mults
+
+
+def _rollout_eval_states(
+    config: SystemConfig,
+    dataset: CalibrationDataset,
+    start_t: int,
+    end_t: int,
+    u_out_scales: dict[str, float] | None,
+    solar_mults: dict[str, float] | None,
+    *,
+    init_ta: list[float] | None = None,
+    init_ts: list[float] | None = None,
+    nudge_measurements: bool = False,
+) -> tuple[list[list[float]], list[list[float]]]:
+    """Run forward rollout returning (ta_hist, ts_hist), optionally nudged by measurements."""
+    n = len(config.zones)
+    nu = len(config.uncontrolled_zones)
+    dt_s = dataset.dt_s
+    ao_w = max(0.0, float(config.tuning.always_on_weight))
+    z_idx = config.zone_index()
+    u_idx = {u.id: idx for idx, u in enumerate(config.uncontrolled_zones)}
+    windowed_set = {w.zone_id for w in config.windows}
+    windowed = [z.id in windowed_set for z in config.zones]
+
+    w_ctrl = [max(0.05, float(z.hydraulic_weight)) for z in config.zones]
+    w_unctrl = [max(0.05, float(u.hydraulic_weight)) for u in config.uncontrolled_zones]
+    dt_c_slab = [dt_s / (z.c_slab_mj_k * 1e6) for z in config.zones]
+    dt_c_air = [dt_s / (z.c_air_mj_k * 1e6) for z in config.zones]
+    g_sa = [z.g_sa_wk for z in config.zones]
+    u_out = [
+        z.u_out_wk * (u_out_scales.get(z.id, 1.0) if u_out_scales else 1.0)
+        for z in config.zones
+    ]
+    b_int = [z.base_gain_w for z in config.zones]
+    sol_mult = [
+        max(0.2, min(2.0, solar_mults.get(z.id, 1.0) if solar_mults else 1.0))
+        for z in config.zones
+    ]
+    fallback_area = [z.fallback_solar_area_m2 for z in config.zones]
+
+    edges: list[tuple[int, int, float]] = []
+    for c in config.couplings:
+        ia = z_idx.get(c.zone_a)
+        ib = z_idx.get(c.zone_b)
+        if ia is not None and ib is not None and ia != ib:
+            edges.append((ia, ib, c.conductance_wk))
+
+    pt_rules: list[tuple[int, str, int | None, int | None, float]] = []
+    for i, z in enumerate(config.zones):
+        for link in z.pass_through_links:
+            if not link.source or link.weight <= 0.0:
+                continue
+            sc = z_idx.get(link.source) if link.source not in ("__aoz__", "__any__") else None
+            su = u_idx.get(link.source) if link.source not in ("__aoz__", "__any__") else None
+            if sc != i:
+                pt_rules.append((i, link.source, sc, su, link.weight))
+
+    ta = init_ta[:] if init_ta is not None else _initial_air_from_dataset(dataset, start_t, end_t, n)
+    tout_0 = dataset.t_out[start_t]
+    if init_ts is not None:
+        ts = init_ts[:]
+    else:
+        ts = [
+            max(ta[i] - 1.0, min(ta[i] + 3.0, ta[i] + u_out[i] * (ta[i] - tout_0) / g_sa[i]))
+            for i in range(n)
+        ]
+
+    ta_hist: list[list[float]] = [ta[:]]
+    ts_hist: list[list[float]] = [ts[:]]
+    for t in range(start_t, end_t - 1):
+        vo_t = dataset.valve_open[t]
+        uo_t = dataset.uncontrolled_open[t]
+        hp_w = dataset.hp_heat_w[t]
+
+        q_ufh = [0.0] * n
+        if hp_w > 0.0:
+            open_c = sum(w_ctrl[i] for i in range(n) if vo_t[i])
+            open_u = sum(w_unctrl[u] for u in range(nu) if uo_t[u])
+            denom = ao_w + open_u + open_c
+            if denom > 1e-6:
+                inv_d = 1.0 / denom
+                pt_sum = [0.0] * n
+                for zi, src, sc, su, pw in pt_rules:
+                    act = False
+                    if src == "__aoz__":
+                        act = ao_w > 1e-6
+                    elif src == "__any__":
+                        act = (ao_w + open_u > 1e-6) or any(
+                            vo_t[j] for j in range(n) if j != zi
+                        )
+                    elif su is not None:
+                        act = uo_t[su]
+                    elif sc is not None:
+                        act = vo_t[sc]
+                    if act:
+                        pt_sum[zi] += pw
+                for i in range(n):
+                    frac = ((w_ctrl[i] if vo_t[i] else 0.0) + pt_sum[i]) * inv_d
+                    q_ufh[i] = hp_w * (1.0 if frac > 1.0 else frac)
+
+        q_cpl = [0.0] * n
+        for ia, ib, g_ij in edges:
+            flow = g_ij * (ta[ib] - ta[ia])
+            q_cpl[ia] += flow
+            q_cpl[ib] -= flow
+
+        tout_t = dataset.t_out[t]
+        qsb_t = dataset.q_sol_base[t]
+        ghi_t = dataset.ghi_eff[t]
+        qi_t = dataset.q_int[t]
+
+        ta_next = [0.0] * n
+        ts_next = [0.0] * n
+        for i in range(n):
+            q_s_i = (
+                qsb_t[i] * sol_mult[i]
+                if windowed[i]
+                else ghi_t * fallback_area[i] * sol_mult[i]
+            )
+            q_sa_i = g_sa[i] * (ts[i] - ta[i])
+            ts_v = ts[i] + dt_c_slab[i] * (q_ufh[i] + SOLAR_SLAB_FRACTION * q_s_i - q_sa_i)
+            ta_v = ta[i] + dt_c_air[i] * (
+                q_sa_i - u_out[i] * (ta[i] - tout_t) + q_cpl[i] + _AIR_SOLAR_FRACTION * q_s_i + qi_t[i] + b_int[i]
+            )
+            ts_next[i] = max(_SLAB_MIN_C, min(_SLAB_MAX_C, ts_v))
+            ta_next[i] = max(_TEMP_MIN_C, min(_TEMP_MAX_C, ta_v))
+
+        if nudge_measurements:
+            tm_next = dataset.t_meas[t + 1]
+            for i in range(n):
+                ym = tm_next[i]
+                if ym is not None and math.isfinite(ym):
+                    innov = ym - ta_next[i]
+                    ta_next[i] = max(_TEMP_MIN_C, min(_TEMP_MAX_C, ta_next[i] + 0.65 * innov))
+                    ts_next[i] = max(_SLAB_MIN_C, min(_SLAB_MAX_C, ts_next[i] + 0.15 * innov))
+
+        ta = ta_next
+        ts = ts_next
+        ta_hist.append(ta[:])
+        ts_hist.append(ts[:])
+    return ta_hist, ts_hist
+
+
+def _rollout_eval(
+    config: SystemConfig,
+    dataset: CalibrationDataset,
+    start_t: int,
+    end_t: int,
+    u_out_scales: dict[str, float] | None,
+    solar_mults: dict[str, float] | None,
+    *,
+    init_ta: list[float] | None = None,
+    init_ts: list[float] | None = None,
+) -> list[list[float]]:
+    """Open-loop forward simulation on [start_t, end_t) for held-out validation."""
+    ta_hist, _ = _rollout_eval_states(
+        config,
+        dataset,
+        start_t,
+        end_t,
+        u_out_scales,
+        solar_mults,
+        init_ta=init_ta,
+        init_ts=init_ts,
+        nudge_measurements=False,
+    )
+    return ta_hist
+
+
+def _evaluate_held_out(
+    config: SystemConfig,
+    dataset: CalibrationDataset,
+    val_start: int,
+    val_end: int,
+    frozen_zones: set[int],
+    u_out_scales: dict[str, float] | None = None,
+    solar_mults: dict[str, float] | None = None,
+) -> ValidationMetrics:
+    """Evaluate open-loop and rolling 4h/6h forecast RMSE on contiguous valid segments >= val_start."""
+    n = len(config.zones)
+    steps_per_hour = max(1, int(round(3600.0 / dataset.dt_s)))
+    h4_steps = 4 * steps_per_hour
+    h6_steps = 6 * steps_per_hour
+
+    # Contiguous valid segments in [val_start, val_end)
+    segments: list[tuple[int, int]] = []
+    seg_s: int | None = None
+    for t in range(val_start, val_end):
+        if dataset.valid_step[t]:
+            if seg_s is None:
+                seg_s = t
+        else:
+            if seg_s is not None:
+                segments.append((seg_s, t))
+                seg_s = None
+    if seg_s is not None:
+        segments.append((seg_s, val_end))
+
+    ol_sq = [0.0] * n
+    ol_cnt = [0] * n
+    r4_sq = [0.0] * n
+    r4_cnt = [0] * n
+    r6_sq = 0.0
+    r6_cnt = 0
+
+    for sa, sb in segments:
+        if sb - sa < 2:
+            continue
+        preds = _rollout_eval(config, dataset, sa, sb, u_out_scales, solar_mults)
+        for off in range(sb - sa):
+            t_abs = sa + off
+            for i in range(n):
+                if i in frozen_zones:
+                    continue
+                ym = dataset.t_meas[t_abs][i]
+                if ym is not None and math.isfinite(ym):
+                    err = preds[off][i] - ym
+                    ol_sq[i] += err * err
+                    ol_cnt[i] += 1
+
+        # Track latent slab temperature via lightweight 2-node observer (no d_bias)
+        # so rolling 4h/6h starts use realistic T_slab just like live MPC.
+        obs_ta_hist, obs_ts_hist = _rollout_eval_states(
+            config,
+            dataset,
+            sa,
+            sb,
+            u_out_scales,
+            solar_mults,
+            nudge_measurements=True,
+        )
+
+        burn_in = min(steps_per_hour * 3, max(0, (sb - sa) // 4))
+
+        # Rolling 4h
+        if sb - sa >= burn_in + h4_steps:
+            for s in range(sa + burn_in, sb - h4_steps + 1, steps_per_hour):
+                off_s = s - sa
+                p4 = _rollout_eval(
+                    config,
+                    dataset,
+                    s,
+                    s + h4_steps,
+                    u_out_scales,
+                    solar_mults,
+                    init_ta=obs_ta_hist[off_s],
+                    init_ts=obs_ts_hist[off_s],
+                )
+                for off in range(h4_steps):
+                    t_abs = s + off
+                    for i in range(n):
+                        if i in frozen_zones:
+                            continue
+                        ym = dataset.t_meas[t_abs][i]
+                        if ym is not None and math.isfinite(ym):
+                            err = p4[off][i] - ym
+                            r4_sq[i] += err * err
+                            r4_cnt[i] += 1
+
+        # Rolling 6h
+        if sb - sa >= burn_in + h6_steps:
+            for s in range(sa + burn_in, sb - h6_steps + 1, steps_per_hour):
+                off_s = s - sa
+                p6 = _rollout_eval(
+                    config,
+                    dataset,
+                    s,
+                    s + h6_steps,
+                    u_out_scales,
+                    solar_mults,
+                    init_ta=obs_ta_hist[off_s],
+                    init_ts=obs_ts_hist[off_s],
+                )
+                for off in range(h6_steps):
+                    t_abs = s + off
+                    for i in range(n):
+                        if i in frozen_zones:
+                            continue
+                        ym = dataset.t_meas[t_abs][i]
+                        if ym is not None and math.isfinite(ym):
+                            err = p6[off][i] - ym
+                            r6_sq += err * err
+                            r6_cnt += 1
+
+    # Fallback if segment was shorter than 4h/6h
+    if sum(r4_cnt) == 0:
+        r4_sq = ol_sq[:]
+        r4_cnt = ol_cnt[:]
+    if r6_cnt == 0:
+        r6_sq = sum(ol_sq)
+        r6_cnt = sum(ol_cnt)
+
+    per_z_4h = {
+        config.zones[i].id: round(math.sqrt(r4_sq[i] / r4_cnt[i]), 3)
+        for i in range(n)
+        if r4_cnt[i] > 0
+    }
+    per_z_ol = {
+        config.zones[i].id: round(math.sqrt(ol_sq[i] / ol_cnt[i]), 3)
+        for i in range(n)
+        if ol_cnt[i] > 0
+    }
+    tot_r4_cnt = max(1, sum(r4_cnt))
+    tot_ol_cnt = max(1, sum(ol_cnt))
+    return ValidationMetrics(
+        rolling_4h_rmse_c=round(math.sqrt(sum(r4_sq) / tot_r4_cnt), 3),
+        rolling_6h_rmse_c=round(math.sqrt(r6_sq / max(1, r6_cnt)), 3),
+        open_loop_rmse_c=round(math.sqrt(sum(ol_sq) / tot_ol_cnt), 3),
+        per_zone_4h_rmse_c=per_z_4h,
+        per_zone_open_loop_rmse_c=per_z_ol,
+    )
+
+
+def _compute_param_diffs(
+    orig: SystemConfig,
+    zones: list[ZoneConfig],
+    unctrl: list[UncontrolledZoneConfig],
+    couplings: list[CouplingConfig],
+    solar_mults: dict[str, float],
+    baseline_u_out_scales: dict[str, float] | None,
+    baseline_solar_mults: dict[str, float] | None,
+) -> dict[str, Any]:
+    windowed_set = {w.zone_id for w in orig.windows}
+    zone_diffs: list[dict[str, Any]] = []
+    for oz, nz in zip(orig.zones, zones):
+        u_scale = baseline_u_out_scales.get(oz.id, 1.0) if baseline_u_out_scales else 1.0
+        s_old = baseline_solar_mults.get(oz.id, 1.0) if baseline_solar_mults else 1.0
+        entry: dict[str, Any] = {
+            "id": oz.id,
+            "name": oz.name,
+            "hydraulic_weight": [round(oz.hydraulic_weight, 2), round(nz.hydraulic_weight, 2)],
+            "u_out_wk": [round(oz.u_out_wk * u_scale, 2), round(nz.u_out_wk, 2)],
+            "base_gain_w": [round(oz.base_gain_w, 1), round(nz.base_gain_w, 1)],
+            "c_slab_mj_k": [round(oz.c_slab_mj_k, 2), round(nz.c_slab_mj_k, 2)],
+        }
+        if oz.id in windowed_set:
+            entry["solar_mult"] = [round(s_old, 2), round(solar_mults.get(oz.id, 1.0), 2)]
+        else:
+            entry["fallback_solar_area_m2"] = [
+                round(oz.fallback_solar_area_m2, 2),
+                round(nz.fallback_solar_area_m2, 2),
+            ]
+        if oz.pass_through_links:
+            entry["pass_through_links"] = [
+                {
+                    "source": ol.source,
+                    "before": round(ol.weight, 2),
+                    "after": round(nl.weight, 2),
+                }
+                for ol, nl in zip(oz.pass_through_links, nz.pass_through_links)
+            ]
+        zone_diffs.append(entry)
+
+    coupling_diffs = [
+        {
+            "id": oc.id,
+            "zone_a": oc.zone_a,
+            "zone_b": oc.zone_b,
+            "conductance_wk": [round(oc.conductance_wk, 2), round(nc.conductance_wk, 2)],
+        }
+        for oc, nc in zip(orig.couplings, couplings)
+    ]
+    unctrl_diffs = [
+        {
+            "id": ou.id,
+            "name": ou.name,
+            "hydraulic_weight": [round(ou.hydraulic_weight, 2), round(nu.hydraulic_weight, 2)],
+        }
+        for ou, nu in zip(orig.uncontrolled_zones, unctrl)
+    ]
+    return {
+        "zones": zone_diffs,
+        "uncontrolled_zones": unctrl_diffs,
+        "couplings": coupling_diffs,
+    }
+
+
+def fit_thermal_model(
+    config: SystemConfig,
+    dataset: CalibrationDataset,
+    options: CalibrationOptions | None = None,
+    *,
+    baseline_u_out_scales: dict[str, float] | None = None,
+    baseline_solar_mults: dict[str, float] | None = None,
+) -> CalibrationResult:
+    """Run pure-Python reverse-mode adjoint Adam identification and held-out validation."""
+    t_start_wall = time.monotonic()
+    opts = options or CalibrationOptions()
+    diag, frozen_zones = analyze_dataset(config, dataset)
+    if diag.blocking_errors:
+        return CalibrationResult(
+            success=False,
+            improved=False,
+            diagnostics=diag,
+            elapsed_s=time.monotonic() - t_start_wall,
+        )
+
+    total_steps = len(dataset.timestamps)
+    split_idx = int(total_steps * max(0.5, min(0.85, opts.train_fraction)))
+    steps_per_hour = max(1, int(round(3600.0 / dataset.dt_s)))
+    win_steps = max(12, opts.window_hours * steps_per_hour)
+    stride_steps = max(1, opts.window_stride_hours * steps_per_hour)
+    warmup_steps = max(0, min(win_steps // 3, opts.warmup_hours * steps_per_hour))
+
+    train_windows = _build_windows(dataset.valid_step, 0, split_idx, win_steps, stride_steps)
+    if not train_windows:
+        diag.blocking_errors.append(
+            "No contiguous valid training window of sufficient length found in history."
+        )
+        return CalibrationResult(
+            success=False,
+            improved=False,
+            diagnostics=diag,
+            elapsed_s=time.monotonic() - t_start_wall,
+        )
+
+    val_windows = _build_windows(
+        dataset.valid_step, split_idx, total_steps, max(4, 4 * steps_per_hour), steps_per_hour
+    )
+    if not val_windows:
+        diag.blocking_errors.append(
+            "No contiguous valid held-out validation segment found in recent history."
+        )
+        return CalibrationResult(
+            success=False,
+            improved=False,
+            diagnostics=diag,
+            elapsed_s=time.monotonic() - t_start_wall,
+        )
+
+    # Check uncontrolled zone variability
+    valid_steps = [i for i, ok in enumerate(dataset.valid_step) if ok]
+    unctrl_varies: list[bool] = []
+    for ui in range(len(config.uncontrolled_zones)):
+        vals = {dataset.uncontrolled_open[t][ui] for t in valid_steps}
+        unctrl_varies.append(len(vals) > 1 or any(vals))
+
+    zone_transitions = [zs.valve_transitions for zs in diag.zone_stats]
+    spec, theta0 = _build_model_spec(
+        config,
+        opts,
+        frozen_zones,
+        zone_transitions,
+        unctrl_varies,
+        diag.t_out_span_c,
+        baseline_solar_mults=baseline_solar_mults,
+    )
+
+    # Seed optimization from theta0 (prior)
+    theta = theta0[:]
+    m = [0.0] * spec.n_params
+    v = [0.0] * spec.n_params
+    b1 = 0.9
+    b2 = 0.999
+    eps = 1e-8
+    lr = opts.learning_rate
+
+    best_loss, grad = _loss_and_adjoint(
+        spec, dataset, train_windows, warmup_steps, opts.huber_delta_c, theta
+    )
+    best_theta = theta[:]
+    no_improve = 0
+    iters_run = 0
+
+    for it in range(1, opts.n_iters + 1):
+        if (time.monotonic() - t_start_wall) > opts.max_elapsed_s:
+            diag.warnings.append(
+                f"Stopped early after {it - 1} iterations to respect {opts.max_elapsed_s:.0f}s time budget."
+            )
+            break
+
+        gnorm = math.sqrt(sum(g * g for g in grad))
+        if gnorm > 5.0:
+            scale = 5.0 / gnorm
+            grad = [g * scale for g in grad]
+
+        b1_corr = 1.0 - (b1 ** it)
+        b2_corr = 1.0 - (b2 ** it)
+        for j, slot in enumerate(spec.slots):
+            if not slot.active:
+                continue
+            gj = grad[j]
+            mj = b1 * m[j] + (1.0 - b1) * gj
+            vj = b2 * v[j] + (1.0 - b2) * (gj * gj)
+            m[j] = mj
+            v[j] = vj
+            m_hat = mj / b1_corr
+            v_hat = vj / b2_corr
+            th_new = theta[j] - lr * m_hat / (math.sqrt(v_hat) + eps)
+            if slot.kind == "log":
+                lo_t = math.log(max(1e-6, slot.lo)) - 0.5
+                hi_t = math.log(max(1e-6, slot.hi)) + 0.5
+                th_new = max(lo_t, min(hi_t, th_new))
+            elif slot.kind == "linear":
+                th_new = max(slot.lo / 100.0 - 0.5, min(slot.hi / 100.0 + 0.5, th_new))
+            else:
+                th_new = max(-0.5, min(slot.hi + 0.5, th_new))
+            theta[j] = th_new
+
+        cur_loss, grad = _loss_and_adjoint(
+            spec, dataset, train_windows, warmup_steps, opts.huber_delta_c, theta
+        )
+        iters_run = it
+        if cur_loss < best_loss * (1.0 - 1e-4):
+            no_improve = 0
+        else:
+            no_improve += 1
+        if cur_loss < best_loss:
+            best_loss = cur_loss
+            best_theta = theta[:]
+        if it >= 35 and no_improve >= 25:
+            break
+
+    zones_out, unctrl_out, couplings_out, solar_mults = _build_calibrated_components(
+        spec, best_theta
+    )
+    cal_config = SystemConfig(
+        latitude=config.latitude,
+        longitude=config.longitude,
+        zones=zones_out,
+        uncontrolled_zones=unctrl_out,
+        windows=config.windows,
+        gains=config.gains,
+        couplings=couplings_out,
+        tuning=config.tuning,
+    )
+
+    baseline_metrics = _evaluate_held_out(
+        config,
+        dataset,
+        split_idx,
+        total_steps,
+        frozen_zones,
+        u_out_scales=baseline_u_out_scales,
+        solar_mults=baseline_solar_mults,
+    )
+    calibrated_metrics = _evaluate_held_out(
+        cal_config,
+        dataset,
+        split_idx,
+        total_steps,
+        frozen_zones,
+        u_out_scales=None,
+        solar_mults=solar_mults,
+    )
+
+    improved = calibrated_metrics.rolling_4h_rmse_c < (baseline_metrics.rolling_4h_rmse_c - 1e-3)
+    if not improved:
+        diag.warnings.append(
+            f"Calibrated held-out 4h RMSE ({calibrated_metrics.rolling_4h_rmse_c:.3f} °C) "
+            f"did not improve over baseline ({baseline_metrics.rolling_4h_rmse_c:.3f} °C)."
+        )
+    elif calibrated_metrics.open_loop_rmse_c > baseline_metrics.open_loop_rmse_c * 1.05 + 0.02:
+        diag.warnings.append(
+            f"Held-out 4h forecast improved, but long open-loop RMSE rose slightly "
+            f"({baseline_metrics.open_loop_rmse_c:.3f} -> {calibrated_metrics.open_loop_rmse_c:.3f} °C)."
+        )
+
+    diffs = _compute_param_diffs(
+        config,
+        zones_out,
+        unctrl_out,
+        couplings_out,
+        solar_mults,
+        baseline_u_out_scales,
+        baseline_solar_mults,
+    )
+    return CalibrationResult(
+        success=True,
+        improved=improved,
+        diagnostics=diag,
+        baseline_metrics=baseline_metrics,
+        calibrated_metrics=calibrated_metrics,
+        fitted_zones=zones_out,
+        fitted_uncontrolled_zones=unctrl_out,
+        fitted_couplings=couplings_out,
+        fitted_solar_mults=solar_mults,
+        param_diffs=diffs,
+        iterations_run=iters_run,
+        elapsed_s=time.monotonic() - t_start_wall,
+    )
