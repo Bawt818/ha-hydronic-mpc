@@ -885,3 +885,100 @@ def test_compute_future_valves_pre_ops_matches_fallback():
                 ctx, bounds, cand, ta, ts_s, k, t_win_pre, t_wall_pre, pre_ops=pre_ops
             )
             assert u_pre == u_inline
+
+
+def test_classify_zone_reasons_never_reports_coast_down_or_day_deferral_below_floor():
+    """Closed zones below low_h[0] report coast_to_target/deferred, never night_coast_down/day_deferral."""
+    ts = datetime(2026, 12, 9, 7, 30, tzinfo=timezone.utc)  # 08:30 CET
+    config, obs = _make_two_zone_system(min_active_flow_weight=0.0)
+    config.zones[0].target_heat_c = 22.6
+    config.zones[0].eco_heat_c = 22.2
+    config.zones[0].night_setback_c = 0.4
+    config.zones[1].target_heat_c = 22.3
+    config.zones[1].eco_heat_c = 21.7
+    config.zones[1].night_setback_c = 0.6
+
+    # 1) Per-zone schedule Eco hold: zone 0 below floor with high 6h coast peak, zone 1 below floor with low coast peak
+    sched_eco = [
+        [
+            ZoneScheduleStep(mode="eco", target_c=22.2, hrs_to_step_up=7.5, next_up_target_c=22.6),
+            ZoneScheduleStep(mode="eco", target_c=21.7, hrs_to_step_up=7.5, next_up_target_c=22.3),
+        ]
+        for _ in range(16)
+    ]
+    obs.t_air = [21.9, 21.4]
+    obs.t_slab = [21.9, 21.4]
+    tel = _make_telemetry(ts, outdoor_temp=0.0, living_temp=21.9, office_temp=21.4)
+    ctx_eco = _make_ctx(
+        config,
+        obs,
+        tel,
+        t_out_val=0.0,
+        schedule_enabled=True,
+        zone_schedule_h=sched_eco,
+        adaptive_cold_setback=False,
+    )
+    bounds_eco = build_comfort_bounds(ctx_eco)
+    assert ctx_eco.cur_ops[0] < bounds_eco.low_h[0][0]
+    assert ctx_eco.cur_ops[1] < bounds_eco.low_h[0][1]
+    reasons_below = classify_zone_reasons(
+        ctx_eco,
+        bounds_eco,
+        {"living": False, "office": False},
+        {"living": bounds_eco.low_h[0][0] + 0.25, "office": bounds_eco.low_h[0][1] - 0.10},
+        [False, False],
+    )
+    assert reasons_below["living"] == "coast_to_target"
+    assert reasons_below["office"] == "deferred"
+
+    # 2) Per-zone schedule Eco hold above floor -> night_coast_down (never day_deferral)
+    obs.t_air = [22.4, 21.9]
+    obs.t_slab = [22.4, 21.9]
+    tel_hi = _make_telemetry(ts, outdoor_temp=0.0, living_temp=22.4, office_temp=21.9)
+    ctx_eco_hi = _make_ctx(
+        config,
+        obs,
+        tel_hi,
+        t_out_val=0.0,
+        schedule_enabled=True,
+        zone_schedule_h=sched_eco,
+        adaptive_cold_setback=False,
+    )
+    bounds_eco_hi = build_comfort_bounds(ctx_eco_hi)
+    reasons_above = classify_zone_reasons(
+        ctx_eco_hi,
+        bounds_eco_hi,
+        {"living": False, "office": False},
+        {"living": 22.4, "office": 21.9},
+        [False, False],
+    )
+    assert reasons_above["living"] == "night_coast_down"
+    assert reasons_above["office"] == "night_coast_down"
+
+    # 3) Legacy 3-phase "day" mode: above low_h -> day_deferral; below low_h -> deferred
+    ts_day = datetime(2026, 12, 9, 9, 30, tzinfo=timezone.utc)  # 10:30 CET ("day")
+    obs.t_air = [22.45, 21.3]
+    obs.t_slab = [22.45, 21.3]
+    tel_day = _make_telemetry(ts_day, outdoor_temp=0.0, living_temp=22.45, office_temp=21.3)
+    ctx_day = _make_ctx(
+        config,
+        obs,
+        tel_day,
+        t_out_val=0.0,
+        schedule_enabled=True,
+        zone_schedule_h=None,
+        adaptive_cold_setback=False,
+    )
+    bounds_day = build_comfort_bounds(ctx_day)
+    assert bounds_day.phase_h[0] == "day"
+    assert ctx_day.cur_ops[0] >= bounds_day.low_h[0][0]
+    assert ctx_day.cur_ops[1] < bounds_day.low_h[0][1]
+    reasons_day = classify_zone_reasons(
+        ctx_day,
+        bounds_day,
+        {"living": False, "office": False},
+        {"living": 22.3, "office": 21.3},
+        [False, False],
+    )
+    assert reasons_day["living"] == "day_deferral"
+    assert reasons_day["office"] == "deferred"

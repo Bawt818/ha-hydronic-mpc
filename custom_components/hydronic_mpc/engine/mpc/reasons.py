@@ -166,6 +166,10 @@ def classify_zone_reasons(
                 zone_reasons[z.id] = "min_flow_blocked"
             elif coast_oh[i]:
                 zone_reasons[z.id] = "overheat_guard"
+            elif ctx.cur_ops[i] < bounds.low_h[0][i]:
+                zone_reasons[z.id] = (
+                    "coast_to_target" if coast_peak_i >= bounds.low_h[0][i] else "deferred"
+                )
             elif (
                 ctx.schedule_enabled
                 and (
@@ -173,30 +177,18 @@ def classify_zone_reasons(
                     if ctx.use_zone_sched
                     else (bounds.phase_h[0] == "night" and z.night_setback_c > 0.0)
                 )
-                and (
-                    ctx.cur_ops[i] > bounds.low_h[0][i]
-                    or coast_peak_i > bounds.low_h[0][i] + 0.15
-                )
+                and ctx.cur_ops[i] > bounds.low_h[0][i]
             ):
                 zone_reasons[z.id] = "night_coast_down"
             elif (
                 ctx.schedule_enabled
-                and (
-                    (bounds.is_eco_hold_h[0][i] and bounds.has_setback_i[i])
-                    if ctx.use_zone_sched
-                    else (
-                        bounds.phase_h[0] == "day"
-                        and bounds.hrs_to_ev_h[0] > bounds.sync_ramp_h
-                        and bounds.pv_cov_h[0] <= 0.25
-                    )
-                )
+                and (not ctx.use_zone_sched)
+                and bounds.phase_h[0] == "day"
+                and bounds.hrs_to_ev_h[0] > bounds.sync_ramp_h
+                and bounds.pv_cov_h[0] <= 0.25
                 and ctx.cur_ops[i] < bounds.comfort_h[0][i] - tuning.deadband_c
             ):
                 zone_reasons[z.id] = "day_deferral"
-            elif ctx.cur_ops[i] < bounds.low_h[0][i]:
-                zone_reasons[z.id] = (
-                    "coast_to_target" if coast_peak_i >= bounds.low_h[0][i] else "deferred"
-                )
             else:
                 zone_reasons[z.id] = "at_target"
 
