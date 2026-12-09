@@ -3492,7 +3492,9 @@ def test_min_flow_blocked_not_reported_when_another_zone_open():
     fc = [ForecastStep(t_night + timedelta(hours=h), 2.0, 95.0, "cloudy") for h in range(1, 9)]
 
     # Pola (weight 2.4 < 4.5) is already open; Office is slightly below low_h (~22.10)
-    # while its warm slab pushes coast_6h_peak_c > low_h + 0.15 (<= high_h 22.30), keeping Office closed.
+    # while its warm slab pushes coast_6h_peak_c >= low_h (<= high_h 22.30), keeping Office closed
+    # with reason coast_to_target (never min_flow_blocked or night_coast_down).
+    cfg.tuning.min_flow_penalty = 0.04
     obs = CoupledThermalObserver(cfg, {"living": 22.8, "pola": 21.15, "office": 21.30})
     obs.t_slab = [23.0, 21.20, 24.05]
     tel = TelemetrySnapshot(
@@ -3525,7 +3527,7 @@ def test_min_flow_blocked_not_reported_when_another_zone_open():
     assert dec.recommended_valves["pola"] is True
     assert dec.recommended_valves["office"] is False
     assert dec.zone_reasons["office"] != "min_flow_blocked"
-    assert dec.zone_reasons["office"] == "night_coast_down"
+    assert dec.zone_reasons["office"] == "coast_to_target"
 
 
 def test_mid_cycle_close_penalty_released_above_upper_target():
@@ -5026,6 +5028,160 @@ def test_no_aoz_bidirectional_curve_tracking_and_zero_demand_suppression():
         season_mode="heating",
     )
     assert dec_aoz.recommended_hp_offset_k is None
+
+
+def test_eco_hold_below_floor_opens_despite_midday_solar_and_pv_forecast():
+    """Zones below their Eco floor open promptly even with midday solar/PV in the 6h horizon."""
+    from engine.schedule import ZoneScheduleStep
+
+    zones = [
+        ZoneConfig(
+            id="living_room",
+            name="Living Room",
+            temp_entity="sensor.t_lr",
+            valve_entities=["switch.v_lr"],
+            hydraulic_weight=9.1,
+            c_slab_mj_k=35.28,
+            c_air_mj_k=11.76,
+            g_sa_wk=752.2,
+            u_out_wk=30.9,
+            target_heat_c=22.6,
+            eco_heat_c=22.2,
+            night_setback_c=0.4,
+            pv_precharge_max_c=0.35,
+        ),
+        ZoneConfig(
+            id="office",
+            name="Office",
+            temp_entity="sensor.t_of",
+            valve_entities=["switch.v_of"],
+            hydraulic_weight=1.0,
+            c_slab_mj_k=5.04,
+            c_air_mj_k=1.68,
+            g_sa_wk=84.0,
+            u_out_wk=7.8,
+            target_heat_c=22.3,
+            eco_heat_c=21.7,
+            night_setback_c=0.6,
+            pv_precharge_max_c=0.35,
+        ),
+        ZoneConfig(
+            id="pola",
+            name="Pola",
+            temp_entity="sensor.t_po",
+            valve_entities=["switch.v_po"],
+            hydraulic_weight=2.4,
+            c_slab_mj_k=15.54,
+            c_air_mj_k=5.18,
+            g_sa_wk=287.1,
+            u_out_wk=19.8,
+            target_heat_c=21.4,
+            eco_heat_c=20.6,
+            night_setback_c=0.8,
+            pv_precharge_max_c=0.35,
+        ),
+        ZoneConfig(
+            id="kuba",
+            name="Kuba",
+            temp_entity="sensor.t_ku",
+            valve_entities=["switch.v_ku"],
+            hydraulic_weight=2.4,
+            c_slab_mj_k=15.54,
+            c_air_mj_k=5.18,
+            g_sa_wk=287.1,
+            u_out_wk=19.8,
+            target_heat_c=20.5,
+            eco_heat_c=19.7,
+            night_setback_c=0.8,
+            pv_precharge_max_c=0.35,
+        ),
+        ZoneConfig(
+            id="bedroom",
+            name="Bedroom",
+            temp_entity="sensor.t_be",
+            valve_entities=["switch.v_be"],
+            hydraulic_weight=2.4,
+            c_slab_mj_k=15.54,
+            c_air_mj_k=5.18,
+            g_sa_wk=287.1,
+            u_out_wk=19.8,
+            target_heat_c=19.8,
+            eco_heat_c=19.0,
+            night_setback_c=0.8,
+            pv_precharge_max_c=0.35,
+        ),
+    ]
+    windows = [
+        WindowConfig("w_lr", "living_room", "LR S", 200, 220, azimuth_deg=180, tilt_deg=90, shgc=0.5),
+    ]
+    cfg = SystemConfig(
+        latitude=51.82,
+        longitude=19.57,
+        zones=zones,
+        windows=windows,
+        tuning=TuningConfig(
+            pv_installed_kwp=19.0,
+            evening_start_hour=16.5,
+            min_active_flow_weight=2.5,
+        ),
+    )
+    opt = HydronicMPCOptimizer()
+    t0 = datetime(2026, 12, 9, 6, 0, tzinfo=timezone.utc)  # 07:00 CET
+    fc = [ForecastStep(t0 + timedelta(hours=h), 0.2, 88.0, "cloudy") for h in range(1, 9)]
+    sched = [
+        [
+            ZoneScheduleStep(
+                mode="eco",
+                target_c=z.eco_heat_c,
+                hrs_to_step_up=9.0 - 0.5 * k,
+                next_up_target_c=z.target_heat_c,
+            )
+            for z in zones
+        ]
+        for k in range(16)
+    ]
+
+    # Living Room & Office have fallen below their Eco floors while midday solar/PV is in the 6h horizon
+    obs = CoupledThermalObserver(
+        cfg,
+        {"living_room": 21.85, "office": 21.35, "pola": 20.66, "kuba": 19.71, "bedroom": 19.20},
+    )
+    obs.t_slab = [22.35, 21.75, 20.80, 19.85, 19.35]
+    obs.d_bias = [-125.0, -48.0, -48.0, 90.0, -45.0]
+    obs.t_out_slow = -0.3
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living_room": 21.85, "office": 21.35, "pola": 20.66, "kuba": 19.71, "bedroom": 19.20},
+        zone_humidities={},
+        valve_open={z.id: False for z in zones},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=23.0,
+        flow_out_temp=23.0,
+        outdoor_temp=-0.3,
+        cloud_coverage_pct=88.0,
+        weather_condition="cloudy",
+    )
+    dec = opt.decide(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {z.id: False for z in zones},
+        {},
+        t0.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+        zone_schedule_h=sched,
+        adaptive_cold_setback=True,
+    )
+    assert dec.recommended_valves["living_room"] is True
+    assert dec.recommended_valves["office"] is True
+    assert dec.zone_reasons["living_room"] == "heating_demand"
+    assert dec.zone_reasons["office"] == "heating_demand"
+
 
 
 

@@ -352,7 +352,7 @@ def _score_candidate_terminal(
             if (
                 cand[i]
                 and eco_coast_eligible
-                and max(ctx.cur_ops[i], peaks[i]) > bounds.low_h[0][i] + 0.15
+                and ctx.cur_ops[i] > bounds.low_h[0][i] + 0.15
             ):
                 cost += coast_close_cost
 
@@ -568,13 +568,11 @@ def evaluate_candidates(
                     diff = low_k[i] - t_op
                     cost += disc * zone_w_frac[i] * under_w * (diff * diff)
 
-            prev_ops = step_ops
-
             if schedule_enabled:
                 if has_pv_in_horizon:
                     q_ctrl_k = 0.0
                     for i in range(n):
-                        if is_heat[i]:
+                        if is_heat[i] and prev_ops[i] >= low_k[i]:
                             q_ctrl_k += q_ufh[i]
                     p_frac_k = q_ctrl_k * inv_nom_hp
                     elec_price_k = 1.0 - 0.20 * pv_cov_h[k]
@@ -582,7 +580,12 @@ def evaluate_candidates(
                 if use_zone_sched:
                     open_setback_w_k = 0.0
                     for i in range(n):
-                        if u_k[i] and eco_hold_k[i] and has_setback_i[i]:  # type: ignore[index]
+                        if (
+                            u_k[i]
+                            and eco_hold_k[i]  # type: ignore[index]
+                            and has_setback_i[i]
+                            and prev_ops[i] >= low_k[i]
+                        ):
                             open_setback_w_k += hyd_w[i]
                     if open_setback_w_k > 0.0:
                         cost += 0.012 * (open_setback_w_k * inv_max_ctrl_w)
@@ -593,9 +596,12 @@ def evaluate_candidates(
                 ):
                     open_setback_w_k = 0.0
                     for i in range(n):
-                        if u_k[i] and night_sb_pos[i]:
+                        if u_k[i] and night_sb_pos[i] and prev_ops[i] >= low_k[i]:
                             open_setback_w_k += hyd_w[i]
-                    cost += 0.012 * (open_setback_w_k * inv_max_ctrl_w)
+                    if open_setback_w_k > 0.0:
+                        cost += 0.012 * (open_setback_w_k * inv_max_ctrl_w)
+
+            prev_ops = step_ops
 
         cost += _score_candidate_terminal(ctx, bounds, cand, peaks, any_open)
 
