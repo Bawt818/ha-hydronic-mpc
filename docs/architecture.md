@@ -123,12 +123,13 @@ The observer maintains a $3N$-dimensional state vector $[T_{\text{air}, 1..N},\ 
 
 ---
 
-## Planned: Offline System Identification & Bootstrap Learning
+## Historical System Identification (`engine/calibration.py`, `calibration.py`)
 
-While floor-area/finish priors plus online adaptation (`u_out_scale`, `solar_mult`) provide a solid starting point, fitting the full set of coupled thermal parameters ($w_i, w_{\text{pass}}, C_{\text{slab}}, C_{\text{air}}, G_{sa}, U_{\text{out}}, G_{ij}$, solar & baseline gains) directly to recorded house telemetry can significantly sharpen multi-hour forecast accuracy.
+In addition to floor-area/finish priors and live EKF adaptation, Hydronic Coupled MPC includes a **zero-dependency, pure-Python reverse-mode adjoint optimizer** that fits the coupled 2-node model directly to Home Assistant Recorder history:
 
-- **Offline Model Fitting (Planned):** Integrating a regularized open-loop parameter fitter (prototyped externally in `fit_model.py`) so users don't need deep building-physics knowledge to tune their installation.
-- **Cold-Start / Bootstrap Challenge:** Full offline identification requires several days of clean, varied historical data (heating cycles, coast-downs, sunny & cloudy periods) and cannot run on a brand-new install. A lightweight bootstrap / data-gathering learning mode to bridge day-1 startup to full fitting is also under consideration.
+- **Recorder Pipeline (`calibration.py`):** Queries `get_significant_states` (plus optional `statistics_during_period` fallback for sparse numeric sensors), aligns telemetry onto a 5-minute UTC grid using the exact same rules as `telemetry.py` (actuator polarity, `kW -> W` normalization, DHW `0 W` exclusion, cooling interval exclusion, shutter positions, and explicit internal gains), and executes fitting inside Home Assistant's executor thread.
+- **Exact Discrete Adjoint + Huber Loss (`engine/calibration.py`):** Evaluates overlapping 72h contiguous training blocks (with 4h slab-state warm-up) using Huber loss ($\delta = 0.5\text{ °C}$) and weighted L2 regularization toward physical priors, computing exact gradients across all parameters in a single forward + backward sweep per iteration (typically ~3–5s on x86 and well within time budget on Raspberry Pi).
+- **Held-Out Validation & Safe Rollback:** Evaluates both the current baseline (including live EKF `u_out_scale` / `solar_mult`) and the calibrated parameters on the strictly held-out final 30% of history (`rolling_4h_rmse_c`, `rolling_6h_rmse_c`, `open_loop_rmse_c`), enforcing safety gates for short/low-heating datasets and saving a pre-calibration storage snapshot for 1-click revert.
 
 ---
 

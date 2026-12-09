@@ -12,7 +12,7 @@ Centralized **Model Predictive Control (MPC)** custom integration for Home Assis
 Instead of letting each room thermostat toggle manifold actuators blindly, **Hydronic Coupled MPC** models the coupled thermal physics of all zones together, looks ahead over an 8-hour weather, solar, and PV horizon, and coordinates manifold valves—and optionally your heat pump's target curve offset—every 5 minutes.
 
 > [!TIP]
-> **Start Minimal, Refine Later:** The configuration menu has many options, which can look intimidating at first—but **most of them are completely optional**. To get started, you only need your core heat pump sensors, an outdoor temperature & weather forecast entity, and each room's temperature sensor, valve switch, floor area, floor finish, and relative loop weight. Windows, shutters, internal heat gains, inter-room couplings, PV telemetry, and curve nudging can all be added gradually later to improve accuracy.
+> **Start Minimal, Auto-Calibrate Later:** The configuration menu has many options, which can look intimidating at first—but **most of them are completely optional**. To get started, you only need your core heat pump sensors, an outdoor temperature & weather forecast entity, and each room's temperature sensor, valve switch, floor area, and floor finish (loop weights auto-estimate from area or can be entered from rotameters). After a few days of Recorder history—or immediately if history already exists—run **Configure → Auto-Calibrate Model from History** to fit hydraulic weights, heat loss, solar gain, and baseline gains automatically.
 
 ---
 
@@ -41,6 +41,7 @@ flowchart LR
 
 ## Key Features
 
+- **Built-In Auto-Calibration from History:** Pure-Python reverse-mode adjoint system identification fits hydraulic weights, outdoor heat loss, baseline internal gains, solar gain (even before adding Windows), couplings, pass-through links, and regularized thermal mass from HA Recorder history—with held-out validation, dry-run inspection (`hydronic_mpc.calibrate_model`), and 1-click rollback.
 - **Shadow Mode First:** Starts in read-only Shadow Mode, publishing recommended valves (`binary_sensor`), zone climates (`climate`), and full diagnostics without toggling any physical relays or heat-pump settings.
 - **Unified Scheduling & Presets:** Auto-discovers enabled **HACS Scheduler Card** schedules targeting zone climates, supports native Home Assistant `schedule.*` helpers, and exposes per-zone `Comfort` / `Eco` temperature `number` entities.
 - **Adaptive Cold-Weather Setback & Morning Solar Forgiveness:** Scales night/Eco setbacks in freezing weather (configurable per zone) and avoids unnecessary morning heating when solar gain is about to warm the room.
@@ -58,7 +59,7 @@ flowchart LR
 - **Fixed-speed (On/Off) heat pumps** (GSHP and ASHP) in **no-buffer (direct)** or **series return-buffer** hydraulic layouts.
 - **Systems with Always-Open Zones (AOZ)** (recommended) as well as **0-AOZ installations** using software minimum-flow protection (`min_safe_flow_weight`, `always` / `when_active` modes), a Hub **`Thermal Demand`** binary sensor, and bounded bidirectional curve-offset tracking when `always_on_weight = 0`.
 - **Mixed-control installations** via **Uncontrolled Zones**—externally managed rooms (wall thermostat / TRV with a `switch`, `binary_sensor`, or `climate` entity) whose live open/closed hydraulic weights are tracked for accurate EKF power sharing and soft small-zone batching without MPC actuating them.
-- Initial thermal parameter estimation from floor area and finish, combined with bounded online adaptation (`u_out_scale`, `solar_mult`).
+- Initial thermal parameter estimation from floor area and finish, combined with **built-in historical Auto-Calibration** (`Configure → Auto-Calibrate Model from History` / `hydronic_mpc.calibrate_model`) and bounded online EKF adaptation (`u_out_scale`, `solar_mult`).
 - Full UI config & options flows, Shadow Mode, scheduling, PV pre-charging, optional curve nudging, brine-drop trim, post-DHW alignment, and passive cooling + dew-point guard.
 
 ### Known Limitations & Planned Before Stable Release
@@ -69,7 +70,6 @@ flowchart LR
 > [!IMPORTANT]
 > Please review these remaining roadmap items before deploying live control:
 
-- **Automatic Model Tuning / System Identification (Planned):** Currently, zone thermal parameters ($C_{\text{slab}}, C_{\text{air}}, G_{sa}, U_{\text{out}}$) are estimated from room area and floor finish, with bounded online learning only for `u_out_scale` and `solar_mult`. Full multi-parameter offline fitting (system identification from historical telemetry) is **not yet integrated**. Because offline fitting requires several days of rich historical data and cannot run on a brand-new install, a simpler bootstrap / warm-start learning phase is also under consideration.
 - **Unmonitored Externally Controlled Loops:** Uncontrolled Zones require at least one HA state entity (`switch`, `binary_sensor`, or `climate`) so Hydronic MPC knows when those loops are open. Loops driven by completely unmonitored dumb wall thermostats should be approximated inside `always_on_weight`.
 - **Additional Heat Pump & Buffer Topologies (Planned):** Native support for **inverter (modulating) compressors** (modulation floor & indirect heat-output estimation), **ASHP defrost exclusion & afternoon COP shifting**, **joint supply-temp-first MPC**, and **parallel buffers / low-loss headers** (decoupled secondary-loop heat estimation) is planned—see [System Compatibility & Requirements](docs/getting-started.md#system-compatibility--requirements) for the full breakdown.
 

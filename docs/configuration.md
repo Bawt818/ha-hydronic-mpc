@@ -1,5 +1,21 @@
 # Configuration Reference
 
+## 8. Auto-Calibrate Model from History *(Built-In System Identification)*
+
+Open **Configure → Auto-Calibrate Model from History** to fit your installation's thermal and hydraulic parameters directly from Home Assistant Recorder history in pure Python (no external packages required):
+
+- **Settings:** Choose history window (`3–30` days, default `10`), and toggle which parameter groups to optimize (`fit_hydraulic_weights`, `fit_thermal_mass`, `fit_solar`, plus `fit_couplings` / `fit_pass_through` when configured). Uncheck **Fit Hydraulic Loop Weights** if you entered exact rotameter flow readings.
+- **Windowless Solar Fallback:** Zones with configured **Windows & Shutters** fit `solar_mult`; zones without configured windows fit an effective GHI solar aperture (`fallback_solar_area_m2`) that is automatically superseded as soon as you add real windows later.
+- **Validation & Guarded Apply:** Splits usable history 70% train / 30% held-out validation, reports Baseline vs. Calibrated 4h/6h/open-loop RMSE and a parameter diff, and defaults **Apply** to OFF if held-out 4h RMSE did not improve.
+- **1-Click Revert:** Applying saves a pre-calibration snapshot (`zones`, `uncontrolled_zones`, `couplings`, `u_out_scale`, `solar_mult`) so **Configure → Auto-Calibrate Model → Revert Last Calibration** restores everything cleanly.
+
+### Developer Tools Actions
+
+- `hydronic_mpc.calibrate_model`: Supports `days`, fit toggles, `apply` (default `false` for safe dry-run comparisons), and `force` (default `false` to prevent applying non-improving fits). Returns full diagnostics, validation metrics, and parameter diffs as response data.
+- `hydronic_mpc.revert_calibration`: Restores the pre-calibration backup snapshot.
+
+---
+
 [← Getting Started](getting-started.md) | [Back to README](../README.md) | [Next: Scheduling & PV →](scheduling-and-pv.md)
 
 After initial setup, open **Settings → Devices & Services → Hydronic Coupled MPC → Configure** to access the Options menu. Changes are staged across menus and applied together when you choose **Save & Finish**.
@@ -62,12 +78,15 @@ Add, edit, or remove controlled UFH zones, or open **Manage Uncontrolled Zones**
 | **Actuator Relay Switches** | `valve_entities` | — | One or more `switch.*` entities controlling the room's manifold actuators. |
 | **Floor Area (m²)** | `floor_area_m2` | — | Heated floor area (`3–300 m²`). A **rough estimate** is completely fine; used to derive initial thermal priors (see [Architecture](architecture.md#initial-thermal-priors-from-floor-area--finish)). |
 | **Floor Finish** | `floor_type` | `hardwood` | Selects slab-to-air conductance (`g_sa`) and operative-temperature weighting (`operative_alpha`). |
-| **Hydraulic Loop Weight** | `hydraulic_weight` | `2.0` | Relative flow weight on the same scale as `always_on_weight`. If your manifold **rotameters** are readable, sum the flow readings (L/min) of all loops in this room (relative flows stay roughly proportional regardless of how many zones are open). Otherwise use loop count or `loop_length_m / 100` (planned model fitting will also estimate relative weights from data). |
+
+> [!NOTE]
+> Editing a zone's name, sensors, schedule, or hydraulic weight preserves any calibrated thermal parameters (`c_slab_mj_k`, `c_air_mj_k`, `g_sa_wk`, `u_out_wk`, `base_gain_w`, `fallback_solar_area_m2`) as long as `floor_area_m2`, `floor_type`, `covered_floor_pct`, and `envelope_exposure` are unchanged.
 
 ### Thermal & Hydraulic Fine-Tuning (Optional)
 
 | Field | Key | Default | Description |
 | :--- | :--- | :---: | :--- |
+| **Hydraulic Loop Weight** | `hydraulic_weight` | `max(0.5, area / 10)` | Relative flow weight on the same scale as `always_on_weight`. If omitted on zone creation, it auto-estimates from floor area. If your manifold **rotameters** are readable, enter the sum of flow readings (L/min) for this room (and uncheck **Fit Hydraulic Loop Weights** when running Auto-Calibrate). |
 | **Normally Closed Actuators (ON = Open)** | `normally_closed` | `true` | Uncheck if your thermal actuators are Normally Open (`ON` = closed). |
 | **Pass-Through Pipes** *(Manage Zones → Manage Pass-Through Pipes)* | `pass_through_links` | `[]` | Configure transit pipe heat gain in a zone triggered by flow to a specific source (**Always-Open Zones**, another controlled zone, or an uncontrolled zone)—works even with `0` AOZ. |
 | **Floor Covered by Rugs / Furniture (%)** | `covered_floor_pct` | `0` | `0–90%`. Reduces slab-to-air conductance and shifts operative temperature slightly more toward air temperature. |
@@ -214,6 +233,22 @@ See [Scheduling & PV Pre-Charging](scheduling-and-pv.md) for full behavioral det
 | **Expert Weights** | Cold Wall/Window Radiant Factor | `envelope_radiant_coeff` | `1.0` |
 
 See [Tuning, Advanced Features & Troubleshooting](tuning-and-advanced.md) for what each parameter does and when to adjust it.
+
+---
+
+## 8. Auto-Calibrate Model from History *(Built-In System Identification)*
+
+Open **Configure → Auto-Calibrate Model from History** to fit your installation's thermal and hydraulic parameters directly from Home Assistant Recorder history in pure Python (no external packages required):
+
+- **Settings:** Choose history window (`3–30` days, default `10`), and toggle which parameter groups to optimize (`fit_hydraulic_weights`, `fit_thermal_mass`, `fit_solar`, plus `fit_couplings` / `fit_pass_through` when configured). Uncheck **Fit Hydraulic Loop Weights** if you entered exact rotameter flow readings.
+- **Windowless Solar Fallback:** Zones with configured **Windows & Shutters** fit `solar_mult`; zones without configured windows fit an effective GHI solar aperture (`fallback_solar_area_m2`) that is automatically superseded as soon as you add real windows later.
+- **Validation & Guarded Apply:** Splits usable history 70% train / 30% held-out validation, reports Baseline vs. Calibrated 4h/6h/open-loop RMSE and a parameter diff, and defaults **Apply** to OFF if held-out 4h RMSE did not improve.
+- **1-Click Revert:** Applying saves a pre-calibration snapshot (`zones`, `uncontrolled_zones`, `couplings`, `u_out_scale`, `solar_mult`) so **Configure → Auto-Calibrate Model → Revert Last Calibration** restores everything cleanly.
+
+### Developer Tools Actions
+
+- `hydronic_mpc.calibrate_model`: Supports `days`, fit toggles, `apply` (default `false` for safe dry-run comparisons), and `force` (default `false` to prevent applying non-improving fits). Returns full diagnostics, validation metrics, and parameter diffs as response data.
+- `hydronic_mpc.revert_calibration`: Restores the pre-calibration backup snapshot.
 
 ---
 

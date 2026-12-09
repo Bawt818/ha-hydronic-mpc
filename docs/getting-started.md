@@ -14,7 +14,7 @@ This guide walks you through hardware compatibility, required vs. optional senso
 ### 0. Baseline (Required for Every System)
 
 - **Required:**
-  - **Per controlled zone:** room air temperature (`sensor.*`), one or more actuator relay switches (`switch.*`), rough floor area (m²), floor finish (`tile`, `mixed`, `hardwood`, `carpet`), and relative hydraulic weight.
+  - **Per controlled zone:** room air temperature (`sensor.*`), one or more actuator relay switches (`switch.*`), rough floor area (m²), and floor finish (`tile`, `mixed`, `hardwood`, `carpet`). Relative hydraulic loop weight is optional (auto-estimated from floor area if omitted, or refine later with **Auto-Calibrate**).
   - **House / Hub:** outdoor temperature (`sensor.*`), hourly weather forecast (`weather.*`), heat pump compressor running indicator (`binary_sensor.*`), heat pump status sensor (`sensor.*`, to distinguish heating from domestic hot water), and supply/return temperatures (`sensor.*`).
 - **Universal Optional Bonuses:**
   - Per-zone humidity (`sensor.*`) → relative-humidity comfort adjustment + passive cooling dew-point guard.
@@ -92,7 +92,7 @@ Fill in the core hub fields:
 - **Outdoor Temperature Sensor:** `sensor.*` for live outdoor temperature (°C).
 - **Weather Forecast Entity:** `weather.*` providing hourly forecasts (used for 8-hour outdoor temp & cloud-cover lookahead).
 - **Supply / Return Temperature Sensors:** `sensor.*` for UFH supply (`flow_in`) and return (`flow_out`) temperatures.
-- **Always-On Loops Hydraulic Weight:** Relative flow weight of all unvalved always-open loops combined. Only the **relative proportions** between this value and each zone's `Hydraulic Loop Weight` matter—if you can read your manifold rotameters (L/min), summing the flow rates of all always-open loops is ideal (otherwise use loop count or `total_length_m / 100`). Set to `0` only if your installation has no always-open loops (see the caution above and expand **Minimum Flow Safety** if needed).
+- **Always-On Loops Hydraulic Weight:** Relative flow weight of all unvalved always-open loops combined. Only the **relative proportions** between this value and each zone's `Hydraulic Loop Weight` matter—if you know your manifold rotameters (L/min), enter their sum; otherwise leave the default if unsure and refine zone weights later with **Auto-Calibrate Model from History**. Set to `0` only if your installation has no always-open loops (see the caution above and expand **Minimum Flow Safety** if needed).
 - **Nominal Heat Pump Output (W):** Rated thermal output in watts (e.g., `8000` or `10500`). Used whenever no live thermal output sensor is configured.
 
 > [!NOTE]
@@ -105,13 +105,13 @@ Add each controlled room one by one (check **Add another zone after saving** unt
 - **Zone Name:** Room name (e.g., `Living Room`, `Bedroom`).
 - **Room Temperature Sensor:** `sensor.*` inside the room.
 - **Actuator Relay Switches:** One or more `switch.*` entities controlling the manifold loop(s) for this room.
-- **Floor Area (m²):** Heated floor area of the room—a **rough estimate** is completely fine. Used to estimate initial slab/air thermal mass and heat-loss priors.
+- **Floor Area (m²):** Heated floor area of the room—a **rough estimate** is completely fine. Used to estimate initial slab/air thermal mass, heat-loss priors, and default hydraulic weight.
 - **Floor Finish:** `Tile / Stone`, `Mixed (Tile & Wood)`, `Hardwood / Laminate`, or `Carpet / Heavy Rugs`.
-- **Hydraulic Loop Weight:** Relative flow weight using the **same unit** as `Always-On Loops Hydraulic Weight`. If you can read your manifold **rotameters**, enter the sum of the flow readings (L/min) for all loops in this room—relative loop flows stay roughly proportional regardless of how many zones are open. If your rotameters are unreadable or absent, use loop count or `total_length_m / 100` as a starting estimate (the planned model fitter will also be able to estimate relative weights automatically).
 
 Expand **Thermal & Hydraulic Fine-Tuning** only if:
+- You can read your manifold **rotameters** (L/min) or loop counts and want to enter an explicit **Hydraulic Loop Weight** (optional — if left blank on creation, it auto-estimates as `floor_area / 10` and can be learned automatically from history).
 - Your manifold actuators are **Normally Open** (`ON = Closed`) — uncheck **Normally Closed Actuators (ON = Open)**.
-- Significant transit pipes for other rooms cross under this room's floor — set **Pass-Through Pipe Weight** (this can be tricky to guess by hand and is also something the planned model fitter can estimate from data).
+- Your floors have heavy rugs/furniture or unusual exterior wall exposure.
 
 Once you finish adding your zones, click **Submit**. Your Hub device and one Device per Zone will appear immediately, with **Shadow Mode (Log Only)** turned **ON** by default.
 
@@ -141,6 +141,10 @@ During Shadow Mode, verify the following:
 5. **Recommended Valves & Decision Reasons**
    - Inspect `binary_sensor.<zone>_recommended_valve` and `sensor.<zone>_decision_reason` against your intuition (see the [Decision Reason Reference](entities-and-dashboards.md#decision-reason-reference)).
    - Verify `sensor.<hub>_active_hydraulic_flow_fraction` stays healthy and rooms are not constantly stuck in `min_flow_blocked`.
+6. **Auto-Calibrate Model from History *(Recommended after 3–7 days, or Day 1 if Recorder history already exists)***
+   - Open **Configure → Auto-Calibrate Model from History** (or call `hydronic_mpc.calibrate_model` in **Developer Tools → Actions**).
+   - The built-in fitter analyzes up to 10 days of Recorder history (splitting 70% train / 30% strictly held-out validation), fits hydraulic weights, outdoor heat loss, baseline internal gain, solar gain (even before you add Windows), configured couplings, and pass-through links, and shows before/after RMSE before you choose **Apply** (with 1-click **Revert** always available).
+   - If you entered exact rotameter flow readings, simply uncheck **Fit Hydraulic Loop Weights** so they stay fixed while the thermal model calibrates around them.
 
 ---
 
