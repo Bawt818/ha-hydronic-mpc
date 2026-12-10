@@ -1099,3 +1099,316 @@ def test_pv_precharge_ceiling_carries_over_after_pv_ends():
     assert bounds.high_h[0][0] >= 22.80
     # Step k=4 (Eco hold after PV drops) must retain the PV pre-charge ceiling instead of snapping to 22.35
     assert bounds.high_h[4][0] >= bounds.high_h[0][0] - 1e-9
+
+
+def test_aoz_minor_zone_baseline_anchor_vs_zero_aoz():
+    """Solo minor open zone (<1.5 weight) stays anchored to AOZ baseline when AOZ > 0, but drives 0-AOZ."""
+    from engine.models import SystemConfig, TuningConfig, ZoneConfig
+    from engine.mpc.hp_control import compute_required_water_temp
+    from engine.observer import CoupledThermalObserver
+
+    zones = [
+        ZoneConfig(
+            id="living",
+            name="Living",
+            temp_entity="sensor.t_liv",
+            valve_entities=["switch.v_liv"],
+            hydraulic_weight=8.0,
+            g_sa_wk=550.0,
+            u_out_wk=28.0,
+            target_heat_c=22.0,
+        ),
+        ZoneConfig(
+            id="office",
+            name="Office",
+            temp_entity="sensor.t_off",
+            valve_entities=["switch.v_off"],
+            hydraulic_weight=1.0,
+            g_sa_wk=70.0,
+            u_out_wk=18.0,
+            target_heat_c=22.0,
+        ),
+    ]
+    cfg_aoz = SystemConfig(52.0, 21.0, zones=zones, tuning=TuningConfig(always_on_weight=6.0))
+    cfg_no_aoz = SystemConfig(52.0, 21.0, zones=zones, tuning=TuningConfig(always_on_weight=0.0))
+    obs = CoupledThermalObserver(cfg_aoz, {"living": 22.0, "office": 21.7})
+    obs.t_slab = [22.5, 22.0]
+    obs.d_bias = [0.0, -300.0]  # noisy small room negative bias (clamped in formula)
+
+    kwargs = dict(
+        t_out_h=[2.0] * 8,
+        q_sol_h=[[0.0, 0.0]] * 8,
+        q_int_h=[[0.0, 0.0]] * 8,
+        low_h=[[21.85, 21.85]] * 8,
+        high_h=[[22.15, 22.15]] * 8,
+        cur_ops=[22.0, 21.7],
+        final_valves={"living": False, "office": True},
+    )
+    req_aoz = compute_required_water_temp(cfg_aoz, obs, **kwargs)
+    req_no_aoz = compute_required_water_temp(cfg_no_aoz, obs, **kwargs)
+    assert req_aoz is not None and req_no_aoz is not None
+    # Unbounded negative d_bias + high dt_sa drives 0-AOZ solo office much higher; AOZ caps pull to +0.5 K
+    assert req_no_aoz - req_aoz >= 1.5
+
+
+def test_linear_morning_ramp_and_cold_slab_pacing():
+    """Morning schedule ramp climbs progressively and cold-slab pacing softens early water targets."""
+    from engine.models import SystemConfig, TuningConfig, ZoneConfig
+    from engine.mpc.hp_control import compute_required_water_temp
+    from engine.observer import CoupledThermalObserver
+
+    cfg = SystemConfig(
+        latitude=52.0,
+        longitude=21.0,
+        zones=[
+            ZoneConfig(
+                id="living",
+                name="Living",
+                temp_entity="sensor.t_liv",
+                valve_entities=["switch.v_liv"],
+                hydraulic_weight=8.0,
+                g_sa_wk=450.0,
+                u_out_wk=30.0,
+                target_heat_c=22.0,
+                eco_heat_c=20.0,
+            )
+        ],
+        tuning=TuningConfig(always_on_weight=4.0),
+    )
+    obs = CoupledThermalObserver(cfg, {"living": 20.4})
+    obs.t_slab = [22.8]  # neutral/warm slab for schedule ramp monotonicity check
+
+    def _sched(start_hrs: float) -> list[list[ZoneScheduleStep]]:
+        steps = []
+        for k in range(8):
+            rem = start_hrs - 0.5 * k
+            if rem > 0.0:
+                steps.append([ZoneScheduleStep(mode="eco", target_c=20.0, hrs_to_step_up=rem, next_up_target_c=22.0)])
+            else:
+                steps.append([ZoneScheduleStep(mode="comfort", target_c=22.0)])
+        return steps
+
+    req_early = compute_required_water_temp(
+        cfg,
+        obs,
+        [2.0] * 8,
+        [[0.0]] * 8,
+        [[0.0]] * 8,
+        [[20.0]] * 8,
+        [[22.0]] * 8,
+        [20.4],
+        final_valves={"living": True},
+        schedule_enabled=True,
+        eff_setback_h=[[2.0]] * 8,
+        is_eco_hold_h=[[False]] * 8,
+        comfort_h=[[22.0]] * 8,
+        use_zone_sched=True,
+        zone_schedule_h=_sched(3.5),
+        is_ramp_h=[[True]] * 8,
+    )
+    req_late = compute_required_water_temp(
+        cfg,
+        obs,
+        [2.0] * 8,
+        [[0.0]] * 8,
+        [[0.0]] * 8,
+        [[20.0]] * 8,
+        [[22.0]] * 8,
+        [21.4],
+        final_valves={"living": True},
+        schedule_enabled=True,
+        eff_setback_h=[[2.0]] * 8,
+        is_eco_hold_h=[[False]] * 8,
+        comfort_h=[[22.0]] * 8,
+        use_zone_sched=True,
+        zone_schedule_h=_sched(1.0),
+        is_ramp_h=[[True]] * 8,
+    )
+    assert req_early is not None and req_late is not None
+    assert req_late > req_early + 0.3
+
+    # Cold-slab pacing: cold slab lowers target during mild/ramp; bypassed when deeply underheated outside ramp
+    obs_cold_slab = CoupledThermalObserver(cfg, {"living": 21.8})
+    obs_cold_slab.t_slab = [20.5]
+    obs_warm_slab = CoupledThermalObserver(cfg, {"living": 21.8})
+    obs_warm_slab.t_slab = [23.8]
+    req_paced = compute_required_water_temp(
+        cfg, obs_cold_slab, [0.0] * 8, [[0.0]] * 8, [[0.0]] * 8,
+        [[21.85]] * 8, [[22.15]] * 8, [21.8], final_valves={"living": True},
+    )
+    req_unpaced = compute_required_water_temp(
+        cfg, obs_warm_slab, [0.0] * 8, [[0.0]] * 8, [[0.0]] * 8,
+        [[21.85]] * 8, [[22.15]] * 8, [21.8], final_valves={"living": True},
+    )
+    assert req_paced is not None and req_unpaced is not None
+    assert req_paced < req_unpaced - 0.5
+
+    obs_deep_cold = CoupledThermalObserver(cfg, {"living": 20.5})
+    obs_deep_cold.t_slab = [20.5]
+    req_deep_underheat = compute_required_water_temp(
+        cfg, obs_deep_cold, [0.0] * 8, [[0.0]] * 8, [[0.0]] * 8,
+        [[21.85]] * 8, [[22.15]] * 8, [20.5], final_valves={"living": True},
+    )
+    assert req_deep_underheat is not None
+    assert req_deep_underheat > req_paced + 0.8
+
+
+def test_required_water_temp_temporal_ema_smoothing():
+    """HydronicMPCOptimizer applies 25-min EMA smoothing when previous temperature is provided."""
+    from datetime import timedelta
+    from engine.models import ForecastStep
+    from engine.optimizer import HydronicMPCOptimizer
+
+    ts = datetime(2026, 12, 10, 8, 0, tzinfo=timezone.utc)
+    config, obs = _make_two_zone_system()
+    tel = _make_telemetry(ts, outdoor_temp=-2.0, living_temp=21.2, office_temp=21.0)
+    fc = [ForecastStep(ts + timedelta(hours=h), -2.0, 90.0, "cloudy") for h in range(1, 9)]
+    opt = HydronicMPCOptimizer()
+
+    dec_raw = opt.decide(
+        config, obs, tel, fc, {"living": True, "office": False}, {"living": 0.0, "office": 0.0}, ts.timestamp(),
+        season_mode="heating", prev_required_water_temp_c=None,
+    )
+    assert dec_raw.raw_required_water_temp_c is not None
+    assert dec_raw.required_water_temp_c == dec_raw.raw_required_water_temp_c
+
+    dec_ema = opt.decide(
+        config, obs, tel, fc, {"living": True, "office": False}, {"living": 0.0, "office": 0.0}, ts.timestamp(),
+        season_mode="heating", prev_required_water_temp_c=24.0, tick_dt_s=300.0,
+    )
+    assert dec_ema.raw_required_water_temp_c == dec_raw.raw_required_water_temp_c
+    assert dec_ema.required_water_temp_c is not None
+    assert 24.0 < dec_ema.required_water_temp_c < dec_ema.raw_required_water_temp_c
+
+
+def test_cycle_trim_comfort_deficit_guard_and_default_hold():
+    """Layer 2 cycle trim stands aside under cold-weather deficit and releases severe deficits after 20 min."""
+    from engine.models import SystemConfig, TelemetrySnapshot, TuningConfig, ZoneConfig
+    from engine.mpc.hp_control import compute_hp_offset_control
+
+    assert TuningConfig().cycle_trim_hold_minutes == 25
+
+    cfg = SystemConfig(
+        latitude=52.0,
+        longitude=21.0,
+        zones=[
+            ZoneConfig(
+                id="living",
+                name="Living",
+                temp_entity="sensor.t",
+                valve_entities=["switch.v"],
+                target_heat_c=22.0,
+            )
+        ],
+        tuning=TuningConfig(
+            cycle_trim_enabled=True,
+            cycle_soft_trim_minutes=60,
+            cycle_hard_trim_minutes=75,
+        ),
+    )
+    t0 = datetime(2026, 12, 10, 8, 0, tzinfo=timezone.utc)
+    now_ts = t0.timestamp()
+    tel_run = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.4},
+        zone_humidities={},
+        valve_open={"living": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=9000.0,
+        flow_in_temp=30.0,
+        flow_out_temp=26.0,
+        outdoor_temp=-6.0,
+        hp_offset_k=0.0,
+        hp_target_temp=27.0,
+        compressor_cycle_age_s=90 * 60.0,
+        cycle_fatigue_min=90.0,
+    )
+    # Cold room (cur_ops=21.4 vs low_0=21.85 -> weighted_deficit=0.45 >= 0.30) blocks trim entry
+    res_blocked = compute_hp_offset_control(
+        cfg,
+        tel_run,
+        [21.9],
+        [21.85],
+        [22.15],
+        now_ts,
+        [],
+        all_open_valves={"living": True},
+        demand_open_valves={"living": True},
+        cur_ops=[21.4],
+        required_water_temp_c=26.5,
+        demand_open_w=2.0,
+        is_heating_now=True,
+    )
+    assert res_blocked.cycle_trim_active is False
+
+    # Already active trim holds without escalating under deficit guard
+    tel_active = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.4},
+        zone_humidities={},
+        valve_open={"living": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=9000.0,
+        flow_in_temp=29.0,
+        flow_out_temp=25.5,
+        outdoor_temp=-6.0,
+        hp_offset_k=-2.0,
+        hp_target_temp=25.0,
+        compressor_cycle_age_s=90 * 60.0,
+        cycle_fatigue_min=95.0,
+    )
+    res_hold_def = compute_hp_offset_control(
+        cfg,
+        tel_active,
+        [21.9],
+        [21.85],
+        [22.15],
+        now_ts,
+        [],
+        all_open_valves={"living": True},
+        demand_open_valves={"living": True},
+        cur_ops=[21.4],
+        required_water_temp_c=26.5,
+        demand_open_w=2.0,
+        is_heating_now=True,
+        cycle_trim_active=True,
+        cycle_trim_offset_k=-2.0,
+    )
+    assert res_hold_def.cycle_trim_active is True
+    assert res_hold_def.recommended_offset_k is None
+    assert res_hold_def.reason == "cycle_trim_deficit_hold"
+
+    # Post-stop: at 21 min rest (< 25 min default hold), holds on mild deficit, releases on severe deficit
+    tel_stop = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.8},
+        zone_humidities={},
+        valve_open={"living": True},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=25.0,
+        flow_out_temp=24.0,
+        outdoor_temp=-6.0,
+        hp_offset_k=-2.0,
+        hp_target_temp=25.0,
+    )
+    res_still_hold = compute_hp_offset_control(
+        cfg, tel_stop, [22.0], [21.85], [22.15], now_ts, [],
+        all_open_valves={"living": True}, demand_open_valves={"living": True},
+        cur_ops=[21.8], required_water_temp_c=26.5, demand_open_w=2.0,
+        cycle_trim_active=True, cycle_trim_offset_k=-2.0, comp_stopped_ts=now_ts - 1260.0,
+    )
+    assert res_still_hold.cycle_trim_active is True
+
+    res_early_rel = compute_hp_offset_control(
+        cfg, tel_stop, [22.0], [21.85], [22.15], now_ts, [],
+        all_open_valves={"living": True}, demand_open_valves={"living": True},
+        cur_ops=[21.2], required_water_temp_c=26.5, demand_open_w=2.0,
+        cycle_trim_active=True, cycle_trim_offset_k=-2.0, comp_stopped_ts=now_ts - 1260.0,
+    )
+    assert res_early_rel.cycle_trim_active is False
+    assert res_early_rel.recommended_offset_k == -0.5
+

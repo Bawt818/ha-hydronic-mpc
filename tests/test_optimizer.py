@@ -1442,6 +1442,7 @@ def test_brine_drop_trim_trigger_hold_and_release_modes():
     # Enabled: too young (60 min) does NOT trigger
     cfg = _build_test_cfg()
     cfg.tuning.cycle_trim_enabled = True
+    cfg.tuning.cycle_trim_hold_minutes = 60
     tel_young = TelemetrySnapshot(
         timestamp_utc=t0,
         zone_temps={"living": 21.8, "office": 21.8, "pola": 21.6},
@@ -1532,7 +1533,7 @@ def test_brine_drop_trim_trigger_hold_and_release_modes():
         flow_out_temp=23.5,
         outdoor_temp=2.0,
         hp_offset_k=-2.0,
-        hp_target_temp=25.0,
+        hp_target_temp=23.5,
     )
     dec_rel_time = opt.decide(
         cfg,
@@ -1565,7 +1566,7 @@ def test_brine_drop_trim_trigger_hold_and_release_modes():
         flow_out_temp=23.5,
         outdoor_temp=2.0,
         hp_offset_k=-2.0,
-        hp_target_temp=25.0,
+        hp_target_temp=23.5,
     )
     dec_rel_flow = opt.decide(
         cfg,
@@ -1590,6 +1591,7 @@ def test_luxtronik_restore_never_blocked_and_reserves_return_slot():
     cfg = _build_test_cfg()
     cfg.tuning.hp_max_writes_per_day = 4
     cfg.tuning.cycle_trim_enabled = True
+    cfg.tuning.cycle_trim_hold_minutes = 60
     opt = HydronicMPCOptimizer()
     t0 = datetime(2026, 11, 23, 22, 0, tzinfo=timezone.utc)
     now_ts = t0.timestamp()
@@ -1676,7 +1678,7 @@ def test_luxtronik_restore_never_blocked_and_reserves_return_slot():
         flow_out_temp=23.5,
         outdoor_temp=2.0,
         hp_offset_k=-2.0,
-        hp_target_temp=25.0,
+        hp_target_temp=23.5,
     )
     dec_brine_rel = opt.decide(
         cfg,
@@ -2002,7 +2004,7 @@ def test_required_water_temp_uses_open_zones_only_and_protects_ao_when_all_close
     )
     assert dec_ao.recommended_valves == {"living_room": False, "pola": False}
     assert dec_ao.required_water_temp_c is not None
-    assert dec_ao.required_water_temp_c >= 26.5
+    assert dec_ao.required_water_temp_c >= 25.5
 
     # 3) Verify conservative gain discounts (0.8 solar / 0.9 internal) via direct helper call
     req_zero_q = compute_required_water_temp(
@@ -2103,7 +2105,7 @@ def test_brine_trim_not_released_when_valves_close_or_too_soon_after_stop():
         flow_out_temp=24.5,
         outdoor_temp=1.0,
         hp_offset_k=-2.0,
-        hp_target_temp=24.7,
+        hp_target_temp=23.5,
     )
     dec_too_soon = opt.decide(
         cfg,

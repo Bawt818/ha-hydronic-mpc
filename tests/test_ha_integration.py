@@ -1987,6 +1987,9 @@ def test_climate_operative_current_temp_and_brine_trim_persistence():
         assert abs(d2.telemetry.cycle_fatigue_min - 55.0) < 0.05
 
         # 3. Activating cycle trim via _apply_decision immediately persists cycle_trim_active & offset
+        states_map["sensor.t_liv"] = ("21.8", {})
+        coord2.observer.t_air = [21.9]
+        coord2.observer.t_slab = [22.4]
         coord2.shadow_mode = False
         coord2.hp_curve_control_enabled = True
         coord2.system_config.tuning.cycle_trim_enabled = True
@@ -3721,6 +3724,70 @@ def test_adaptation_diagnostic_sensors_and_reset_service():
         # 4) Unloading last entry removes reset_online_adaptation service
         init_mod._async_unregister_services_if_unused(hass, "entry_adapt")
         assert ("hydronic_mpc", "reset_online_adaptation") not in reg_handlers
+
+    asyncio.run(_run())
+
+
+def test_req_water_temp_ema_persistence_and_raw_attribute():
+    """Coordinator persists req_water_temp_ema and hub sensor exposes raw_required_water_temp_c."""
+    states_map = {
+        "binary_sensor.comp": ("off", {}),
+        "sensor.hp_status": ("no_request", {}),
+        "sensor.t_out": ("2.0", {}),
+        "sensor.t_liv": ("21.8", {}),
+        "switch.liv_1": ("on", {}),
+    }
+
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        sensor_mod = importlib.import_module("custom_components.hydronic_mpc.sensor")
+
+        hass = HomeAssistant(states_map)
+        entry = ConfigEntry(
+            "entry_req_ema",
+            {
+                "hub_name": "Hydronic Coupled MPC",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "outdoor_temp_entity": "sensor.t_out",
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.t_liv",
+                        "valve_entities": ["switch.liv_1"],
+                        "hydraulic_weight": 9.0,
+                        "target_heat_c": 22.0,
+                    }
+                ],
+            },
+        )
+        coord1 = coord_mod.HydronicMPCCoordinator(hass, entry)
+        d1 = await coord1._async_update_data()
+        assert d1.decision.raw_required_water_temp_c is not None
+        assert d1.decision.required_water_temp_c == d1.decision.raw_required_water_temp_c
+        assert coord1._req_water_temp_ema == d1.decision.required_water_temp_c
+
+        # Persist EMA state and restore into a new coordinator instance
+        coord1._req_water_temp_ema = 25.0
+        await coord1.async_save_storage()
+
+        coord2 = coord_mod.HydronicMPCCoordinator(hass, entry)
+        await coord2.async_load_storage()
+        assert coord2._req_water_temp_ema == 25.0
+
+        # Cold shift causes raw > 25.0 while EMA steps smoothly toward raw
+        states_map["sensor.t_out"] = ("-8.0", {})
+        d2 = await coord2._async_update_data()
+        coord2.data = d2
+        assert d2.decision.raw_required_water_temp_c is not None
+        assert d2.decision.required_water_temp_c is not None
+        assert 25.0 < d2.decision.required_water_temp_c < d2.decision.raw_required_water_temp_c
+
+        ent = sensor_mod.HubDiagnosticSensor(coord2, entry, "required_water_temp")
+        assert ent.native_value == round(d2.decision.required_water_temp_c, 1)
+        assert ent.extra_state_attributes["raw_required_water_temp_c"] == d2.decision.raw_required_water_temp_c
 
     asyncio.run(_run())
 
