@@ -124,7 +124,7 @@ Before relying on live control, open **Configure → Auto-Calibrate Model from H
   * **Zones opening separately:** History where rooms open and close independently (for example, under existing wall thermostats or VTherm before enabling MPC valve batching) identifies per-room hydraulic weights much more cleanly than history where every valve opens together.
   * **Minimal unmodeled heat disturbances:** Avoid heavy fireplace/wood-stove use or long open-window periods during the calibration window. (If a fireplace is configured as a ≥ 1500 W `state_step` gain, Auto-Calibrate automatically excludes active burns plus a 6-hour cooldown, though lingering heat in masonry walls can still slightly soften results.)
   * **Varied outdoor temperatures & active heating:** A wider outdoor temperature swing helps separate outdoor heat loss (`u_out_wk`) from baseline internal gains.
-  * **Calibrating in deep winter is fine:** Even if winter sun is weak (e.g., cloudy December), low-solar zones are automatically guarded against drift, and the live EKF continuously adapts `solar_mult` (and `u_out_scale`) online once sunnier weather arrives.
+  * **Calibrating in deep winter is fine:** Even if winter sun is weak (e.g., cloudy December), low-solar zones are automatically guarded against drift, overcast beam irradiance collapses smoothly to diffuse light, and the live EKF automatically pauses `solar_mult` learning during cloudy or low-sun periods until clear weather arrives.
 * **Safety & Rollback:** Calibration splits history 70% train / 30% strictly held-out validation, previews before/after 4h/6h/open-loop RMSE and parameter tables, and saves a 1-click rollback snapshot (**Revert Last Calibration** / `hydronic_mpc.revert_calibration`) before applying. If you entered measured manifold rotameter flow rates, uncheck **Fit Hydraulic Loop Weights** so they remain fixed.
 
 ---
@@ -144,8 +144,8 @@ During Shadow Mode, verify the following:
    - Compare each room's physical valve state against `climate.<zone>` and `sensor.<zone>_ufh_power`. When the compressor is heating and a room's valve is physically open, `UFH Power` should be positive; when closed (and `pass_through_weight == 0`), it should be `0 W`.
    - During a domestic hot water (DHW) cycle, `UFH Power` must drop to `0 W` across all zones.
 3. **Observer Prediction Accuracy (`MAE`)**
-   - Watch `sensor.<hub>_observer_rolling_prediction_mae` and the open-loop horizon sensors (`30m`, `1h`, `2h`, `4h`).
-   - After 2–3 days of online adaptation (`u_out_scale`, `solar_mult`), a healthy model typically settles around `~0.1–0.3 °C` at `1h` and `< 0.5 °C` at `4h`.
+   - Watch `sensor.<hub>_observer_rolling_prediction_mae`, the open-loop horizon sensors (`30m`, `1h`, `2h`, `4h`), and each room's diagnostic **Envelope Loss Scale** and **Solar Gain Multiplier** sensors.
+   - After 2–3 days of online adaptation (`u_out_scale`, `solar_mult`), a healthy model typically settles around `~0.1–0.3 °C` at `1h` and `< 0.5 °C` at `4h`. (You can reset online multipliers anytime via `hydronic_mpc.reset_online_adaptation`.)
    - If a sunny room consistently drifts warm in the afternoon, add its windows under **Configure → Manage Windows & Shutters**. If a room with a PC/oven spikes, add an entry under **Configure → Manage Internal Heat Gains**.
 4. **Disturbance Bias Sanity (`sensor.<zone>_disturbance_bias`)**
    - Under normal, quiet conditions, each room's disturbance bias should generally hover within roughly **±150 W**—**unless** an unaccounted heat gain or loss is genuinely expected (such as people/guests in the room, cooking/oven, a fireplace, or an open window).

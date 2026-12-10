@@ -63,6 +63,8 @@ Hydronic Coupled MPC creates **one central Hub device** and **one Device per con
 | **Internal Gain** | `W` | Total heat from mapped internal gain entities (plus any secondary bleed into this zone). |
 | **Disturbance Bias** | `W` | Unmeasured heat gain/loss tracked by the EKF (e.g., open windows, guests, cooking, unmapped appliances). |
 | **Decision Reason** | string | Short reason code explaining the current valve recommendation (see table below). Attributes include `recommended_valve`, `effective_lower_c`, `effective_upper_c`, `coast_6h_peak_c`, `schedule_phase`, `schedule_source`, `next_schedule_change`. |
+| **Envelope Loss Scale** *(diagnostic)* | factor | Numeric `EntityCategory.DIAGNOSTIC` sensor (`u_out_scale`, Long-Term Statistics enabled) tracking online envelope heat-loss adaptation (`[0.65, 1.45]`). Attributes: `base_u_out_wk`, `effective_u_out_wk`, `bounds`, `adaptation_status`, `d_bias_baseline_w`. |
+| **Solar Gain Multiplier** *(diagnostic)* | factor | Numeric `EntityCategory.DIAGNOSTIC` sensor (`solar_mult`, Long-Term Statistics enabled) tracking online clear-sky solar gain adaptation (`[0.55, 1.45]`). Attributes: `bounds`, `adaptation_status`, `d_bias_baseline_w`, `solar_gain_w`. |
 
 ---
 

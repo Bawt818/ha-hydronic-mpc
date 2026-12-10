@@ -115,7 +115,10 @@ Hydronic Coupled MPC combines two complementary layers of model learning:
    - Applying calibration resets the live EKF's `u_out_scale` to `1.0` (for non-frozen zones), seeds `solar_mult`, and stores a 1-click rollback snapshot (`hydronic_mpc.revert_calibration`).
 
 2. **Continuous Online EKF Adaptation (`u_out_scale`, `solar_mult`):**
-   - Between calibrations, the 3N EKF continuously tracks unmeasured disturbances (`d_bias`) and gently shifts steady quiet-period envelope errors into `u_out_scale` and clear-day solar errors into `solar_mult`.
+   - Between calibrations, the 3N EKF continuously tracks unmeasured disturbances (`d_bias`) and gently shifts steady quiet-period envelope errors into `u_out_scale` (`[0.65, 1.45]`, `100 h` night / `200 h` low-sun day time constant, `20 W` deadband) and clear-sky solar errors into `solar_mult` (`[0.55, 1.45]`, `40 h` time constant, `25 W` deadband).
+   - Both multipliers freeze while the compressor is active, for a **45-minute post-compressor cooldown**, and for a **45-minute cooldown after `> 100 W` internal-gain jumps**.
+   - `solar_mult` only adapts under clear/bright skies (`cloud_coverage_pct <= 45%` and transmittance `>= 0.65`, or live pyranometer confirmation), solar elevation `>= 10°`, raw unscaled solar gain `>= 200 W`, and `<= 35%` shutter attenuation, and is driven by excess `d_bias` above a 6-hour low-solar baseline EWMA (`d_bias_base`) so overcast/winter noise or steady envelope errors do not drag solar gain down.
+   - Monitor per-zone trends in Home Assistant History/Statistics via the numeric diagnostic sensors `sensor.<zone>_envelope_loss_scale` and `sensor.<zone>_solar_gain_multiplier` (including `adaptation_status`). To reset drifted multipliers back to `1.0` without re-running full calibration, call **`hydronic_mpc.reset_online_adaptation`** (optionally targeting specific `zone_ids` or only one multiplier).
 
 ---
 
@@ -139,7 +142,7 @@ Hydronic Coupled MPC combines two complementary layers of model learning:
 - When hourly forecasts are temporarily unavailable, the controller falls back safely to current outdoor temperature/conditions rather than crashing.
 
 ### Observer `rolling_mae` or `mae_4h` stays high (`> 0.6 °C`)
-- Check `sensor.<hub>_observer_rolling_prediction_mae` attributes (`u_out_scale`, `solar_mult`) and `sensor.<hub>_open_loop_prediction_mae_4h` (`zone_mae_c`) to isolate which room is drifting.
+- Check `sensor.<hub>_observer_rolling_prediction_mae`, `sensor.<hub>_open_loop_prediction_mae_4h` (`zone_mae_c`), and each room's diagnostic **Envelope Loss Scale** (`u_out_scale`) and **Solar Gain Multiplier** (`solar_mult`) sensors (plus `adaptation_status`) to isolate which room is drifting. If an online multiplier drifted after temporary sensor/weather anomalies, reset it with `hydronic_mpc.reset_online_adaptation`.
 - Common causes:
   - Missing large south/west windows (add them under **Manage Windows & Shutters**).
   - Unmapped high-wattage appliances like an oven, PC, or fireplace (add under **Manage Internal Heat Gains**).
