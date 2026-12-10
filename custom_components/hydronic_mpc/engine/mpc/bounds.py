@@ -463,7 +463,6 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
         row_down_1h: list[bool] = []
         row_mode_eco: list[bool] = []
         look_end = min(n_steps, k + 1 + ctx.steps_6h)
-        max_pv_cov_ahead = max((pv_cov_h[m] for m in range(k + 1, look_end)), default=0.0)
         for i, z in enumerate(config.zones):
             if use_zone_sched:
                 assert zone_schedule_h is not None
@@ -501,8 +500,7 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
             )
             sol_ref_w = max(500.0, z.u_out_wk * 45.0)
             sol_forgive = max_sol_ahead / sol_ref_w
-            pv_forgive = clamp((max_pv_cov_ahead - 0.50) / 0.50, 0.0, 1.0)
-            forgive_frac = clamp(max(sol_forgive, pv_forgive), 0.0, 1.0)
+            forgive_frac = clamp(sol_forgive, 0.0, 1.0)
             forgive = tuning.solar_morning_forgiveness_c * forgive_frac
 
             if use_zone_sched:

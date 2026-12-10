@@ -136,7 +136,8 @@ class CoupledThermalObserver:
                 sum_g[ia] += c.conductance_wk
                 sum_g[ib] += c.conductance_wk
 
-        decay = math.exp(-step_s / 10800.0)
+        decay_pos = math.exp(-step_s / 10800.0)
+        decay_neg = math.exp(-step_s / 43200.0)
         for i, z in enumerate(self.config.zones):
             ca = z.c_air_mj_k * 1e6
             cs = z.c_slab_mj_k * 1e6
@@ -152,7 +153,7 @@ class CoupledThermalObserver:
             F[n + i][n + i] -= step_s * z.g_sa_wk / cs
 
             # dd_bias_i / d(d_bias_i)
-            F[2 * n + i][2 * n + i] = decay
+            F[2 * n + i][2 * n + i] = decay_neg if self.d_bias[i] < 0.0 else decay_pos
 
         return F
 

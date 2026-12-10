@@ -982,3 +982,86 @@ def test_classify_zone_reasons_never_reports_coast_down_or_day_deferral_below_fl
     )
     assert reasons_day["living"] == "day_deferral"
     assert reasons_day["office"] == "deferred"
+
+
+def test_negative_d_bias_decays_slower_than_positive():
+    """Negative d_bias decays with 12h tau while positive d_bias uses 3h tau."""
+    import math
+    from engine.thermal import prepare_thermal_step_params, step_thermal_model_prepared
+
+    config, obs = _make_two_zone_system()
+    dt_s = 3600.0
+    params = prepare_thermal_step_params(config, dt_s)
+    _, _, db_out = step_thermal_model_prepared(
+        params,
+        [21.0, 21.0],
+        [21.0, 21.0],
+        [-200.0, 200.0],
+        [0.0, 0.0],
+        [0.0, 0.0],
+        [0.0, 0.0],
+        0.0,
+    )
+    assert abs(db_out[0] - (-200.0 * math.exp(-dt_s / 43200.0))) < 1e-6
+    assert abs(db_out[1] - (200.0 * math.exp(-dt_s / 10800.0))) < 1e-6
+
+    obs.d_bias = [-150.0, 150.0]
+    F = obs._build_jacobian(300.0)
+    assert abs(F[4][4] - math.exp(-300.0 / 43200.0)) < 1e-9
+    assert abs(F[5][5] - math.exp(-300.0 / 10800.0)) < 1e-9
+
+
+def test_pv_forecast_does_not_trigger_morning_floor_forgiveness():
+    """PV surplus forecast alone must not drop Eco floor or undo cold-weather setback."""
+    ts = datetime(2026, 12, 9, 6, 30, tzinfo=timezone.utc)  # 07:30 CET
+    config, obs = _make_two_zone_system()
+    config.zones[0].target_heat_c = 22.6
+    config.zones[0].eco_heat_c = 22.2
+    config.zones[0].night_setback_c = 0.4
+    sched = [
+        [
+            ZoneScheduleStep(mode="eco", target_c=22.2, hrs_to_step_up=8.5, next_up_target_c=22.6),
+            ZoneScheduleStep(mode="eco", target_c=21.7, hrs_to_step_up=8.5, next_up_target_c=22.3),
+        ]
+        for _ in range(16)
+    ]
+    tel = _make_telemetry(ts, outdoor_temp=0.0, living_temp=22.1, office_temp=21.7)
+    ctx_no_pv = _make_ctx(
+        config,
+        obs,
+        tel,
+        t_out_val=0.0,
+        schedule_enabled=True,
+        zone_schedule_h=sched,
+        pv_surplus=[0.0] * 16,
+        adaptive_cold_setback=True,
+    )
+    ctx_with_pv = _make_ctx(
+        config,
+        obs,
+        tel,
+        t_out_val=0.0,
+        schedule_enabled=True,
+        zone_schedule_h=sched,
+        pv_surplus=[0.0, 0.0, 0.0, 0.0, 2500.0, 2500.0, 2500.0, 2500.0] + [0.0] * 8,
+        adaptive_cold_setback=True,
+    )
+    b_no_pv = build_comfort_bounds(ctx_no_pv)
+    b_with_pv = build_comfort_bounds(ctx_with_pv)
+    assert abs(b_with_pv.low_h[0][0] - b_no_pv.low_h[0][0]) < 1e-9
+    assert abs(b_with_pv.eff_setback_h[0][0] - b_no_pv.eff_setback_h[0][0]) < 1e-9
+
+    # Window solar gain ahead still triggers forgiveness
+    ctx_sun = _make_ctx(
+        config,
+        obs,
+        tel,
+        t_out_val=0.0,
+        q_sol_val=1500.0,
+        schedule_enabled=True,
+        zone_schedule_h=sched,
+        pv_surplus=[0.0] * 16,
+        adaptive_cold_setback=True,
+    )
+    b_sun = build_comfort_bounds(ctx_sun)
+    assert b_sun.low_h[0][0] < b_no_pv.low_h[0][0] - 0.15

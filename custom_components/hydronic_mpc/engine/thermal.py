@@ -17,6 +17,7 @@ class ThermalStepParams:
     n: int
     n_sub: int
     decay: float
+    decay_neg: float
     dt_over_c_slab: tuple[float, ...]
     dt_over_c_air: tuple[float, ...]
     g_sa: tuple[float, ...]
@@ -39,6 +40,7 @@ def prepare_thermal_step_params(
     dt_s: float,
     u_out_scales: list[float] | None = None,
     tau_d_s: float = 10800.0,
+    tau_d_neg_s: float = 43200.0,
 ) -> ThermalStepParams:
     """Precompute step-invariant thermal arrays and coupling edges for a given dt_s."""
     n = len(config.zones)
@@ -47,6 +49,7 @@ def prepare_thermal_step_params(
             n=n,
             n_sub=0,
             decay=1.0,
+            decay_neg=1.0,
             dt_over_c_slab=(),
             dt_over_c_air=(),
             g_sa=(),
@@ -58,6 +61,7 @@ def prepare_thermal_step_params(
     n_sub = max(1, int(math.ceil(dt_s / 300.0)))
     sub_dt = dt_s / n_sub
     decay = math.exp(-sub_dt / tau_d_s)
+    decay_neg = math.exp(-sub_dt / tau_d_neg_s)
 
     z_idx = config.zone_index()
     edge_pairs: list[tuple[int, int, float]] = []
@@ -71,6 +75,7 @@ def prepare_thermal_step_params(
         n=n,
         n_sub=n_sub,
         decay=decay,
+        decay_neg=decay_neg,
         dt_over_c_slab=tuple(sub_dt / (z.c_slab_mj_k * 1e6) for z in config.zones),
         dt_over_c_air=tuple(sub_dt / (z.c_air_mj_k * 1e6) for z in config.zones),
         g_sa=tuple(z.g_sa_wk for z in config.zones),
@@ -277,6 +282,7 @@ def step_thermal_model_prepared(
     base_gain = params.base_gain
     edge_pairs = params.edge_pairs
     decay = params.decay
+    decay_neg = params.decay_neg
     has_edges = bool(edge_pairs)
 
     q_slab_in = [q_ufh[i] + SOLAR_SLAB_FRACTION * q_sol[i] for i in range(n)]
@@ -300,7 +306,7 @@ def step_thermal_model_prepared(
                 ta_i = ta_cur + dt_c_air[i] * (
                     q_sa_i - u_out[i] * (ta_cur - t_out) + q_cpl[i] + q_air_const[i] + db[i]
                 )
-                db_i = db[i] * decay
+                db_i = db[i] * (decay_neg if db[i] < 0.0 else decay)
 
                 if ts_i < 5.0:
                     ts_i = 5.0
@@ -332,7 +338,7 @@ def step_thermal_model_prepared(
                 ta_i = ta_cur + dt_c_air[i] * (
                     q_sa_i - u_out[i] * (ta_cur - t_out) + q_air_const[i] + db[i]
                 )
-                db_i = db[i] * decay
+                db_i = db[i] * (decay_neg if db[i] < 0.0 else decay)
 
                 if ts_i < 5.0:
                     ts_i = 5.0
@@ -370,13 +376,14 @@ def step_thermal_model(
     t_out: float,
     u_out_scales: list[float] | None = None,
     tau_d_s: float = 10800.0,
+    tau_d_neg_s: float = 43200.0,
     *,
     params: ThermalStepParams | None = None,
 ) -> tuple[list[float], list[float], list[float]]:
     """Advance coupled 2-node thermal network by dt_s seconds using sub-stepped Euler."""
     if params is None:
         params = prepare_thermal_step_params(
-            config, dt_s, u_out_scales=u_out_scales, tau_d_s=tau_d_s
+            config, dt_s, u_out_scales=u_out_scales, tau_d_s=tau_d_s, tau_d_neg_s=tau_d_neg_s
         )
     return step_thermal_model_prepared(
         params, t_air, t_slab, d_bias, q_ufh, q_sol, q_int, t_out

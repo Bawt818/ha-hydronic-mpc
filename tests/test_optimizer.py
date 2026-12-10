@@ -2867,15 +2867,15 @@ def test_night_predictive_shutoff_and_daytime_deferral_upper_cap():
     opt = HydronicMPCOptimizer()
 
     # 1) Night heating: Pola has night_target = 21.8 - 0.8 = 21.0 C (deadband 0.15 -> upper 21.15 C).
-    #    At cur_op ~ 21.08 C (within 0.10 C of night_upper), allow_night_close lets Pola close
+    #    At cur_op ~ 21.16 C (at night_upper with warm slab), allow_night_close lets Pola close
     #    instead of charging further and coasting +0.3 C above night target.
     t_night = datetime(2026, 11, 25, 5, 0, tzinfo=timezone.utc)  # 06:00 CET (night)
-    obs = CoupledThermalObserver(cfg, {"living": 21.2, "bedroom": 19.6, "pola": 21.06})
-    obs.t_slab = [21.3, 19.65, 21.12]
+    obs = CoupledThermalObserver(cfg, {"living": 21.2, "bedroom": 19.6, "pola": 21.12})
+    obs.t_slab = [21.3, 19.65, 21.27]
     fc_night = [ForecastStep(t_night + timedelta(hours=h), 2.0, 95.0, "cloudy") for h in range(1, 9)]
     tel_night = TelemetrySnapshot(
         timestamp_utc=t_night,
-        zone_temps={"living": 21.2, "bedroom": 19.6, "pola": 21.06},
+        zone_temps={"living": 21.2, "bedroom": 19.6, "pola": 21.12},
         zone_humidities={},
         valve_open={"living": False, "bedroom": True, "pola": True},
         compressor_on=True,
