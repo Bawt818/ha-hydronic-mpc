@@ -13,6 +13,7 @@ from .models import (
     UncontrolledZoneConfig,
     ZoneConfig,
 )
+from .observer import SOLAR_MULT_MAX, SOLAR_MULT_MIN
 from .thermal import SOLAR_SLAB_FRACTION
 
 _AIR_SOLAR_FRACTION = 1.0 - SOLAR_SLAB_FRACTION
@@ -519,8 +520,17 @@ def _build_model_spec(
             if ms is not None and ms < 25.0:
                 active_s = False
             sol_reg = 0.20 if (ms is not None and ms < 60.0) else 1e-3
-            s0 = max(0.45, min(1.60, orig_sm))
-            sol_idx.append(add_log(s0, 0.45, 1.60, sol_reg, active=active_s, orig_val=orig_sm))
+            s0 = max(SOLAR_MULT_MIN, min(SOLAR_MULT_MAX, orig_sm))
+            sol_idx.append(
+                add_log(
+                    s0,
+                    SOLAR_MULT_MIN,
+                    SOLAR_MULT_MAX,
+                    sol_reg,
+                    active=active_s,
+                    orig_val=orig_sm,
+                )
+            )
         else:
             orig_area = float(z.fallback_solar_area_m2)
             if ms is not None and ms < 25.0:

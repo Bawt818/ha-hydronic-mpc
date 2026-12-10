@@ -19,7 +19,13 @@ from engine.models import (  # noqa: E402
     WindowConfig,
     ZoneConfig,
 )
-from engine.observer import CoupledThermalObserver  # noqa: E402
+from engine.observer import (  # noqa: E402
+    CoupledThermalObserver,
+    SOLAR_MULT_MAX,
+    SOLAR_MULT_MIN,
+    U_OUT_SCALE_MAX,
+    U_OUT_SCALE_MIN,
+)
 from engine.thermal import compute_ufh_power_w, step_thermal_model  # noqa: E402
 
 
@@ -368,11 +374,11 @@ def test_solar_mult_adapts_from_dbias_and_ignores_appliance_bursts():
     db_true = [0.0, 0.0]
     obs = CoupledThermalObserver(cfg, {"living": 22.0, "bedroom": 21.0})
     obs.t_slab = [22.0, 21.0]
-    t0 = datetime(2026, 11, 26, 9, 0, tzinfo=timezone.utc)
+    t0 = datetime(2026, 4, 15, 8, 0, tzinfo=timezone.utc)
     q_int_zero = {"living": 0.0, "bedroom": 0.0}
 
     # Modeled solar (800 W raw) overestimates true solar (520 W); solar_mult adapts downward
-    for k in range(60):
+    for k in range(80):
         ta_true, ts_true, db_true = step_thermal_model(
             true_cfg,
             ta_true,
@@ -395,6 +401,8 @@ def test_solar_mult_adapts_from_dbias_and_ignores_appliance_bursts():
             flow_in_temp=22.0,
             flow_out_temp=22.0,
             outdoor_temp=16.0,
+            cloud_coverage_pct=0.0,
+            weather_condition="sunny",
         )
         obs.predict_and_update(
             300.0,
@@ -409,7 +417,7 @@ def test_solar_mult_adapts_from_dbias_and_ignores_appliance_bursts():
     # 1) Compressor active freezes solar_mult
     frozen_s = obs.solar_mult["living"]
     obs._last_comp_on = True
-    t_next = t0 + timedelta(minutes=5 * 60)
+    t_next = t0 + timedelta(minutes=5 * 80)
     tel_comp = TelemetrySnapshot(
         timestamp_utc=t_next,
         zone_temps={"living": ta_true[0], "bedroom": ta_true[1]},
@@ -421,6 +429,8 @@ def test_solar_mult_adapts_from_dbias_and_ignores_appliance_bursts():
         flow_in_temp=31.0,
         flow_out_temp=27.0,
         outdoor_temp=16.0,
+        cloud_coverage_pct=0.0,
+        weather_condition="sunny",
     )
     obs.predict_and_update(
         300.0,
@@ -431,7 +441,9 @@ def test_solar_mult_adapts_from_dbias_and_ignores_appliance_bursts():
     assert obs.solar_mult["living"] == frozen_s
 
     # 2) Appliance burst (>100 W step / >25% of q_sol) and 45-min cooldown freeze solar_mult
+    # (note: post-compressor cooldown also expires at +45 min, matching m_step >= 11)
     obs._last_comp_on = False
+    obs._last_comp_on_ts = -1e9
     for m_step, qi_val in ((1, 600.0), (2, 600.0), (3, 0.0), (6, 0.0), (9, 0.0)):
         tel_q = TelemetrySnapshot(
             timestamp_utc=t_next + timedelta(minutes=5 * m_step),
@@ -444,6 +456,8 @@ def test_solar_mult_adapts_from_dbias_and_ignores_appliance_bursts():
             flow_in_temp=22.0,
             flow_out_temp=22.0,
             outdoor_temp=16.0,
+            cloud_coverage_pct=0.0,
+            weather_condition="sunny",
         )
         obs.predict_and_update(
             300.0,
@@ -477,6 +491,8 @@ def test_solar_mult_adapts_from_dbias_and_ignores_appliance_bursts():
             flow_in_temp=22.0,
             flow_out_temp=22.0,
             outdoor_temp=16.0,
+            cloud_coverage_pct=0.0,
+            weather_condition="sunny",
         )
         obs.predict_and_update(
             300.0,
@@ -797,3 +813,265 @@ def test_zone_triggered_pass_through_weights():
     )
     p_aoz = compute_ufh_power_w(cfg_aoz, [False, False, False], 4000.0)
     assert abs(p_aoz[0] - 1000.0) < 1e-6
+
+
+def test_solar_mult_sky_elevation_shutter_and_raw_solar_gates():
+    cfg = _two_zone_cfg()
+    cfg.windows = [
+        WindowConfig(
+            "w1",
+            "living",
+            "Living S",
+            220,
+            400,
+            180.0,
+            shutter_entity="cover.liv",
+            shutter_attenuation=0.88,
+        ),
+    ]
+
+    def _run_case(
+        ts_utc: datetime,
+        cloud_pct: float | None,
+        cond: str | None,
+        q_sol_raw_w: float,
+        shutter_closure: float = 0.0,
+        solar_override_wm2: float | None = None,
+        init_solar_mult: float = 1.0,
+    ) -> CoupledThermalObserver:
+        obs = CoupledThermalObserver(cfg, {"living": 22.0, "bedroom": 21.0})
+        obs.solar_mult["living"] = init_solar_mult
+        obs.d_bias = [-200.0, 0.0]
+        obs.t_slab = [22.0, 21.0]
+        tel = TelemetrySnapshot(
+            timestamp_utc=ts_utc,
+            zone_temps={"living": 22.0, "bedroom": 21.0},
+            zone_humidities={},
+            valve_open={"living": False, "bedroom": False},
+            compressor_on=False,
+            hp_status="no_request",
+            hp_heat_output_w=0.0,
+            flow_in_temp=22.0,
+            flow_out_temp=22.0,
+            outdoor_temp=16.0,
+            shutter_closures={"cover.liv": shutter_closure},
+            cloud_coverage_pct=cloud_pct,
+            weather_condition=cond,
+            solar_override_wm2=solar_override_wm2,
+        )
+        q_sol_scaled = q_sol_raw_w * obs.solar_mult["living"]
+        obs.predict_and_update(
+            300.0, tel, {"living": q_sol_scaled, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0}
+        )
+        return obs
+
+    midday = datetime(2026, 4, 15, 10, 30, tzinfo=timezone.utc)
+    low_sun = datetime(2026, 12, 10, 14, 15, tzinfo=timezone.utc)  # elevation < 10 deg in Poland
+
+    # 1) Cloudy sky blocks solar_mult adaptation
+    obs_cloudy = _run_case(midday, 80.0, "cloudy", 500.0)
+    assert obs_cloudy.solar_mult["living"] == 1.0
+    assert obs_cloudy.solar_adapt_status["living"] == "cloudy_sky"
+
+    # 2) Unknown sky blocks solar_mult adaptation
+    obs_unknown = _run_case(midday, None, None, 500.0)
+    assert obs_unknown.solar_mult["living"] == 1.0
+    assert obs_unknown.solar_adapt_status["living"] == "unknown_sky"
+
+    # 3) Low sun elevation (< 10 deg) blocks solar_mult adaptation
+    obs_low_el = _run_case(low_sun, 0.0, "sunny", 500.0)
+    assert obs_low_el.solar_mult["living"] == 1.0
+    assert obs_low_el.solar_adapt_status["living"] == "low_elevation"
+
+    # 4) Shutters mostly closed (> 35% blocked) freeze solar_mult
+    obs_shutter = _run_case(midday, 0.0, "sunny", 500.0, shutter_closure=0.8)
+    assert obs_shutter.solar_mult["living"] == 1.0
+    assert obs_shutter.solar_adapt_status["living"] == "shutters_closed"
+
+    # 5) Low raw solar (< 200 W) blocks solar_mult
+    obs_low_raw = _run_case(midday, 0.0, "sunny", 160.0)
+    assert obs_low_raw.solar_mult["living"] == 1.0
+    assert obs_low_raw.solar_adapt_status["living"] == "low_solar"
+
+    # 6) Gating on q_sol_raw (not scaled q_sol) prevents downward ratchet when solar_mult is low
+    obs_ratchet = _run_case(midday, 0.0, "sunny", 250.0, init_solar_mult=0.60)
+    # scaled is 150 W (< 200 W), but raw is 250 W (>= 200 W) -> adapts!
+    assert obs_ratchet.solar_mult["living"] < 0.60
+    assert obs_ratchet.solar_adapt_status["living"] == "adapting"
+
+    # 7) Pyranometer override: low measured irradiance blocks, high measured irradiance allows
+    obs_pyr_low = _run_case(midday, 0.0, "sunny", 500.0, solar_override_wm2=120.0)
+    assert obs_pyr_low.solar_mult["living"] == 1.0
+    assert obs_pyr_low.solar_adapt_status["living"] == "cloudy_sky"
+
+    obs_pyr_high = _run_case(midday, 90.0, "cloudy", 500.0, solar_override_wm2=620.0)
+    assert obs_pyr_high.solar_mult["living"] < 1.0
+    assert obs_pyr_high.solar_adapt_status["living"] == "adapting"
+
+
+def test_solar_mult_subtracts_low_solar_dbias_baseline():
+    cfg = _two_zone_cfg()
+    obs = CoupledThermalObserver(cfg, {"living": 21.0, "bedroom": 20.0})
+    obs.t_slab = [21.0, 20.0]
+
+    # Simulate steady -120 W envelope bias over night/low-solar ticks -> trains d_bias_base negative
+    t_night = datetime(2026, 4, 15, 0, 0, tzinfo=timezone.utc)
+    for k in range(60):
+        obs.d_bias[0] = -120.0
+        tel_n = TelemetrySnapshot(
+            timestamp_utc=t_night + timedelta(minutes=5 * k),
+            zone_temps={"living": 21.0, "bedroom": 20.0},
+            zone_humidities={},
+            valve_open={"living": False, "bedroom": False},
+            compressor_on=False,
+            hp_status="no_request",
+            hp_heat_output_w=0.0,
+            flow_in_temp=21.0,
+            flow_out_temp=21.0,
+            outdoor_temp=20.0,  # delta_t <= 6.0 keeps u_out_scale fixed while d_bias_base learns
+        )
+        obs.predict_and_update(
+            300.0, tel_n, {"living": 0.0, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0}
+        )
+    assert obs.d_bias_base["living"] < -50.0
+
+    # At clear midday, if d_bias equals the pre-existing baseline (-120 W), solar_mult stays near 1.0
+    obs.d_bias[0] = obs.d_bias_base["living"]
+    tel_day = TelemetrySnapshot(
+        timestamp_utc=datetime(2026, 4, 15, 10, 30, tzinfo=timezone.utc),
+        zone_temps={"living": 21.0, "bedroom": 20.0},
+        zone_humidities={},
+        valve_open={"living": False, "bedroom": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=21.0,
+        flow_out_temp=21.0,
+        outdoor_temp=18.0,
+        cloud_coverage_pct=0.0,
+        weather_condition="sunny",
+    )
+    obs.predict_and_update(
+        300.0, tel_day, {"living": 400.0, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0}
+    )
+    assert obs.solar_mult["living"] == 1.0
+    assert obs.solar_adapt_status["living"] == "deadband"
+
+
+def test_post_compressor_cooldown_and_deadband_and_bounds():
+    cfg = _two_zone_cfg()
+    obs = CoupledThermalObserver(cfg, {"living": 21.0, "bedroom": 20.0})
+    obs.t_slab = [21.0, 20.0]
+    t0 = datetime(2026, 4, 15, 10, 0, tzinfo=timezone.utc)
+
+    # 1) Compressor runs, then stops: 45-min cooldown freezes both u_out_scale and solar_mult
+    tel_on = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.0, "bedroom": 20.0},
+        zone_humidities={},
+        valve_open={"living": True, "bedroom": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=5000.0,
+        flow_in_temp=30.0,
+        flow_out_temp=26.0,
+        outdoor_temp=2.0,
+        cloud_coverage_pct=0.0,
+        weather_condition="sunny",
+    )
+    obs.predict_and_update(300.0, tel_on, {"living": 0.0, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0})
+
+    for mins in (5, 20, 40):
+        obs.d_bias[0] = -300.0
+        tel_cool = TelemetrySnapshot(
+            timestamp_utc=t0 + timedelta(minutes=mins),
+            zone_temps={"living": 21.0, "bedroom": 20.0},
+            zone_humidities={},
+            valve_open={"living": False, "bedroom": False},
+            compressor_on=False,
+            hp_status="no_request",
+            hp_heat_output_w=0.0,
+            flow_in_temp=22.0,
+            flow_out_temp=22.0,
+            outdoor_temp=2.0,
+            cloud_coverage_pct=0.0,
+            weather_condition="sunny",
+        )
+        obs.predict_and_update(
+            300.0, tel_cool, {"living": 400.0, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0}
+        )
+        assert obs.u_out_scale["living"] == 1.0
+        assert obs.solar_mult["living"] == 1.0
+        expected_status = "compressor_active" if mins == 5 else "compressor_cooldown"
+        assert obs.u_out_adapt_status["living"] == expected_status
+        assert obs.solar_adapt_status["living"] == expected_status
+
+    # After 45 min cooldown expires, adaptation resumes
+    obs.d_bias[0] = -300.0
+    tel_ready = TelemetrySnapshot(
+        timestamp_utc=t0 + timedelta(minutes=50),
+        zone_temps={"living": 21.0, "bedroom": 20.0},
+        zone_humidities={},
+        valve_open={"living": False, "bedroom": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=22.0,
+        flow_out_temp=22.0,
+        outdoor_temp=2.0,
+        cloud_coverage_pct=0.0,
+        weather_condition="sunny",
+    )
+    obs.predict_and_update(
+        300.0, tel_ready, {"living": 0.0, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0}
+    )
+    assert obs.u_out_scale["living"] > 1.0
+    assert obs.u_out_adapt_status["living"] == "adapting"
+
+    # 2) Deadband prevents tiny d_bias (< 20 W) from drifting u_out_scale
+    obs_db = CoupledThermalObserver(cfg, {"living": 21.0, "bedroom": 20.0})
+    obs_db.t_slab = [21.0, 20.0]
+    obs_db.d_bias = [-5.0, 0.0]
+    obs_db.predict_and_update(
+        300.0,
+        TelemetrySnapshot(
+            timestamp_utc=t0 + timedelta(minutes=55),
+            zone_temps={"living": 21.0, "bedroom": 20.0},
+            zone_humidities={},
+            valve_open={"living": False, "bedroom": False},
+            compressor_on=False,
+            hp_status="no_request",
+            hp_heat_output_w=0.0,
+            flow_in_temp=21.0,
+            flow_out_temp=21.0,
+            outdoor_temp=14.0,  # delta_t = 7.0 > 6.0, minimal cooling keeps |d_bias| < 20 W
+        ),
+        {"living": 0.0, "bedroom": 0.0},
+        {"living": 0.0, "bedroom": 0.0},
+    )
+    assert obs_db.u_out_scale["living"] == 1.0
+    assert obs_db.u_out_adapt_status["living"] == "deadband"
+
+    # 3) Bounds clamping on from_dict and serialization round-trip of d_bias_base & last_comp_on_ts
+    dumped = obs.to_dict()
+    dumped["u_out_scale"]["living"] = 2.0
+    dumped["solar_mult"]["living"] = 0.2
+    restored = CoupledThermalObserver.from_dict(cfg, dumped)
+    assert restored.u_out_scale["living"] == U_OUT_SCALE_MAX
+    assert restored.solar_mult["living"] == SOLAR_MULT_MIN
+    assert restored.d_bias_base == obs.d_bias_base
+    assert restored._last_comp_on_ts == obs._last_comp_on_ts
+
+    # 4) reset_online_adaptation resets selected parameters & zones cleanly
+    restored.u_out_scale["bedroom"] = 1.2
+    restored.solar_mult["bedroom"] = 0.8
+    summary = restored.reset_online_adaptation(
+        reset_u_out=True, reset_solar=False, zone_ids=["living"]
+    )
+    assert summary["zones"] == ["living"]
+    assert restored.u_out_scale["living"] == 1.0
+    assert restored.solar_mult["living"] == SOLAR_MULT_MIN
+    assert restored.u_out_scale["bedroom"] == 1.2
+    assert U_OUT_SCALE_MIN < 1.0 < U_OUT_SCALE_MAX
+    assert SOLAR_MULT_MIN < 1.0 < SOLAR_MULT_MAX
+

@@ -1,6 +1,7 @@
 """Extended Kalman Filter (3N-state) thermal observer with bounded parameter adaptation."""
 from __future__ import annotations
 
+import logging
 import math
 from collections import deque
 from typing import Any
@@ -13,7 +14,29 @@ from .comfort import (
 )
 from .linalg import eye, mat_add, mat_inv, mat_mul, mat_sub, transpose, zeros
 from .models import SystemConfig, TelemetrySnapshot, ZoneEstimate
+from .solar import clear_sky_irradiance, cloud_transmittance, solar_position
 from .thermal import compute_ufh_power_w, step_thermal_model
+
+_LOGGER = logging.getLogger(__name__)
+
+U_OUT_SCALE_MIN = 0.65
+U_OUT_SCALE_MAX = 1.45
+SOLAR_MULT_MIN = 0.55
+SOLAR_MULT_MAX = 1.45
+
+ADAPT_COMP_COOLDOWN_S = 2700.0
+ADAPT_Q_INT_COOLDOWN_S = 2700.0
+ADAPT_U_OUT_TAU_NIGHT_S = 360000.0
+ADAPT_U_OUT_TAU_DAY_S = 720000.0
+ADAPT_U_OUT_DEADBAND_W = 20.0
+ADAPT_SOLAR_TAU_S = 144000.0
+ADAPT_SOLAR_MIN_RAW_W = 200.0
+ADAPT_SOLAR_MIN_ELEVATION_DEG = 10.0
+ADAPT_SOLAR_MIN_TRANS = 0.65
+ADAPT_SOLAR_MAX_CLOUD_PCT = 45.0
+ADAPT_SOLAR_DEADBAND_W = 25.0
+ADAPT_SOLAR_MAX_SHUTTER_ATTEN = 0.35
+ADAPT_DBIAS_BASE_TAU_S = 21600.0
 
 HORIZON_TARGETS: dict[str, float] = {
     "30m": 1800.0,
@@ -57,9 +80,13 @@ class CoupledThermalObserver:
         }
         self._ol_history: deque[dict[str, Any]] = deque(maxlen=1000)
         self._last_comp_on: bool = False
+        self._last_comp_on_ts: float = -1e9
         self._last_seen_temp_ts: dict[str, float] = {}
         self._last_q_int: dict[str, float] = {}
         self._last_q_int_burst_ts: dict[str, float] = {}
+        self.d_bias_base: dict[str, float] = {z.id: 0.0 for z in config.zones}
+        self.u_out_adapt_status: dict[str, str] = {z.id: "idle" for z in config.zones}
+        self.solar_adapt_status: dict[str, str] = {z.id: "idle" for z in config.zones}
         self._initialized_from_sensors: bool = bool(initial_temps)
         self.t_out_slow: float | None = None
 
@@ -80,12 +107,20 @@ class CoupledThermalObserver:
         old_db = self.d_bias[:]
         old_u_scale = dict(self.u_out_scale)
         old_sol_mult = dict(self.solar_mult)
+        old_db_base = dict(self.d_bias_base)
+        old_u_status = dict(self.u_out_adapt_status)
+        old_sol_status = dict(self.solar_adapt_status)
 
         self.config = config
         self.n = len(config.zones)
         self.t_air = []
         self.t_slab = []
         self.d_bias = []
+        self.u_out_scale = {}
+        self.solar_mult = {}
+        self.d_bias_base = {}
+        self.u_out_adapt_status = {}
+        self.solar_adapt_status = {}
         for z in config.zones:
             if z.id in old_idx:
                 oi = old_idx[z.id]
@@ -98,6 +133,9 @@ class CoupledThermalObserver:
                 self.d_bias.append(0.0)
             self.u_out_scale[z.id] = old_u_scale.get(z.id, 1.0)
             self.solar_mult[z.id] = old_sol_mult.get(z.id, 1.0)
+            self.d_bias_base[z.id] = old_db_base.get(z.id, 0.0)
+            self.u_out_adapt_status[z.id] = old_u_status.get(z.id, "idle")
+            self.solar_adapt_status[z.id] = old_sol_status.get(z.id, "idle")
 
         if len(self.P) != 3 * self.n:
             self.P = self._initial_cov()
@@ -309,7 +347,7 @@ class CoupledThermalObserver:
                 for i in range(n)
             ]
 
-        # 4. Slow bounded parameter adaptation (only when steady & sensor valid)
+        # 4. Slow bounded parameter adaptation (only when steady, post-cycle settled, & valid)
         for i, z in enumerate(self.config.zones):
             prev_qi = self._last_q_int.get(z.id)
             if prev_qi is not None and abs(q_int_list[i] - prev_qi) > 100.0:
@@ -318,55 +356,146 @@ class CoupledThermalObserver:
 
         comp_stable = telemetry.compressor_on == self._last_comp_on
         self._last_comp_on = telemetry.compressor_on
-        if comp_stable and m > 0 and dt_s >= 60.0:
+        if telemetry.compressor_on:
+            self._last_comp_on_ts = now_ts
+
+        if telemetry.compressor_on or not comp_stable:
+            global_reason: str | None = "compressor_active"
+        elif (now_ts - self._last_comp_on_ts) < ADAPT_COMP_COOLDOWN_S:
+            global_reason = "compressor_cooldown"
+        elif dt_s < 60.0:
+            global_reason = "short_step"
+        else:
+            global_reason = None
+
+        if global_reason is not None or m == 0:
+            skip_status = global_reason or "sensor_unhealthy"
+            for z in self.config.zones:
+                self.u_out_adapt_status[z.id] = skip_status
+                self.solar_adapt_status[z.id] = skip_status
+        else:
             innov_map = {meas_indices[row]: y_vec[row] for row in range(m)}
+            sky_ok, sky_reason = self._check_solar_sky_gate(telemetry)
+            step_s = min(dt_s, 900.0)
+            alpha_base = 1.0 - math.exp(-step_s / ADAPT_DBIAS_BASE_TAU_S)
+
             for i, z in enumerate(self.config.zones):
                 if i not in innov_map:
+                    self.u_out_adapt_status[z.id] = "sensor_unhealthy"
+                    self.solar_adapt_status[z.id] = "sensor_unhealthy"
                     continue
                 err = innov_map[i]
                 if abs(err) > 1.0:
+                    self.u_out_adapt_status[z.id] = "innovation_too_large"
+                    self.solar_adapt_status[z.id] = "innovation_too_large"
                     continue
-                q_int_quiet = (now_ts - self._last_q_int_burst_ts.get(z.id, -1e9)) >= 2700.0
+
+                q_int_quiet = (
+                    now_ts - self._last_q_int_burst_ts.get(z.id, -1e9)
+                ) >= ADAPT_Q_INT_COOLDOWN_S
                 delta_t = self.t_air[i] - telemetry.outdoor_temp
-                if (
-                    delta_t > 6.0
-                    and q_sol_list[i] < 40.0
-                    and not telemetry.compressor_on
-                    and q_int_quiet
-                ):
-                    # d_bias absorbs steady envelope errors; slowly shift them into u_out_scale
-                    # (faster at night, half rate on cloudy days) while preserving net heat balance.
+
+                # 4a. Low-solar d_bias baseline & u_out_scale adaptation
+                if q_int_quiet and q_sol_list[i] < 40.0:
+                    prev_base = self.d_bias_base.get(z.id, 0.0)
+                    self.d_bias_base[z.id] = prev_base + alpha_base * (
+                        self.d_bias[i] - prev_base
+                    )
+
+                if not q_int_quiet:
+                    self.u_out_adapt_status[z.id] = "q_int_burst"
+                elif q_sol_list[i] >= 40.0:
+                    self.u_out_adapt_status[z.id] = "solar_too_high"
+                elif delta_t <= 6.0:
+                    self.u_out_adapt_status[z.id] = "low_delta_t"
+                elif abs(self.d_bias[i]) <= ADAPT_U_OUT_DEADBAND_W:
+                    self.u_out_adapt_status[z.id] = "deadband"
+                else:
+                    eff_db_u = self.d_bias[i] - math.copysign(
+                        ADAPT_U_OUT_DEADBAND_W, self.d_bias[i]
+                    )
                     cur = self.u_out_scale.get(z.id, 1.0)
                     u_eff = max(1.0, z.u_out_wk)
-                    scale_err = -self.d_bias[i] / (u_eff * delta_t)
-                    tau_u = 360000.0 if q_sol_list[i] < 1.0 else 720000.0
-                    step_frac = min(dt_s, 900.0) / tau_u
-                    new_scale = max(0.55, min(1.75, cur + step_frac * scale_err))
+                    scale_err = -eff_db_u / (u_eff * delta_t)
+                    tau_u = (
+                        ADAPT_U_OUT_TAU_NIGHT_S
+                        if q_sol_list[i] < 1.0
+                        else ADAPT_U_OUT_TAU_DAY_S
+                    )
+                    step_frac = step_s / tau_u
+                    new_scale = max(
+                        U_OUT_SCALE_MIN, min(U_OUT_SCALE_MAX, cur + step_frac * scale_err)
+                    )
                     delta_scale = new_scale - cur
                     if delta_scale != 0.0:
                         self.u_out_scale[z.id] = new_scale
-                        self.d_bias[i] = max(
-                            -1500.0,
-                            min(1500.0, self.d_bias[i] + delta_scale * u_eff * delta_t),
+                        shift_w = delta_scale * u_eff * delta_t
+                        self.d_bias[i] = max(-1500.0, min(1500.0, self.d_bias[i] + shift_w))
+                        self.d_bias_base[z.id] = max(
+                            -1500.0, min(1500.0, self.d_bias_base.get(z.id, 0.0) + shift_w)
                         )
-                if (
-                    q_sol_list[i] >= 150.0
-                    and not telemetry.compressor_on
-                    and q_int_quiet
-                    and q_int_list[i] <= 0.25 * q_sol_list[i]
+                        self.u_out_adapt_status[z.id] = "adapting"
+                        if abs(delta_scale) >= 1e-4:
+                            _LOGGER.debug(
+                                "Zone %s u_out_scale %.4f -> %.4f (d_bias=%.1f W, dT=%.1f C)",
+                                z.id,
+                                cur,
+                                new_scale,
+                                self.d_bias[i],
+                                delta_t,
+                            )
+                    else:
+                        self.u_out_adapt_status[z.id] = "clamped"
+
+                # 4b. Clear-sky solar_mult adaptation (driven by excess d_bias over baseline)
+                cur_s = max(SOLAR_MULT_MIN, self.solar_mult.get(z.id, 1.0))
+                q_sol_raw = q_sol_list[i] / cur_s
+                if not sky_ok:
+                    self.solar_adapt_status[z.id] = sky_reason
+                elif q_sol_raw < ADAPT_SOLAR_MIN_RAW_W:
+                    self.solar_adapt_status[z.id] = "low_solar"
+                elif not q_int_quiet:
+                    self.solar_adapt_status[z.id] = "q_int_burst"
+                elif q_int_list[i] > 0.25 * q_sol_raw:
+                    self.solar_adapt_status[z.id] = "q_int_too_high"
+                elif (
+                    self._zone_shutter_blocked_fraction(z.id, telemetry.shutter_closures)
+                    > ADAPT_SOLAR_MAX_SHUTTER_ATTEN
                 ):
-                    cur_s = max(0.45, self.solar_mult.get(z.id, 1.0))
-                    q_sol_raw = q_sol_list[i] / cur_s
-                    scale_err_s = self.d_bias[i] / q_sol_raw
-                    step_frac_s = min(dt_s, 900.0) / 72000.0
-                    new_s = max(0.45, min(1.60, cur_s + step_frac_s * scale_err_s))
-                    delta_s = new_s - cur_s
-                    if delta_s != 0.0:
-                        self.solar_mult[z.id] = new_s
-                        self.d_bias[i] = max(
-                            -1500.0,
-                            min(1500.0, self.d_bias[i] - delta_s * q_sol_raw),
+                    self.solar_adapt_status[z.id] = "shutters_closed"
+                else:
+                    d_bias_solar = self.d_bias[i] - self.d_bias_base.get(z.id, 0.0)
+                    if abs(d_bias_solar) <= ADAPT_SOLAR_DEADBAND_W:
+                        self.solar_adapt_status[z.id] = "deadband"
+                    else:
+                        eff_db_s = d_bias_solar - math.copysign(
+                            ADAPT_SOLAR_DEADBAND_W, d_bias_solar
                         )
+                        scale_err_s = eff_db_s / q_sol_raw
+                        step_frac_s = step_s / ADAPT_SOLAR_TAU_S
+                        new_s = max(
+                            SOLAR_MULT_MIN,
+                            min(SOLAR_MULT_MAX, cur_s + step_frac_s * scale_err_s),
+                        )
+                        delta_s = new_s - cur_s
+                        if delta_s != 0.0:
+                            self.solar_mult[z.id] = new_s
+                            self.d_bias[i] = max(
+                                -1500.0,
+                                min(1500.0, self.d_bias[i] - delta_s * q_sol_raw),
+                            )
+                            self.solar_adapt_status[z.id] = "adapting"
+                            if abs(delta_s) >= 1e-4:
+                                _LOGGER.debug(
+                                    "Zone %s solar_mult %.4f -> %.4f (d_bias_sol=%.1f W, q_sol_raw=%.1f W)",
+                                    z.id,
+                                    cur_s,
+                                    new_s,
+                                    d_bias_solar,
+                                    q_sol_raw,
+                                )
+                        else:
+                            self.solar_adapt_status[z.id] = "clamped"
 
         # 4b. Open-loop multi-horizon prediction validation (30m, 1h, 2h, 4h)
         self._update_open_loop_metrics(
@@ -445,6 +574,111 @@ class CoupledThermalObserver:
                 )
             )
         return estimates
+
+    def _zone_shutter_blocked_fraction(
+        self, zone_id: str, shutter_closures: dict[str, float]
+    ) -> float:
+        """Compute area*SHGC-weighted shutter attenuation across windows in a zone."""
+        total_cap = 0.0
+        blocked_cap = 0.0
+        for win in self.config.windows:
+            if win.zone_id != zone_id:
+                continue
+            cap = max(0.0, win.area_m2 * win.shgc * win.shading_factor)
+            if cap <= 0.0:
+                continue
+            total_cap += cap
+            if win.shutter_entity:
+                closure = max(0.0, min(1.0, shutter_closures.get(win.shutter_entity, 0.0)))
+                blocked_cap += cap * max(0.0, min(1.0, win.shutter_attenuation * closure))
+        if total_cap <= 0.0:
+            return 0.0
+        return blocked_cap / total_cap
+
+    def _check_solar_sky_gate(self, telemetry: TelemetrySnapshot) -> tuple[bool, str]:
+        """Check whether sky clarity and solar elevation permit safe solar_mult adaptation."""
+        el_deg, _ = solar_position(
+            telemetry.timestamp_utc, self.config.latitude, self.config.longitude
+        )
+        if el_deg < ADAPT_SOLAR_MIN_ELEVATION_DEG:
+            return False, "low_elevation"
+
+        if (
+            telemetry.solar_override_wm2 is not None
+            and math.isfinite(telemetry.solar_override_wm2)
+        ):
+            _, _, ghi_clr = clear_sky_irradiance(el_deg)
+            if ghi_clr <= 50.0 or (telemetry.solar_override_wm2 / ghi_clr) < ADAPT_SOLAR_MIN_TRANS:
+                return False, "cloudy_sky"
+            return True, "ok"
+
+        if telemetry.cloud_coverage_pct is None and not telemetry.weather_condition:
+            return False, "unknown_sky"
+        if (
+            telemetry.cloud_coverage_pct is not None
+            and telemetry.cloud_coverage_pct > ADAPT_SOLAR_MAX_CLOUD_PCT
+        ):
+            return False, "cloudy_sky"
+        if (
+            cloud_transmittance(telemetry.cloud_coverage_pct, telemetry.weather_condition)
+            < ADAPT_SOLAR_MIN_TRANS
+        ):
+            return False, "cloudy_sky"
+        return True, "ok"
+
+    def reset_online_adaptation(
+        self,
+        *,
+        reset_u_out: bool = True,
+        reset_solar: bool = True,
+        zone_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Reset online-learned u_out_scale and/or solar_mult back to 1.0."""
+        valid_ids = [z.id for z in self.config.zones]
+        valid_set = set(valid_ids)
+        if zone_ids is None:
+            target_ids = valid_ids
+        else:
+            target_ids = []
+            for zid in zone_ids:
+                if zid not in valid_set:
+                    raise ValueError(f"Unknown zone_id '{zid}'.")
+                if zid not in target_ids:
+                    target_ids.append(zid)
+
+        before = {
+            zid: {
+                "u_out_scale": round(self.u_out_scale.get(zid, 1.0), 4),
+                "solar_mult": round(self.solar_mult.get(zid, 1.0), 4),
+            }
+            for zid in target_ids
+        }
+        for zid in target_ids:
+            if reset_u_out:
+                self.u_out_scale[zid] = 1.0
+                self.u_out_adapt_status[zid] = "reset"
+            if reset_solar:
+                self.solar_mult[zid] = 1.0
+                self.solar_adapt_status[zid] = "reset"
+            if reset_u_out or reset_solar:
+                self.d_bias_base[zid] = 0.0
+
+        after = {
+            zid: {
+                "u_out_scale": round(self.u_out_scale.get(zid, 1.0), 4),
+                "solar_mult": round(self.solar_mult.get(zid, 1.0), 4),
+            }
+            for zid in target_ids
+        }
+        _LOGGER.info(
+            "Reset online adaptation (u_out_scale=%s, solar_mult=%s) for zones=%s: %s -> %s",
+            reset_u_out,
+            reset_solar,
+            target_ids,
+            before,
+            after,
+        )
+        return {"zones": target_ids, "before": before, "after": after}
 
     def _update_open_loop_metrics(
         self,
@@ -546,6 +780,10 @@ class CoupledThermalObserver:
             "P": [row[:] for row in self.P],
             "u_out_scale": dict(self.u_out_scale),
             "solar_mult": dict(self.solar_mult),
+            "d_bias_base": dict(self.d_bias_base),
+            "last_comp_on_ts": (
+                self._last_comp_on_ts if self._last_comp_on_ts > -1e8 else None
+            ),
             "rolling_mae_c": self.rolling_mae_c,
             "horizon_mae_c": dict(self.horizon_mae_c),
             "zone_horizon_mae_c": {k: dict(v) for k, v in self.zone_horizon_mae_c.items()},
@@ -579,9 +817,20 @@ class CoupledThermalObserver:
                     obs.d_bias[i] = float(db_map[z.id])
 
         for zid, val in data.get("u_out_scale", {}).items():
-            obs.u_out_scale[str(zid)] = max(0.55, min(1.75, float(val)))
+            obs.u_out_scale[str(zid)] = max(
+                U_OUT_SCALE_MIN, min(U_OUT_SCALE_MAX, float(val))
+            )
         for zid, val in data.get("solar_mult", {}).items():
-            obs.solar_mult[str(zid)] = max(0.45, min(1.60, float(val)))
+            obs.solar_mult[str(zid)] = max(
+                SOLAR_MULT_MIN, min(SOLAR_MULT_MAX, float(val))
+            )
+        for zid, val in data.get("d_bias_base", {}).items():
+            obs.d_bias_base[str(zid)] = max(-1500.0, min(1500.0, float(val)))
+        raw_comp_ts = data.get("last_comp_on_ts")
+        if raw_comp_ts is not None:
+            comp_ts = float(raw_comp_ts)
+            if math.isfinite(comp_ts):
+                obs._last_comp_on_ts = comp_ts
         obs.rolling_mae_c = float(data.get("rolling_mae_c", 0.0))
         saved_hmae = data.get("horizon_mae_c", {})
         if isinstance(saved_hmae, dict):

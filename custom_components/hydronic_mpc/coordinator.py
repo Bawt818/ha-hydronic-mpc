@@ -763,6 +763,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 now_utc, cur_cloud, cur_cond, telemetry.shutter_closures
             )
         )
+        telemetry.solar_override_wm2 = solar_override_wm2
         q_int_now, q_int_burst_now = self._read_internal_gains_split(dt_s)
 
         estimates_list = self.observer.predict_and_update(

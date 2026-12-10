@@ -434,6 +434,7 @@ class TelemetrySnapshot:
     hp_target_temp_unavailable: bool = False
     seconds_since_dhw_end: float | None = None
     uncontrolled_valve_open: dict[str, bool] = field(default_factory=dict)
+    solar_override_wm2: float | None = None
 
 
 @dataclass
