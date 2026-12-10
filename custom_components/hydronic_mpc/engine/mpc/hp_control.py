@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from ..comfort import clamp
 from ..models import SystemConfig, TelemetrySnapshot, ZoneConfig
 from ..observer import CoupledThermalObserver
+from ..schedule import ZoneScheduleStep
 
 
 @dataclass
@@ -18,6 +19,54 @@ class HpControlResult:
     reason: str
     base_offset_k: float | None = None
     pulse_offset_k: float | None = None
+
+
+def _zone_steady_heat_w(
+    z: ZoneConfig,
+    i: int,
+    target_i: float,
+    t_out_4h: float,
+    q_sol_4h: float,
+    q_int_4h: float,
+    observer: CoupledThermalObserver,
+) -> float:
+    """Compute steady-state zone heat demand (W) with bounded negative d_bias."""
+    u_eff = z.u_out_wk * observer.u_out_scale.get(z.id, 1.0)
+    base_loss_w = u_eff * max(0.0, target_i - t_out_4h)
+    bias_adj = -0.5 * observer.d_bias[i]
+    if bias_adj > 0.0:
+        bias_adj = min(bias_adj, 0.5 * max(100.0, base_loss_w))
+    return u_eff * (target_i - t_out_4h) - q_sol_4h - q_int_4h + bias_adj
+
+
+def _zone_water_req_c(
+    z: ZoneConfig,
+    i: int,
+    target_i: float,
+    q_req_w: float,
+    delta_t_ufh: float,
+    margin_k: float,
+    observer: CoupledThermalObserver,
+    apply_slab_pacing: bool = False,
+    is_ramp_now: bool = False,
+    eff_def: float = 0.0,
+) -> float:
+    """Convert required zone heat power (W) into bounded hydronic water target (°C)."""
+    if q_req_w <= 0.0:
+        t_ret_i = target_i
+    else:
+        dt_sa = q_req_w / max(20.0, z.g_sa_wk)
+        t_ret_i = target_i + 1.5 + 1.8 * dt_sa
+        if apply_slab_pacing and i < len(observer.t_slab):
+            t_slab_eq = target_i + dt_sa
+            slab_deficit = max(0.0, t_slab_eq - observer.t_slab[i])
+            pace_weight = (
+                1.0
+                if is_ramp_now
+                else clamp(1.0 - max(0.0, eff_def - 0.3) / 0.7, 0.0, 1.0)
+            )
+            t_ret_i = max(target_i, t_ret_i - pace_weight * min(2.0, 0.5 * slab_deficit))
+    return clamp(t_ret_i + delta_t_ufh + margin_k, 18.0, 42.0)
 
 
 def compute_required_water_temp(
@@ -41,11 +90,13 @@ def compute_required_water_temp(
     use_zone_sched: bool = False,
     open_uncontrolled_w: float = 0.0,
     telemetry: TelemetrySnapshot | None = None,
+    zone_schedule_h: list[list[ZoneScheduleStep]] | None = None,
+    is_ramp_h: list[list[bool]] | None = None,
 ) -> float | None:
     """Estimate required hydronic water temperature (°C) over the next 4h.
 
-    Tracks the highest-demand calling zone when controlled zones are open (so warmer
-    rooms do not dilute a cold primary zone), or falls back to nominal steady-state
+    Tracks open calling zones with linear morning-ramp progression, cold-slab
+    pacing, AOZ minor-zone anchoring, or falls back to nominal steady-state
     demand across heat zones when protecting Always-On / uncontrolled loops.
     Supports both return-referenced and flow-referenced heat pumps.
     """
@@ -88,11 +139,15 @@ def compute_required_water_temp(
     margin_k = clamp(tuning.hp_water_temp_margin_k, -3.0, 3.0)
     all_reqs: list[tuple[ZoneConfig, float]] = []
     primary_reqs: list[tuple[ZoneConfig, float]] = []
+
+    def _zone_gains_4h(idx: int, z: ZoneConfig) -> tuple[float, float]:
+        q_s = 0.8 * (sum(q_sol_h[k][idx] for k in range(steps_4h)) / steps_4h)
+        q_i = 0.9 * (sum(q_int_h[k][idx] for k in range(steps_4h)) / steps_4h) + z.base_gain_w
+        return q_s, q_i
+
     for i in eval_indices:
         z = config.zones[i]
-        q_sol_4h = 0.8 * (sum(q_sol_h[k][i] for k in range(steps_4h)) / steps_4h)
-        q_int_4h = 0.9 * (sum(q_int_h[k][i] for k in range(steps_4h)) / steps_4h) + z.base_gain_w
-        u_eff = z.u_out_wk * observer.u_out_scale.get(z.id, 1.0)
+        q_sol_4h, q_int_4h = _zone_gains_4h(i, z)
 
         if use_open_only:
             step_targets: list[float] = []
@@ -101,34 +156,52 @@ def compute_required_water_temp(
                     if schedule_enabled and is_eco_hold_h[k][i]:
                         sb_val = eff_setback_h[k][i] if eff_setback_h is not None else 0.0
                         step_targets.append(comfort_h[k][i] - sb_val)
+                    elif (
+                        schedule_enabled
+                        and is_ramp_h is not None
+                        and is_ramp_h[k][i]
+                        and zone_schedule_h is not None
+                    ):
+                        sk = zone_schedule_h[k][i]
+                        sb_val = eff_setback_h[k][i] if eff_setback_h is not None else 0.0
+                        eco_t = comfort_h[k][i] - sb_val
+                        if sk.hrs_to_step_up is not None and sync_ramp_h > 1e-6:
+                            frac = clamp(1.0 - (sk.hrs_to_step_up / sync_ramp_h), 0.0, 1.0)
+                            step_targets.append(eco_t + frac * (comfort_h[k][i] - eco_t))
+                        else:
+                            step_targets.append(0.5 * (low_h[k][i] + high_h[k][i]))
                     else:
                         step_targets.append(0.5 * (low_h[k][i] + high_h[k][i]))
-                elif (
-                    schedule_enabled
-                    and z.night_setback_c > 0.0
-                    and phase_h is not None
-                    and (
-                        phase_h[k] == "night"
-                        or (
-                            phase_h[k] == "day"
-                            and hrs_to_ev_h is not None
-                            and pv_cov_h is not None
-                            and hrs_to_ev_h[k] > sync_ramp_h
-                            and pv_cov_h[k] <= 0.25
-                        )
-                    )
-                ):
-                    sb_val = eff_setback_h[k][i] if eff_setback_h is not None else z.night_setback_c
-                    step_targets.append(z.target_heat_c - sb_val)
+                elif schedule_enabled and z.night_setback_c > 0.0 and phase_h is not None:
+                    if phase_h[k] == "night" or (
+                        phase_h[k] == "day"
+                        and hrs_to_ev_h is not None
+                        and pv_cov_h is not None
+                        and hrs_to_ev_h[k] > sync_ramp_h
+                        and pv_cov_h[k] <= 0.25
+                    ):
+                        sb_val = eff_setback_h[k][i] if eff_setback_h is not None else z.night_setback_c
+                        step_targets.append(z.target_heat_c - sb_val)
+                    elif (
+                        phase_h[k] == "day"
+                        and hrs_to_ev_h is not None
+                        and pv_cov_h is not None
+                        and hrs_to_ev_h[k] <= sync_ramp_h
+                        and pv_cov_h[k] <= 0.25
+                    ):
+                        sb_val = eff_setback_h[k][i] if eff_setback_h is not None else z.night_setback_c
+                        eco_t = z.target_heat_c - sb_val
+                        frac = clamp(1.0 - (hrs_to_ev_h[k] / max(0.5, sync_ramp_h)), 0.0, 1.0)
+                        step_targets.append(eco_t + frac * (z.target_heat_c - eco_t))
+                    else:
+                        step_targets.append(0.5 * (low_h[k][i] + high_h[k][i]))
                 else:
                     step_targets.append(0.5 * (low_h[k][i] + high_h[k][i]))
-            target_i = sum(step_targets) / steps_4h
-            q_steady_w = (
-                u_eff * (target_i - t_out_4h)
-                - q_sol_4h
-                - q_int_4h
-                - 0.5 * observer.d_bias[i]
-            )
+
+            w_steps = [float(steps_4h - k) for k in range(steps_4h)]
+            target_i = sum(w * t for w, t in zip(w_steps, step_targets)) / sum(w_steps)
+            q_steady_w = _zone_steady_heat_w(z, i, target_i, t_out_4h, q_sol_4h, q_int_4h, observer)
+
             c_tot_j_k = (z.c_slab_mj_k + z.c_air_mj_k) * 1e6
             raw_def = target_i - cur_ops[i]
             if abs(raw_def) <= tuning.deadband_c:
@@ -138,24 +211,54 @@ def compute_required_water_temp(
             else:
                 eff_def = raw_def + tuning.deadband_c
             q_recharge_w = (c_tot_j_k / 14400.0) * eff_def
-            q_recharge_capped = min(0.20 * q_recharge_w, max(200.0, q_steady_w)) if q_recharge_w > 0.0 else 0.20 * q_recharge_w
+
+            is_ramp_now = bool(
+                schedule_enabled
+                and (
+                    (is_ramp_h is not None and is_ramp_h[0][i])
+                    or (
+                        not use_zone_sched
+                        and z.night_setback_c > 0.0
+                        and phase_h is not None
+                        and phase_h[0] == "day"
+                        and hrs_to_ev_h is not None
+                        and hrs_to_ev_h[0] <= sync_ramp_h
+                        and pv_cov_h is not None
+                        and pv_cov_h[0] <= 0.25
+                    )
+                )
+            )
+            if q_recharge_w > 0.0:
+                q_recharge_capped = (
+                    0.0
+                    if is_ramp_now
+                    else min(0.15 * q_recharge_w, 0.35 * max(200.0, q_steady_w))
+                )
+            else:
+                q_recharge_capped = 0.20 * q_recharge_w
             q_req_w = max(0.0, q_steady_w + q_recharge_capped)
+            t_req_i = _zone_water_req_c(
+                z,
+                i,
+                target_i,
+                q_req_w,
+                delta_t_ufh,
+                margin_k,
+                observer,
+                apply_slab_pacing=True,
+                is_ramp_now=is_ramp_now,
+                eff_def=eff_def,
+            )
         else:
             target_i = z.target_heat_c
-            q_steady_w = (
-                u_eff * (target_i - t_out_4h)
-                - q_sol_4h
-                - q_int_4h
-                - 0.5 * observer.d_bias[i]
+            q_req_w = max(
+                0.0,
+                _zone_steady_heat_w(z, i, target_i, t_out_4h, q_sol_4h, q_int_4h, observer),
             )
-            q_req_w = max(0.0, q_steady_w)
+            t_req_i = _zone_water_req_c(
+                z, i, target_i, q_req_w, delta_t_ufh, margin_k, observer
+            )
 
-        if q_req_w <= 0.0:
-            t_ret_i = target_i
-        else:
-            dt_sa = q_req_w / max(20.0, z.g_sa_wk)
-            t_ret_i = target_i + 1.5 + 2.8 * dt_sa
-        t_req_i = clamp(t_ret_i + delta_t_ufh + margin_k, 18.0, 42.0)
         all_reqs.append((z, t_req_i))
         if z.hydraulic_weight >= 1.5:
             primary_reqs.append((z, t_req_i))
@@ -166,6 +269,36 @@ def compute_required_water_temp(
             base_req = sum(z.hydraulic_weight * r for z, r in primary_reqs) / max(0.1, w_sum)
             zone_max = max(r for _, r in all_reqs)
             req_temp = base_req + clamp(zone_max - base_req, 0.0, 0.5)
+        elif tuning.always_on_weight > 1e-6:
+            heat_reqs: list[tuple[ZoneConfig, float]] = []
+            for i, z in enumerate(config.zones):
+                if z.hvac_mode != "heat":
+                    continue
+                q_sol_4h, q_int_4h = _zone_gains_4h(i, z)
+                q_req_w = max(
+                    0.0,
+                    _zone_steady_heat_w(
+                        z, i, z.target_heat_c, t_out_4h, q_sol_4h, q_int_4h, observer
+                    ),
+                )
+                heat_reqs.append(
+                    (
+                        z,
+                        _zone_water_req_c(
+                            z, i, z.target_heat_c, q_req_w, delta_t_ufh, margin_k, observer
+                        ),
+                    )
+                )
+            aoz_w_sum = sum(z.hydraulic_weight for z, _ in heat_reqs)
+            aoz_base_req = sum(z.hydraulic_weight * r for z, r in heat_reqs) / max(0.1, aoz_w_sum)
+            zone_max = max(r for _, r in all_reqs)
+            minor_w = sum(z.hydraulic_weight for z, _ in all_reqs)
+            minor_avg = sum(z.hydraulic_weight * r for z, r in all_reqs) / max(0.1, minor_w)
+            if zone_max >= aoz_base_req:
+                req_temp = aoz_base_req + clamp(zone_max - aoz_base_req, 0.0, 0.5)
+            else:
+                ao_w = max(0.0, tuning.always_on_weight)
+                req_temp = (ao_w * aoz_base_req + minor_w * minor_avg) / max(0.1, ao_w + minor_w)
         else:
             w_sum = sum(z.hydraulic_weight for z, _ in all_reqs)
             req_temp = sum(z.hydraulic_weight * r for z, r in all_reqs) / max(0.1, w_sum)

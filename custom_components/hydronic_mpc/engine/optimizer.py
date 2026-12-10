@@ -329,6 +329,8 @@ class HydronicMPCOptimizer:
             use_zone_sched=ctx.use_zone_sched,
             open_uncontrolled_w=ctx.open_unctrl_w,
             telemetry=telemetry,
+            zone_schedule_h=ctx.zone_schedule_h,
+            is_ramp_h=bounds.is_ramp_h,
         )
 
         # Two-layer bounded Heat Pump Curve control + fixed-speed cycle-fatigue shaper
