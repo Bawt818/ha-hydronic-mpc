@@ -3575,3 +3575,153 @@ def test_calibration_excludes_high_watt_step_gain_cooldown_and_renders_full_summ
 
     asyncio.run(_run())
 
+
+def test_adaptation_diagnostic_sensors_and_reset_service():
+    states_map = {
+        "binary_sensor.comp": ("off", {}),
+        "sensor.hp_status": ("no_request", {}),
+        "sensor.t_out": ("2.0", {}),
+        "sensor.t_liv": ("21.2", {}),
+        "sensor.t_bed": ("20.1", {}),
+        "switch.v_liv": ("off", {}),
+        "switch.v_bed": ("off", {}),
+    }
+
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        ha_exc = types.ModuleType("homeassistant.exceptions")
+        ha_exc.HomeAssistantError = RuntimeError
+        sys.modules["homeassistant.exceptions"] = ha_exc
+
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        sensor_mod = importlib.import_module("custom_components.hydronic_mpc.sensor")
+        init_mod = importlib.import_module("custom_components.hydronic_mpc.__init__")
+        obs_mod = importlib.import_module("custom_components.hydronic_mpc.engine.observer")
+
+        hass = HomeAssistant(states_map)
+        hass.data = {}
+        reg_handlers = {}
+        hass.services.async_register = lambda dom, srv, fn, **kw: reg_handlers.__setitem__(
+            (dom, srv), fn
+        )
+        hass.services.async_remove = lambda dom, srv: reg_handlers.pop((dom, srv), None)
+
+        entry_data = {
+            "hub_name": "Hydronic Coupled MPC",
+            "compressor_entity": "binary_sensor.comp",
+            "hp_status_entity": "sensor.hp_status",
+            "outdoor_temp_entity": "sensor.t_out",
+            "zones": [
+                {
+                    "id": "living",
+                    "name": "Living",
+                    "temp_entity": "sensor.t_liv",
+                    "valve_entities": ["switch.v_liv"],
+                    "u_out_wk": 20.0,
+                },
+                {
+                    "id": "bedroom",
+                    "name": "Bedroom",
+                    "temp_entity": "sensor.t_bed",
+                    "valve_entities": ["switch.v_bed"],
+                    "u_out_wk": 12.0,
+                },
+            ],
+        }
+        entry = ConfigEntry("entry_adapt", entry_data)
+        hass.config_entries = types.SimpleNamespace(
+            async_entries=lambda dom: [entry],
+            async_update_entry=lambda *a, **kw: None,
+        )
+
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        entry.runtime_data = coord
+        coord.observer.u_out_scale["living"] = 1.25
+        coord.observer.solar_mult["living"] = 0.85
+        coord.observer.u_out_scale["bedroom"] = 1.15
+        coord.observer.solar_mult["bedroom"] = 0.90
+        coord.observer.d_bias_base["living"] = -42.5
+        coord.observer.u_out_adapt_status["living"] = "deadband"
+        coord.observer.solar_adapt_status["living"] = "cloudy_sky"
+
+        save_calls = 0
+        refresh_calls = 0
+
+        async def _fake_save():
+            nonlocal save_calls
+            save_calls += 1
+
+        async def _fake_refresh():
+            nonlocal refresh_calls
+            refresh_calls += 1
+
+        coord.async_save_storage = _fake_save
+        coord.async_request_refresh = _fake_refresh
+        coord.data = await coord._async_update_data()
+
+        z_liv = coord.system_config.zones[0]
+        s_u = sensor_mod.ZoneDiagnosticSensor(coord, entry, z_liv, "u_out_scale")
+        s_s = sensor_mod.ZoneDiagnosticSensor(coord, entry, z_liv, "solar_mult")
+
+        assert s_u._attr_entity_category == "diagnostic"
+        assert s_s._attr_entity_category == "diagnostic"
+        assert s_u._attr_suggested_display_precision == 3
+        assert s_s._attr_suggested_display_precision == 3
+        assert s_u.native_value == round(coord.observer.u_out_scale["living"], 3)
+        assert s_s.native_value == round(coord.observer.solar_mult["living"], 3)
+
+        u_attrs = s_u.extra_state_attributes
+        assert u_attrs["base_u_out_wk"] == 20.0
+        assert u_attrs["bounds"] == [obs_mod.U_OUT_SCALE_MIN, obs_mod.U_OUT_SCALE_MAX]
+        assert "adaptation_status" in u_attrs
+        assert "d_bias_baseline_w" in u_attrs
+
+        s_attrs = s_s.extra_state_attributes
+        assert s_attrs["bounds"] == [obs_mod.SOLAR_MULT_MIN, obs_mod.SOLAR_MULT_MAX]
+        assert "adaptation_status" in s_attrs
+        assert "solar_gain_w" in s_attrs
+
+        # Register services and test selective + full reset + error handling + unregister
+        init_mod._async_register_services(hass)
+        assert ("hydronic_mpc", "reset_online_adaptation") in reg_handlers
+        handler = reg_handlers[("hydronic_mpc", "reset_online_adaptation")]
+
+        # 1) Selective reset: only living u_out_scale
+        resp_sel = await handler(
+            types.SimpleNamespace(
+                data={
+                    "zone_ids": "living",
+                    "reset_u_out_scale": True,
+                    "reset_solar_mult": False,
+                }
+            )
+        )
+        assert resp_sel["zones"] == ["living"]
+        assert coord.observer.u_out_scale["living"] == 1.0
+        assert coord.observer.solar_mult["living"] == 0.85
+        assert coord.observer.u_out_scale["bedroom"] == 1.15
+        assert save_calls == 1
+        assert refresh_calls == 1
+
+        # 2) Unknown zone raises HomeAssistantError / RuntimeError
+        try:
+            await handler(types.SimpleNamespace(data={"zone_ids": ["nonexistent"]}))
+            raise AssertionError("Expected error for unknown zone_id")
+        except (init_mod.HomeAssistantError, RuntimeError) as exc:
+            assert "nonexistent" in str(exc)
+
+        # 3) Full reset across all zones
+        resp_all = await handler(types.SimpleNamespace(data={}))
+        assert resp_all["zones"] == ["living", "bedroom"]
+        assert coord.observer.u_out_scale == {"living": 1.0, "bedroom": 1.0}
+        assert coord.observer.solar_mult == {"living": 1.0, "bedroom": 1.0}
+        assert save_calls == 2
+        assert refresh_calls == 2
+
+        # 4) Unloading last entry removes reset_online_adaptation service
+        init_mod._async_unregister_services_if_unused(hass, "entry_adapt")
+        assert ("hydronic_mpc", "reset_online_adaptation") not in reg_handlers
+
+    asyncio.run(_run())
+
+

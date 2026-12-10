@@ -79,3 +79,30 @@ revert_calibration:
       description: Optional hub config entry ID (required only when multiple hubs exist).
       selector:
         text:
+
+reset_online_adaptation:
+  name: Reset Online Adaptation
+  description: Reset online EKF-learned u_out_scale and/or solar_mult multipliers back to 1.0 without re-running historical calibration.
+  fields:
+    entry_id:
+      name: Config Entry ID
+      description: Optional hub config entry ID (required only when multiple hubs exist).
+      selector:
+        text:
+    zone_ids:
+      name: Zone IDs
+      description: Optional zone ID (or comma-separated / list of zone IDs) to reset. Omit to reset all zones.
+      selector:
+        text:
+    reset_u_out_scale:
+      name: Reset Envelope Loss Scale
+      description: Reset online-learned u_out_scale back to 1.0.
+      default: true
+      selector:
+        boolean:
+    reset_solar_mult:
+      name: Reset Solar Gain Multiplier
+      description: Reset online-learned solar_mult back to 1.0.
+      default: true
+      selector:
+        boolean:

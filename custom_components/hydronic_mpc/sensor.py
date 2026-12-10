@@ -18,6 +18,12 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .coordinator import HydronicMPCCoordinator, CoordinatorData
 from .engine.models import ZoneConfig
+from .engine.observer import (
+    SOLAR_MULT_MAX,
+    SOLAR_MULT_MIN,
+    U_OUT_SCALE_MAX,
+    U_OUT_SCALE_MIN,
+)
 
 
 @dataclass(frozen=True)
@@ -31,6 +37,7 @@ class _ZoneSensorSpec:
     unit: str | None = None
     state_class: SensorStateClass | None = SensorStateClass.MEASUREMENT
     entity_category: EntityCategory | None = None
+    suggested_display_precision: int | None = None
     attrs_fn: Callable[[HydronicMPCCoordinator, CoordinatorData, str], dict[str, Any]] | None = None
 
 
@@ -80,6 +87,36 @@ def _zone_decision_reason_attrs(
         "schedule_phase": data.decision.schedule_phase,
         "schedule_source": coordinator.zone_schedule_sources.get(zone_id),
         "next_schedule_change": coordinator.zone_next_schedule_change.get(zone_id),
+    }
+
+
+def _zone_u_out_scale_attrs(
+    coordinator: HydronicMPCCoordinator, data: CoordinatorData, zone_id: str
+) -> dict[str, Any]:
+    est = data.estimates.get(zone_id)
+    zone_cfg = next(
+        (z for z in coordinator.system_config.zones if z.id == zone_id), None
+    )
+    base_u = round(zone_cfg.u_out_wk, 2) if zone_cfg is not None else None
+    scale = est.u_out_scale if est is not None else coordinator.observer.u_out_scale.get(zone_id, 1.0)
+    return {
+        "base_u_out_wk": base_u,
+        "effective_u_out_wk": round(base_u * scale, 2) if base_u is not None else None,
+        "bounds": [U_OUT_SCALE_MIN, U_OUT_SCALE_MAX],
+        "adaptation_status": coordinator.observer.u_out_adapt_status.get(zone_id, "idle"),
+        "d_bias_baseline_w": round(coordinator.observer.d_bias_base.get(zone_id, 0.0), 1),
+    }
+
+
+def _zone_solar_mult_attrs(
+    coordinator: HydronicMPCCoordinator, data: CoordinatorData, zone_id: str
+) -> dict[str, Any]:
+    est = data.estimates.get(zone_id)
+    return {
+        "bounds": [SOLAR_MULT_MIN, SOLAR_MULT_MAX],
+        "adaptation_status": coordinator.observer.solar_adapt_status.get(zone_id, "idle"),
+        "d_bias_baseline_w": round(coordinator.observer.d_bias_base.get(zone_id, 0.0), 1),
+        "solar_gain_w": round(est.solar_gain_w, 1) if est is not None else None,
     }
 
 
@@ -286,6 +323,22 @@ ZONE_SENSOR_SPECS: dict[str, _ZoneSensorSpec] = {
             entity_category=EntityCategory.DIAGNOSTIC,
             attrs_fn=_zone_decision_reason_attrs,
         ),
+        _ZoneSensorSpec(
+            key="u_out_scale",
+            name="Envelope Loss Scale",
+            value_fn=_zone_est_value("u_out_scale", 3),
+            entity_category=EntityCategory.DIAGNOSTIC,
+            suggested_display_precision=3,
+            attrs_fn=_zone_u_out_scale_attrs,
+        ),
+        _ZoneSensorSpec(
+            key="solar_mult",
+            name="Solar Gain Multiplier",
+            value_fn=_zone_est_value("solar_mult", 3),
+            entity_category=EntityCategory.DIAGNOSTIC,
+            suggested_display_precision=3,
+            attrs_fn=_zone_solar_mult_attrs,
+        ),
     )
 }
 
@@ -396,6 +449,8 @@ class ZoneDiagnosticSensor(CoordinatorEntity[HydronicMPCCoordinator], SensorEnti
             self._attr_native_unit_of_measurement = spec.unit
         if spec.entity_category is not None:
             self._attr_entity_category = spec.entity_category
+        if spec.suggested_display_precision is not None:
+            self._attr_suggested_display_precision = spec.suggested_display_precision
 
     @property
     def native_value(self) -> float | str | None:
@@ -439,6 +494,8 @@ class HubDiagnosticSensor(CoordinatorEntity[HydronicMPCCoordinator], SensorEntit
             self._attr_suggested_display_precision = spec.suggested_display_precision
         if spec.entity_category is not None:
             self._attr_entity_category = spec.entity_category
+        if spec.suggested_display_precision is not None:
+            self._attr_suggested_display_precision = spec.suggested_display_precision
 
     @property
     def native_value(self) -> float | int | str | None:

@@ -35,6 +35,7 @@ _LOGGER = logging.getLogger(__name__)
 _HA_PLATFORMS = [Platform(p) for p in PLATFORMS]
 SERVICE_CALIBRATE_MODEL = "calibrate_model"
 SERVICE_REVERT_CALIBRATION = "revert_calibration"
+SERVICE_RESET_ONLINE_ADAPTATION = "reset_online_adaptation"
 
 def _build_calibrate_schema() -> Any:
     if hasattr(vol, "All") and hasattr(vol, "Coerce") and hasattr(vol, "Range"):
@@ -59,6 +60,18 @@ def _build_calibrate_schema() -> Any:
 
 def _build_revert_schema() -> Any:
     return vol.Schema({vol.Optional("entry_id"): str})
+
+
+def _build_reset_adaptation_schema() -> Any:
+    zone_ids_validator: Any = vol.Any([str], str) if hasattr(vol, "Any") else list
+    return vol.Schema(
+        {
+            vol.Optional("entry_id"): str,
+            vol.Optional("zone_ids"): zone_ids_validator,
+            vol.Optional("reset_u_out_scale", default=True): bool,
+            vol.Optional("reset_solar_mult", default=True): bool,
+        }
+    )
 
 
 def _resolve_target_entry(hass: HomeAssistant, entry_id: str | None) -> ConfigEntry:
@@ -130,16 +143,57 @@ def _async_register_services(hass: HomeAssistant) -> None:
         await async_revert_calibration(hass, entry, coordinator, update_entry=True)
         return {"reverted": True, "entry_id": entry.entry_id}
 
+    async def _handle_reset_adaptation(call: ServiceCall) -> dict[str, Any]:
+        data = dict(call.data)
+        entry = _resolve_target_entry(hass, data.get("entry_id"))
+        coordinator = getattr(entry, "runtime_data", None)
+        if coordinator is None:
+            raise HomeAssistantError("Target config entry coordinator is not ready.")
+        raw_zids = data.get("zone_ids")
+        zone_ids: list[str] | None
+        if raw_zids is None:
+            zone_ids = None
+        elif isinstance(raw_zids, str):
+            parsed = [part.strip() for part in raw_zids.split(",") if part.strip()]
+            zone_ids = parsed or None
+        else:
+            parsed = [str(part).strip() for part in raw_zids if str(part).strip()]
+            zone_ids = parsed or None
+
+        reset_u_out = bool(data.get("reset_u_out_scale", True))
+        reset_solar = bool(data.get("reset_solar_mult", True))
+        try:
+            summary = coordinator.observer.reset_online_adaptation(
+                reset_u_out=reset_u_out,
+                reset_solar=reset_solar,
+                zone_ids=zone_ids,
+            )
+        except ValueError as err:
+            raise HomeAssistantError(str(err)) from err
+
+        await coordinator.async_save_storage()
+        if hasattr(coordinator, "async_request_refresh"):
+            await coordinator.async_request_refresh()
+        return {
+            "entry_id": entry.entry_id,
+            "reset_u_out_scale": reset_u_out,
+            "reset_solar_mult": reset_solar,
+            **summary,
+        }
+
     supports_opt = getattr(ha_core, "SupportsResponse", None)
     kwargs_cal: dict[str, Any] = {"schema": _build_calibrate_schema()}
     kwargs_rev: dict[str, Any] = {"schema": _build_revert_schema()}
+    kwargs_rst: dict[str, Any] = {"schema": _build_reset_adaptation_schema()}
     if supports_opt is not None and hasattr(supports_opt, "OPTIONAL"):
         kwargs_cal["supports_response"] = supports_opt.OPTIONAL
         kwargs_rev["supports_response"] = supports_opt.OPTIONAL
+        kwargs_rst["supports_response"] = supports_opt.OPTIONAL
 
     for name, handler, kw in (
         (SERVICE_CALIBRATE_MODEL, _handle_calibrate, kwargs_cal),
         (SERVICE_REVERT_CALIBRATION, _handle_revert, kwargs_rev),
+        (SERVICE_RESET_ONLINE_ADAPTATION, _handle_reset_adaptation, kwargs_rst),
     ):
         try:
             hass.services.async_register(DOMAIN, name, handler, **kw)
@@ -165,6 +219,7 @@ def _async_unregister_services_if_unused(hass: HomeAssistant, unloading_entry_id
     if hasattr(hass.services, "async_remove"):
         hass.services.async_remove(DOMAIN, SERVICE_CALIBRATE_MODEL)
         hass.services.async_remove(DOMAIN, SERVICE_REVERT_CALIBRATION)
+        hass.services.async_remove(DOMAIN, SERVICE_RESET_ONLINE_ADAPTATION)
     domain_data["services_registered"] = False
 
 
