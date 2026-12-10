@@ -993,11 +993,94 @@ def test_internal_gains_split_power_burst_vs_state_step():
             },
         )
         coord = coord_mod.HydronicMPCCoordinator(hass, entry)
-        q_total, q_burst = coord._read_internal_gains_split()
-        assert q_total["living"] == 3579.0 + 3200.0
-        assert q_burst["living"] == 2979.0  # oven burst >600W only; state_step fireplace excluded
+        # First tick: steady <=300 W PC starts immediately, while >300 W oven spike is damped
+        q_total, q_burst = coord._read_internal_gains_split(300.0)
+        assert q_total["living"] == 300.0 + 3200.0
+        assert q_burst["living"] == 0.0
         assert q_total["kuba"] == 200.0
         assert q_burst["kuba"] == 0.0
+
+        # Second tick (5 min later): EMA rises smoothly and excess >300 W is tagged as burst
+        q_total_2, q_burst_2 = coord._read_internal_gains_split(300.0)
+        assert 950.0 < (q_total_2["living"] - 3200.0) < 1100.0
+        assert abs(q_burst_2["living"] - ((q_total_2["living"] - 3200.0) - 300.0)) < 1e-6
+
+        # When oven turns off, EMA decays smoothly while remaining >300 W stays tagged as burst
+        states_map["sensor.oven"] = ("0.0", {})
+        q_total_3, q_burst_3 = coord._read_internal_gains_split(300.0)
+        oven_3 = q_total_3["living"] - 3200.0
+        assert 700.0 < oven_3 < (q_total_2["living"] - 3200.0)
+        assert abs(q_burst_3["living"] - (oven_3 - 300.0)) < 1e-6
+
+    asyncio.run(_run())
+
+
+def test_power_sensor_ema_conserves_energy_and_damps_oven_spike():
+    """A 10-min 2.5 kW oven preheat from 0 W is damped <1 kW and conserves total Wh."""
+    states_map = {
+        "binary_sensor.comp": ("off", {}),
+        "sensor.hp_status": ("no_request", {}),
+        "sensor.t_out": ("2.0", {}),
+        "sensor.t_liv": ("21.8", {}),
+        "switch.liv_1": ("off", {}),
+        "sensor.oven": ("0.0", {}),
+    }
+
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        hass = HomeAssistant(states_map)
+        entry = ConfigEntry(
+            "entry_oven_ema",
+            {
+                "hub_name": "Hydronic Coupled MPC",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "outdoor_temp_entity": "sensor.t_out",
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.t_liv",
+                        "valve_entities": ["switch.liv_1"],
+                        "normally_closed": True,
+                        "hydraulic_weight": 9.0,
+                        "target_heat_c": 22.0,
+                    }
+                ],
+                "gains": [
+                    {
+                        "id": "oven",
+                        "name": "Oven",
+                        "zone_id": "living",
+                        "entity_id": "sensor.oven",
+                        "gain_type": "power_sensor",
+                        "efficiency": 1.0,
+                        "fixed_watts": 0.0,
+                        "active_states": [],
+                    }
+                ],
+            },
+        )
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        q0, b0 = coord._read_internal_gains_split(300.0)
+        assert q0["living"] == 0.0
+        assert b0["living"] == 0.0
+
+        # Two 5-min ticks at 2500 W (10 min total = 416.67 Wh)
+        states_map["sensor.oven"] = ("2500.0", {})
+        q1, _ = coord._read_internal_gains_split(300.0)
+        q2, b2 = coord._read_internal_gains_split(300.0)
+        assert q2["living"] < 1000.0
+        assert abs(b2["living"] - (q2["living"] - 300.0)) < 1e-6
+
+        # Oven off: decay out for 48 ticks (4h) and check Wh conservation
+        states_map["sensor.oven"] = ("0.0", {})
+        total_wh = (q1["living"] + q2["living"]) * (300.0 / 3600.0)
+        for _ in range(48):
+            qt, _ = coord._read_internal_gains_split(300.0)
+            total_wh += qt["living"] * (300.0 / 3600.0)
+        assert abs(total_wh - 2500.0 * (600.0 / 3600.0)) < 0.5
 
     asyncio.run(_run())
 

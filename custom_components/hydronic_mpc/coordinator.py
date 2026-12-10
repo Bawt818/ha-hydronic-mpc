@@ -165,6 +165,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._cycle_trim_offset_k: float | None = None
         self._last_known_valves: dict[str, bool] = {}
         self._last_known_uncontrolled_valves: dict[str, bool] = {}
+        self._power_gain_ema: dict[str, float] = {}
         self._last_comp_on: bool = False
         self._last_hp_status: str = "no_request"
         self._last_cooling_active: bool = False
@@ -469,9 +470,15 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self.zone_next_schedule_change.update(res.zone_next_schedule_change)
         return res.horizon
 
-    def _read_internal_gains_split(self) -> tuple[dict[str, float], dict[str, float]]:
+    def _read_internal_gains_split(
+        self, dt_s: float = 300.0
+    ) -> tuple[dict[str, float], dict[str, float]]:
         return read_internal_gains_split(
-            self.hass, self.system_config.zones, self.system_config.gains
+            self.hass,
+            self.system_config.zones,
+            self.system_config.gains,
+            ema_state=self._power_gain_ema,
+            dt_s=dt_s,
         )
 
     async def _fetch_weather_forecast(
@@ -755,7 +762,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 now_utc, cur_cloud, cur_cond, telemetry.shutter_closures
             )
         )
-        q_int_now, q_int_burst_now = self._read_internal_gains_split()
+        q_int_now, q_int_burst_now = self._read_internal_gains_split(dt_s)
 
         estimates_list = self.observer.predict_and_update(
             dt_s, telemetry, q_sol_now, q_int_now

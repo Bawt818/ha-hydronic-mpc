@@ -241,10 +241,10 @@ def build_horizon_inputs(
                 tuning.pv_installed_kwp,
             )
         )
-        # Decay sustained loads slowly (tau ~ 2h) and >600W appliance bursts fast (tau ~ 15m)
+        # Decay sustained loads slowly (tau ~ 2h) and >300W appliance bursts fast (tau ~ 10m)
         t_mid_s = (k + 0.5) * dt_s
         sust_decay = math.exp(-t_mid_s / 7200.0)
-        burst_decay = math.exp(-t_mid_s / 900.0)
+        burst_decay = math.exp(-t_mid_s / 600.0)
         q_int_h.append(
             [
                 q_sust_vec[i] * sust_decay + q_burst_vec[i] * burst_decay

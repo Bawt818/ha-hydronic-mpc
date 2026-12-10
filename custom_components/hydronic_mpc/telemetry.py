@@ -152,28 +152,50 @@ def read_internal_gains_split(
     hass: HomeAssistant,
     zones: Sequence[ZoneConfig],
     gains: Sequence[GainConfig],
+    ema_state: dict[str, float] | None = None,
+    dt_s: float = 300.0,
+    ema_tau_s: float = 1200.0,
+    burst_thresh_w: float = 300.0,
 ) -> tuple[dict[str, float], dict[str, float]]:
     """Return (total_watts, fast_burst_watts) per zone for observer vs. horizon decay.
 
-    Power sensors above 600 W (e.g., oven preheat, kettle) have their excess treated
-    as short bursts (15-min tau in MPC horizon) while still credited in full to EKF.
+    Power sensors are low-pass filtered with a 20-minute EMA (when ``ema_state`` is
+    provided) to reflect appliance cavity thermal lag while preserving total Wh, and
+    excess above ``burst_thresh_w`` (300 W) decays quickly (10-min tau) in the MPC horizon.
     """
     q_int: dict[str, float] = {z.id: 0.0 for z in zones}
     q_burst: dict[str, float] = {z.id: 0.0 for z in zones}
+    if ema_state is not None:
+        active_power_ids = {g.id for g in gains if g.gain_type == "power_sensor"}
+        for stale_id in list(ema_state):
+            if stale_id not in active_power_ids:
+                del ema_state[stale_id]
+        alpha = 1.0 - math.exp(-max(1.0, dt_s) / max(60.0, ema_tau_s))
+    else:
+        alpha = 1.0
+
     for gain in gains:
         w = 0.0
         w_burst = 0.0
         if gain.gain_type == "power_sensor":
             p = read_float(hass, gain.entity_id)
-            if p is not None and p > 0.0:
-                w = p * gain.efficiency
-                w_burst = max(0.0, w - 600.0)
+            raw_w = p * gain.efficiency if (p is not None and p > 0.0) else 0.0
+            if ema_state is not None:
+                if gain.id not in ema_state:
+                    w = min(raw_w, burst_thresh_w)
+                else:
+                    prev_w = ema_state[gain.id]
+                    w = prev_w + alpha * (raw_w - prev_w)
+                ema_state[gain.id] = w
+            else:
+                w = raw_w
+            w_burst = max(0.0, w - burst_thresh_w)
         else:
             st = read_str(hass, gain.entity_id).lower()
             if st in [s.lower() for s in gain.active_states]:
                 w = gain.fixed_watts * gain.efficiency
 
-        if w <= 0.0:
+        if w <= 1e-6:
             continue
         if gain.secondary_zone_id and gain.secondary_zone_id in q_int:
             frac = max(0.0, min(1.0, gain.secondary_fraction))
