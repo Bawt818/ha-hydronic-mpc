@@ -4201,7 +4201,7 @@ def test_overheat_guard_checks_future_step_ceiling_not_step0_eco():
     ]
     sched_sun_h = [[zone_sched_sun[i][k] for i in range(len(cfg.zones))] for k in range(len(dts_sun))]
 
-    fc = [ForecastStep(t_sun + timedelta(hours=h), -4.0, 94.0, "partlycloudy") for h in range(1, 9)]
+    fc = [ForecastStep(t_sun + timedelta(hours=h), -4.0, 75.0, "partlycloudy") for h in range(1, 9)]
     obs = CoupledThermalObserver(cfg, {"living": 21.42, "office": 22.0, "pola": 22.0})
     obs.t_slab = [21.45, 22.0, 22.0]
     tel = TelemetrySnapshot(
@@ -4215,7 +4215,7 @@ def test_overheat_guard_checks_future_step_ceiling_not_step0_eco():
         flow_in_temp=22.0,
         flow_out_temp=22.0,
         outdoor_temp=-4.0,
-        cloud_coverage_pct=94.0,
+        cloud_coverage_pct=75.0,
         weather_condition="partlycloudy",
     )
     dec = opt.decide(
