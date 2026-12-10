@@ -484,6 +484,7 @@ class ControlDecision:
     effective_lower_target_c: dict[str, float] = field(default_factory=dict)
     effective_upper_target_c: dict[str, float] = field(default_factory=dict)
     required_water_temp_c: float | None = None
+    raw_required_water_temp_c: float | None = None
     cycle_trim_active: bool = False
     cycle_trim_offset_k: float | None = None
     hp_control_reason: str = "disabled"

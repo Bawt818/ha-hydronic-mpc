@@ -193,6 +193,7 @@ def _hub_required_water_temp_attrs(
     dec = data.decision
     tuning = coordinator.system_config.tuning
     return {
+        "raw_required_water_temp_c": dec.raw_required_water_temp_c,
         "hp_modulation_type": tuning.hp_modulation_type,
         "hp_target_temp_ref": tuning.hp_target_temp_ref,
         "hp_control_reason": dec.hp_control_reason,

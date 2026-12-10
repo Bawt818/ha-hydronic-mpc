@@ -1,7 +1,10 @@
 """Centralized horizon MPC optimizer facade for heating & passive brine cooling."""
 from __future__ import annotations
 
+import math
 import time
+
+from .comfort import clamp
 
 from .models import (
     ControlDecision,
@@ -119,6 +122,8 @@ class HydronicMPCOptimizer:
         zone_eco_cool: dict[str, float] | None = None,
         zone_presets: dict[str, str] | None = None,
         mid_cycle_closed_ts: dict[str, float] | None = None,
+        prev_required_water_temp_c: float | None = None,
+        tick_dt_s: float = 300.0,
     ) -> ControlDecision:
         t_start = time.perf_counter()
         n = len(config.zones)
@@ -198,6 +203,8 @@ class HydronicMPCOptimizer:
             zone_schedule_h=zone_schedule_h,
             adaptive_cold_setback=adaptive_cold_setback,
             mid_cycle_closed_ts=mid_cycle_closed_ts,
+            prev_required_water_temp_c=prev_required_water_temp_c,
+            tick_dt_s=tick_dt_s,
         )
 
     def _decide_cooling(
@@ -250,6 +257,8 @@ class HydronicMPCOptimizer:
         zone_schedule_h: list[list[ZoneScheduleStep]] | None = None,
         adaptive_cold_setback: bool = True,
         mid_cycle_closed_ts: dict[str, float] | None = None,
+        prev_required_water_temp_c: float | None = None,
+        tick_dt_s: float = 300.0,
     ) -> ControlDecision:
         ctx = build_heating_context(
             config,
@@ -308,7 +317,7 @@ class HydronicMPCOptimizer:
         min_safe_flow_active = any(r == "min_safe_flow_hold" for r in zone_reasons.values())
         thermal_demand = (demand_open_w > 1e-6) or (ctx.open_unctrl_w > 1e-6)
 
-        req_water_temp = compute_required_water_temp(
+        raw_req_water_temp = compute_required_water_temp(
             config,
             observer,
             t_out_h,
@@ -332,6 +341,15 @@ class HydronicMPCOptimizer:
             zone_schedule_h=ctx.zone_schedule_h,
             is_ramp_h=bounds.is_ramp_h,
         )
+        if raw_req_water_temp is not None and prev_required_water_temp_c is not None:
+            alpha = 1.0 - math.exp(-clamp(tick_dt_s, 10.0, 3600.0) / 1500.0)
+            req_water_temp = round(
+                prev_required_water_temp_c
+                + alpha * (raw_req_water_temp - prev_required_water_temp_c),
+                2,
+            )
+        else:
+            req_water_temp = raw_req_water_temp
 
         # Two-layer bounded Heat Pump Curve control + fixed-speed cycle-fatigue shaper
         hp_ctrl: HpControlResult = compute_hp_offset_control(
@@ -377,6 +395,7 @@ class HydronicMPCOptimizer:
             effective_lower_target_c=eff_low,
             effective_upper_target_c=eff_high,
             required_water_temp_c=req_water_temp,
+            raw_required_water_temp_c=raw_req_water_temp,
             cycle_trim_active=hp_ctrl.cycle_trim_active,
             cycle_trim_offset_k=hp_ctrl.cycle_trim_offset_k,
             hp_control_reason=hp_ctrl.reason,

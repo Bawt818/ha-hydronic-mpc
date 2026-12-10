@@ -163,6 +163,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._fatigue_last_ts: float | None = None
         self._cycle_trim_active: bool = False
         self._cycle_trim_offset_k: float | None = None
+        self._req_water_temp_ema: float | None = None
         self._last_known_valves: dict[str, bool] = {}
         self._last_known_uncontrolled_valves: dict[str, bool] = {}
         self._power_gain_ema: dict[str, float] = {}
@@ -342,6 +343,8 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._dhw_ended_ts = float(raw_dhw_ts) if raw_dhw_ts is not None else None
         raw_out_temp = stored.get("last_valid_outdoor_temp")
         self._last_valid_outdoor_temp = float(raw_out_temp) if raw_out_temp is not None else None
+        raw_req_ema = stored.get("req_water_temp_ema")
+        self._req_water_temp_ema = float(raw_req_ema) if raw_req_ema is not None else None
         raw_cal_backup = stored.get("calibration_backup")
         self.calibration_backup = raw_cal_backup if isinstance(raw_cal_backup, dict) else None
         raw_cal_meta = stored.get("last_calibration_meta")
@@ -381,6 +384,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 "was_comp_on": self._was_comp_on,
                 "dhw_ended_ts": self._dhw_ended_ts,
                 "last_valid_outdoor_temp": self._last_valid_outdoor_temp,
+                "req_water_temp_ema": self._req_water_temp_ema,
                 "calibration_backup": self.calibration_backup,
                 "last_calibration_meta": self.last_calibration_meta,
             }
@@ -804,6 +808,11 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             zone_eco_cool=self.zone_eco_targets_cool,
             zone_presets=self.zone_preset_modes,
             mid_cycle_closed_ts=self._mid_cycle_closed_ts,
+            prev_required_water_temp_c=self._req_water_temp_ema,
+            tick_dt_s=dt_s,
+        )
+        self._req_water_temp_ema = (
+            decision.required_water_temp_c if decision.season_mode == "heating" else None
         )
 
         if is_heating_now:
