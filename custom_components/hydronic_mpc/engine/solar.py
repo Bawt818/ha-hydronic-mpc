@@ -110,6 +110,42 @@ def clear_sky_irradiance(elevation_deg: float) -> tuple[float, float, float]:
     return dni, dhi, ghi
 
 
+def decompose_cloudy_irradiance(
+    elevation_deg: float,
+    cloud_coverage_pct: float | None,
+    condition: str | None,
+) -> tuple[float, float, float, float]:
+    """Decompose clear-sky irradiance into energy-conserving (dni, dhi, ghi_eff, trans).
+
+    Under overcast skies direct beam (DNI) collapses toward zero so vertical
+    windows receive diffuse + ground-reflected irradiance rather than phantom beam.
+    """
+    if elevation_deg <= 0.0:
+        return 0.0, 0.0, 0.0, 0.0
+
+    dni_clr, dhi_clr, ghi_clr = clear_sky_irradiance(elevation_deg)
+    trans = cloud_transmittance(cloud_coverage_pct, condition)
+    if ghi_clr <= 0.0:
+        return 0.0, 0.0, 0.0, trans
+
+    df_clr = dhi_clr / ghi_clr
+    kt_rel = max(0.0, min(1.0, (trans - 0.30) / 0.70))
+    beam_clarity = kt_rel ** 1.4
+    if cloud_coverage_pct is not None:
+        c = max(0.0, min(1.0, cloud_coverage_pct / 100.0))
+        beam_clarity = min(beam_clarity, max(0.0, 1.0 - 0.85 * (c ** 1.5)))
+
+    if beam_clarity >= 0.9999 and trans >= 0.9999:
+        return dni_clr, dhi_clr, ghi_clr, 1.0
+
+    ghi_eff = ghi_clr * trans
+    df = min(1.0, max(df_clr, 1.0 - (1.0 - df_clr) * beam_clarity))
+    dhi = ghi_eff * df
+    sin_el = math.sin(elevation_deg * _DEG2RAD)
+    dni = min(dni_clr, max(0.0, ghi_eff - dhi) / max(sin_el, 1e-4))
+    return dni, dhi, ghi_eff, trans
+
+
 def cloud_transmittance(cloud_coverage_pct: float | None, condition: str | None) -> float:
     """Compute cloud transmittance multiplier in [0.18, 1.0]."""
     if cloud_coverage_pct is not None:
@@ -197,13 +233,7 @@ def compute_zone_solar_watts(
 ) -> tuple[dict[str, float], float]:
     """Compute per-zone solar heat gain (W) and effective horizontal GHI (W/m^2)."""
     el_deg, az_deg = solar_position(dt_utc, config.latitude, config.longitude)
-    dni_clr, dhi_clr, ghi_clr = clear_sky_irradiance(el_deg)
-    trans = cloud_transmittance(cloud_coverage_pct, condition)
-
-    dni = dni_clr * trans
-    # Under heavy overcast, more radiation becomes diffuse
-    dhi = (dhi_clr + 0.25 * (dni_clr - dni)) * max(0.25, trans)
-    ghi_eff = ghi_clr * trans
+    dni, dhi, ghi_eff, _ = decompose_cloudy_irradiance(el_deg, cloud_coverage_pct, condition)
 
     out: dict[str, float] = {z.id: 0.0 for z in config.zones}
     if el_deg <= 0.0 or ghi_eff <= 0.0:
@@ -268,11 +298,7 @@ def estimate_pv_watts(
     if el_deg <= 0.0:
         return 0.0
 
-    dni_clr, dhi_clr, ghi_clr = clear_sky_irradiance(el_deg)
-    trans = cloud_transmittance(cloud_coverage_pct, condition)
-    dni = dni_clr * trans
-    dhi = (dhi_clr + 0.25 * (dni_clr - dni)) * max(0.25, trans)
-    ghi_eff = ghi_clr * trans
+    dni, dhi, ghi_eff, _ = decompose_cloudy_irradiance(el_deg, cloud_coverage_pct, condition)
     if ghi_eff <= 0.0:
         return 0.0
 

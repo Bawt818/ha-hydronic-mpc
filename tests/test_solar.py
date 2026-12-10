@@ -14,6 +14,7 @@ from engine.solar import (  # noqa: E402
     clear_sky_irradiance,
     cloud_transmittance,
     compute_zone_solar_watts,
+    decompose_cloudy_irradiance,
     estimate_pv_watts,
     poa_irradiance,
     solar_position,
@@ -160,5 +161,38 @@ def test_fallback_solar_area_windowless_and_superseded_by_window():
     q_sol_win, _ = compute_zone_solar_watts(cfg_win, day_dt, 0.0, "sunny", {}, False, 40.0)
     # North vertical window receives only diffuse + ground reflection (much less than 1.2 * GHI)
     assert 0.0 < q_sol_win["office"] < 0.4 * (1.2 * ghi_eff)
+
+
+def test_decompose_cloudy_irradiance_overcast_eliminates_phantom_beam():
+    dec_noon = datetime(2026, 12, 10, 11, 0, tzinfo=timezone.utc)
+    el_deg, az_deg = solar_position(dec_noon, 52.23, 21.01)
+    assert 10.0 < el_deg < 20.0
+    dni_clr, dhi_clr, ghi_clr = clear_sky_irradiance(el_deg)
+
+    # 100% overcast cloud cover: zero direct beam, vertical south window POA < GHI
+    dni_100, dhi_100, ghi_100, _ = decompose_cloudy_irradiance(el_deg, 100.0, "cloudy")
+    assert dni_100 == 0.0
+    assert abs(dhi_100 - ghi_100) < 1e-9
+    poa_100 = poa_irradiance(el_deg, az_deg, 90.0, 180.0, dni_100, dhi_100, ghi_100)
+    assert poa_100 < ghi_100
+    assert abs(poa_100 / ghi_100 - 0.6) < 1e-6
+
+    # "cloudy" condition without cloud_coverage_pct: near-zero direct beam, POA < GHI
+    dni_cond, dhi_cond, ghi_cond, _ = decompose_cloudy_irradiance(el_deg, None, "cloudy")
+    assert dni_cond < 10.0
+    poa_cond = poa_irradiance(el_deg, az_deg, 90.0, 180.0, dni_cond, dhi_cond, ghi_cond)
+    assert poa_cond < ghi_cond
+
+    # 50% partly cloudy: partial beam, elevated diffuse, horizontal energy balance holds
+    dni_50, dhi_50, ghi_50, _ = decompose_cloudy_irradiance(el_deg, 50.0, "partlycloudy")
+    assert 0.0 < dni_50 < dni_clr
+    assert dhi_50 > dhi_clr * 0.5
+    sin_el = __import__("math").sin(__import__("math").radians(el_deg))
+    assert abs(dni_50 * sin_el + dhi_50 - ghi_50) < 1e-6
+
+    # 0% sunny: exact match with clear-sky irradiance
+    dni_0, dhi_0, ghi_0, trans_0 = decompose_cloudy_irradiance(el_deg, 0.0, "sunny")
+    assert (dni_0, dhi_0, ghi_0, trans_0) == (dni_clr, dhi_clr, ghi_clr, 1.0)
+
 
 
