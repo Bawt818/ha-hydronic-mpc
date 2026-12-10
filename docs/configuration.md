@@ -202,7 +202,7 @@ See [Scheduling & PV Pre-Charging](scheduling-and-pv.md) for full behavioral det
 | **Fixed-Speed Cycle Shaper** | Soft Split Curve Offset (K) | `cycle_soft_trim_offset_k` | `-2.0` |
 | **Fixed-Speed Cycle Shaper** | Hard Fatigue Trim Trigger (minutes) | `cycle_hard_trim_minutes` | `75` |
 | **Fixed-Speed Cycle Shaper** | Hard Fatigue Trim Offset (K) | `cycle_hard_trim_offset_k` | `-3.0` |
-| **Fixed-Speed Cycle Shaper** | Post-Stop Hold Duration (minutes) | `cycle_trim_hold_minutes` | `60` |
+| **Fixed-Speed Cycle Shaper** | Post-Stop Hold Duration (minutes) | `cycle_trim_hold_minutes` | `25` |
 | **Post-DHW Alignment** | Enable Post-DHW Alignment Bonus | `post_dhw_bonus_enabled` | `true` |
 | **Post-DHW Alignment** | Alignment Window Start Delay (minutes) | `post_dhw_delay_minutes` | `10` |
 | **Post-DHW Alignment** | Alignment Window End (minutes) | `post_dhw_window_end_minutes` | `40` |
