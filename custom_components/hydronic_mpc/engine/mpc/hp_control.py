@@ -459,10 +459,13 @@ def _evaluate_cycle_trim(
     config: SystemConfig,
     telemetry: TelemetrySnapshot,
     peaks_6h: list[float],
+    low_0: list[float],
     now_ts: float,
     cur_offset: float,
     required_water_temp_c: float | None,
     all_open_valves: dict[str, bool] | None,
+    demand_open_valves: dict[str, bool] | None,
+    cur_ops: list[float] | None,
     budget_ok: bool,
     can_enter_offset: bool,
     cycle_trim_active: bool,
@@ -483,7 +486,45 @@ def _evaluate_cycle_trim(
     hard_k = round(clamp(tuning.cycle_hard_trim_offset_k, -5.0, -0.5) * 2.0) / 2.0
     soft_k = round(clamp(tuning.cycle_soft_trim_offset_k, -4.0, -0.5) * 2.0) / 2.0
 
+    demand_indices = [
+        i
+        for i, z in enumerate(config.zones)
+        if z.hvac_mode == "heat" and demand_open_valves and demand_open_valves.get(z.id, False)
+    ]
+    weighted_deficit = 0.0
+    if demand_indices and cur_ops is not None:
+        w_sum = sum(config.zones[i].hydraulic_weight for i in demand_indices)
+        weighted_deficit = sum(
+            config.zones[i].hydraulic_weight * max(0.0, low_0[i] - cur_ops[i])
+            for i in demand_indices
+        ) / max(0.1, w_sum)
+    max_pred_underheat = max(
+        (low_0[i] - peaks_6h[i] for i in demand_indices),
+        default=0.0,
+    )
+    deficit_guard = (weighted_deficit >= 0.30) or (max_pred_underheat >= 0.15)
+    severe_deficit = (weighted_deficit >= 0.50) or (max_pred_underheat >= 0.30)
+
     if telemetry.compressor_on:
+        if deficit_guard:
+            if not cycle_trim_active:
+                return None, False, False
+            held = min(
+                cycle_trim_offset_k if cycle_trim_offset_k is not None else soft_k,
+                cur_offset,
+            )
+            return (
+                HpControlResult(
+                    recommended_offset_k=None,
+                    cycle_trim_active=True,
+                    cycle_trim_offset_k=held,
+                    reason="cycle_trim_deficit_hold",
+                    pulse_offset_k=held,
+                ),
+                False,
+                False,
+            )
+
         cycle_age_s = (
             telemetry.compressor_cycle_age_s
             if telemetry.compressor_cycle_age_s is not None
@@ -564,7 +605,10 @@ def _evaluate_cycle_trim(
             )
     elif cycle_trim_active:
         rest_elapsed_s = (now_ts - comp_stopped_ts) if comp_stopped_ts is not None else 0.0
-        hold_elapsed = rest_elapsed_s >= (float(tuning.cycle_trim_hold_minutes) * 60.0)
+        hold_elapsed = (
+            rest_elapsed_s >= (float(tuning.cycle_trim_hold_minutes) * 60.0)
+            or (severe_deficit and rest_elapsed_s >= 1200.0)
+        )
         if not hold_elapsed:
             return (
                 HpControlResult(
@@ -636,10 +680,13 @@ def compute_hp_offset_control(
         config,
         telemetry,
         peaks_6h,
+        low_0,
         now_ts,
         cur_offset,
         required_water_temp_c,
         all_open_valves,
+        demand_open_valves,
+        cur_ops,
         budget_ok,
         can_enter_offset,
         cycle_trim_active,

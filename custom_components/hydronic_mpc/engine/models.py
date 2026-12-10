@@ -292,7 +292,7 @@ class TuningConfig:
     cycle_soft_trim_offset_k: float = -2.0
     cycle_hard_trim_minutes: int = 75
     cycle_hard_trim_offset_k: float = -3.0
-    cycle_trim_hold_minutes: int = 60
+    cycle_trim_hold_minutes: int = 25
     post_dhw_bonus_enabled: bool = True
     post_dhw_delay_minutes: int = 10
     post_dhw_window_end_minutes: int = 40
