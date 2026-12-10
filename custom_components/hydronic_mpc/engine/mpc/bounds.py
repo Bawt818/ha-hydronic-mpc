@@ -17,6 +17,7 @@ from ..thermal import (
 from .horizon import (
     DHW_STATUSES,
     compute_safe_flow_bounds,
+    in_hour_range,
     schedule_phase,
 )
 
@@ -115,6 +116,7 @@ class ComfortBounds:
     is_down_1h_h: list[list[bool]]
     is_mode_eco_h: list[list[bool]]
     has_pv_in_horizon: bool
+    eco_co_open_i: list[bool] = field(default_factory=list)
 
 
 def build_heating_context(
@@ -663,6 +665,32 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
         is_down_1h_h.append(row_down_1h)
         is_mode_eco_h.append(row_mode_eco)
 
+    eco_co_open_i = [False] * n
+    if ctx.schedule_enabled and in_hour_range(ctx.step_local_hours[0], 7.0, tuning.night_start_hour):
+        calling = [
+            ctx.eligible[j] and (ctx.cur_ops[j] < low_h[0][j] or ctx.cur_vec[j])
+            for j in range(n)
+        ]
+        for i in range(n):
+            if not (ctx.eligible[i] and is_eco_hold_h[0][i] and has_setback_i[i]):
+                continue
+            other_calling = any(calling[j] for j in range(n) if j != i)
+            can_co_open = (
+                (not (ctx.is_heating_now and ctx.mid_cycle_mature))
+                and other_calling
+                and (ctx.cur_ops[i] <= low_h[0][i] + 0.15)
+            )
+            already_open_morning = ctx.cur_vec[i] and other_calling
+            if can_co_open or already_open_morning:
+                for k in range(ctx.steps_6h):
+                    if is_eco_hold_h[k][i]:
+                        eco_target_k = comfort_h[k][i] - eff_setback_h[k][i]
+                        relaxed_hi = min(comfort_h[k][i], eco_target_k + 0.30)
+                        if relaxed_hi > high_h[k][i]:
+                            high_h[k][i] = relaxed_hi
+                if can_co_open:
+                    eco_co_open_i[i] = True
+
     return ComfortBounds(
         pv_cov_h=pv_cov_h,
         phase_h=phase_h,
@@ -679,4 +707,5 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
         is_down_1h_h=is_down_1h_h,
         is_mode_eco_h=is_mode_eco_h,
         has_pv_in_horizon=any(cov > 0.25 for cov in pv_cov_h),
+        eco_co_open_i=eco_co_open_i,
     )

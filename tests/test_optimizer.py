@@ -5399,6 +5399,165 @@ def test_mid_cycle_warm_loop_fast_reopen_within_10_min():
     assert dec_expired.zone_reasons["living_room"] in ("dwell_hold_closed", "mid_cycle_open_blocked")
 
 
+def test_morning_eco_co_open_kuba_with_living_room_keeps_overnight_bedrooms_cool():
+    """Morning (>=07:00) Eco zones near floor co-open with calling zones up to +0.30 C; overnight stays strict."""
+    from engine.schedule import ZoneScheduleStep
+
+    zones = [
+        ZoneConfig(
+            id="living_room",
+            name="Living Room",
+            temp_entity="sensor.t_lr",
+            valve_entities=["switch.v_lr"],
+            hydraulic_weight=9.1,
+            c_slab_mj_k=35.28,
+            c_air_mj_k=11.76,
+            g_sa_wk=752.2,
+            u_out_wk=30.9,
+            target_heat_c=22.6,
+            eco_heat_c=22.2,
+            night_setback_c=0.4,
+        ),
+        ZoneConfig(
+            id="kuba",
+            name="Kuba",
+            temp_entity="sensor.t_ku",
+            valve_entities=["switch.v_ku"],
+            hydraulic_weight=2.4,
+            c_slab_mj_k=15.54,
+            c_air_mj_k=5.18,
+            g_sa_wk=287.1,
+            u_out_wk=19.8,
+            target_heat_c=20.5,
+            eco_heat_c=19.7,
+            night_setback_c=0.8,
+        ),
+        ZoneConfig(
+            id="bedroom",
+            name="Bedroom",
+            temp_entity="sensor.t_be",
+            valve_entities=["switch.v_be"],
+            hydraulic_weight=2.4,
+            c_slab_mj_k=15.54,
+            c_air_mj_k=5.18,
+            g_sa_wk=287.1,
+            u_out_wk=19.8,
+            target_heat_c=19.8,
+            eco_heat_c=19.0,
+            night_setback_c=0.8,
+        ),
+    ]
+    cfg = SystemConfig(
+        latitude=51.82,
+        longitude=19.57,
+        zones=zones,
+        tuning=TuningConfig(
+            always_on_weight=6.0,
+            min_active_flow_weight=2.5,
+            min_dwell_minutes=25,
+            switch_penalty=0.015,
+        ),
+    )
+    opt = HydronicMPCOptimizer()
+
+    # 1) 08:57 CET: Living Room calls below floor (21.92 C), Kuba is right at Eco floor (19.68 vs 19.69 C),
+    #    Bedroom is well above Eco (+0.30 C above floor). Kuba co-opens with ceiling eco+0.30; Bedroom stays closed.
+    t_morn = datetime(2026, 12, 10, 7, 57, tzinfo=timezone.utc)  # 08:57 CET
+    fc = [ForecastStep(t_morn + timedelta(hours=h), 0.5, 85.0, "cloudy") for h in range(1, 9)]
+    sched_morn = [
+        [
+            ZoneScheduleStep(
+                mode="eco",
+                target_c=z.eco_heat_c,
+                hrs_to_step_up=7.0 - 0.5 * k,
+                next_up_target_c=z.target_heat_c,
+            )
+            for z in zones
+        ]
+        for k in range(16)
+    ]
+    obs_morn = CoupledThermalObserver(cfg, {"living_room": 21.92, "kuba": 19.68, "bedroom": 19.30})
+    obs_morn.t_slab = [22.10, 19.80, 19.35]
+    obs_morn.d_bias = [-120.0, -110.0, -40.0]
+    tel_morn = TelemetrySnapshot(
+        timestamp_utc=t_morn,
+        zone_temps={"living_room": 21.92, "kuba": 19.68, "bedroom": 19.30},
+        zone_humidities={},
+        valve_open={z.id: False for z in zones},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=23.0,
+        flow_out_temp=23.0,
+        outdoor_temp=0.5,
+        cloud_coverage_pct=85.0,
+        weather_condition="cloudy",
+    )
+    dec_morn = opt.decide(
+        cfg,
+        obs_morn,
+        tel_morn,
+        fc,
+        {z.id: False for z in zones},
+        {},
+        t_morn.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+        zone_schedule_h=sched_morn,
+        adaptive_cold_setback=False,
+    )
+    assert dec_morn.recommended_valves["living_room"] is True
+    assert dec_morn.recommended_valves["kuba"] is True
+    assert dec_morn.recommended_valves["bedroom"] is False
+    assert abs(dec_morn.effective_upper_target_c["kuba"] - 20.00) < 0.02
+
+    # 2) 03:30 CET & 06:00 CET: overnight Eco ceiling stays strictly eco_target + deadband (no morning relaxation)
+    for utc_h in (2, 5):  # 03:30 CET, 06:30 CET? Wait: 05:00 UTC = 06:00 CET
+        t_night = datetime(2026, 12, 10, utc_h, 30 if utc_h == 2 else 0, tzinfo=timezone.utc)
+        sched_night = [
+            [
+                ZoneScheduleStep(
+                    mode="eco",
+                    target_c=z.eco_heat_c,
+                    hrs_to_step_up=12.5 - 0.5 * k,
+                    next_up_target_c=z.target_heat_c,
+                )
+                for z in zones
+            ]
+            for k in range(16)
+        ]
+        tel_night = TelemetrySnapshot(
+            timestamp_utc=t_night,
+            zone_temps={"living_room": 21.92, "kuba": 19.68, "bedroom": 19.30},
+            zone_humidities={},
+            valve_open={z.id: False for z in zones},
+            compressor_on=False,
+            hp_status="no_request",
+            hp_heat_output_w=0.0,
+            flow_in_temp=23.0,
+            flow_out_temp=23.0,
+            outdoor_temp=0.5,
+            cloud_coverage_pct=85.0,
+            weather_condition="cloudy",
+        )
+        dec_night = opt.decide(
+            cfg,
+            obs_morn,
+            tel_night,
+            [ForecastStep(t_night + timedelta(hours=h), 0.5, 85.0, "cloudy") for h in range(1, 9)],
+            {z.id: False for z in zones},
+            {},
+            t_night.timestamp(),
+            season_mode="heating",
+            schedule_enabled=True,
+            local_tz_name="Europe/Warsaw",
+            zone_schedule_h=sched_night,
+            adaptive_cold_setback=False,
+        )
+        assert dec_night.effective_upper_target_c["kuba"] <= 19.86
+
+
 
 
 

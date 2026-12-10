@@ -338,7 +338,19 @@ def _score_candidate_terminal(
                 and ctx.cur_ops[i] < bounds.comfort_h[0][i]
                 and max(ctx.cur_ops[i], peaks[i]) <= bounds.high_h[0][i]
             )
-            cost -= (tuning.switch_penalty + 0.025) * ev_ready_count
+            eco_co_ready_count = sum(
+                1
+                for i, (z, u) in enumerate(zip(config.zones, cand))
+                if u
+                and z.hvac_mode == "heat"
+                and bounds.eco_co_open_i[i]
+                and max(ctx.cur_ops[i], peaks[i]) <= bounds.high_h[0][i]
+                and any(
+                    cand[j] and j != i and (ctx.cur_ops[j] < bounds.low_h[0][j] or ctx.cur_vec[j])
+                    for j in range(n)
+                )
+            )
+            cost -= (tuning.switch_penalty + 0.025) * (ev_ready_count + eco_co_ready_count)
 
     # Night / Eco coast-down: proactively close setback zones comfortably above floor
     if ctx.schedule_enabled:
@@ -487,11 +499,13 @@ def evaluate_candidates(
     hrs_to_ev_h = bounds.hrs_to_ev_h
     sync_ramp_h = bounds.sync_ramp_h
     has_pv_in_horizon = bounds.has_pv_in_horizon
+    eco_co_open_i = bounds.eco_co_open_i
     schedule_enabled = ctx.schedule_enabled
     use_zone_sched = ctx.use_zone_sched
     n_steps = ctx.n_steps
     steps_6h = ctx.steps_6h
-    guard_cutoff = ctx.commit_steps + 2
+    commit_steps = ctx.commit_steps
+    guard_cutoff = commit_steps + 2
     overheat_w = tuning.overheat_weight
     underheat_w = tuning.underheat_weight
     underheat_w_guard = underheat_w * 2.5
@@ -586,12 +600,14 @@ def evaluate_candidates(
                     cost += 0.04 * elec_price_k * p_frac_k
                 if use_zone_sched:
                     open_setback_w_k = 0.0
+                    any_other_open = sum(1 for u_val in u_k if u_val) > 1
                     for i in range(n):
                         if (
                             u_k[i]
                             and eco_hold_k[i]  # type: ignore[index]
                             and has_setback_i[i]
                             and prev_ops[i] >= low_k[i]
+                            and not (k < commit_steps and eco_co_open_i[i] and any_other_open)
                         ):
                             open_setback_w_k += hyd_w[i]
                     if open_setback_w_k > 0.0:
@@ -602,8 +618,14 @@ def evaluate_candidates(
                     and hrs_to_ev_h[k] > sync_ramp_h
                 ):
                     open_setback_w_k = 0.0
+                    any_other_open = sum(1 for u_val in u_k if u_val) > 1
                     for i in range(n):
-                        if u_k[i] and night_sb_pos[i] and prev_ops[i] >= low_k[i]:
+                        if (
+                            u_k[i]
+                            and night_sb_pos[i]
+                            and prev_ops[i] >= low_k[i]
+                            and not (k < commit_steps and eco_co_open_i[i] and any_other_open)
+                        ):
                             open_setback_w_k += hyd_w[i]
                     if open_setback_w_k > 0.0:
                         cost += 0.012 * (open_setback_w_k * inv_max_ctrl_w)
