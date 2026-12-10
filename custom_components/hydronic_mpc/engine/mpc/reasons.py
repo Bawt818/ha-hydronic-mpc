@@ -141,17 +141,33 @@ def classify_zone_reasons(
             else:
                 zone_reasons[z.id] = "flow_buddy"
         else:
-            if held_by_dwell and ctx.cur_ops[i] < bounds.low_h[0][i]:
+            closed_mc_ts = ctx.mid_cycle_closed_ts.get(z.id)
+            fast_reopen_i = (
+                ctx.is_heating_now
+                and (not ctx.cur_vec[i])
+                and closed_mc_ts is not None
+                and 0.0 <= (ctx.now_ts - closed_mc_ts) <= 600.0
+                and ctx.cur_ops[i] < bounds.low_h[0][i]
+                and coast_peak_i <= bounds.high_h[0][i]
+            )
+            open_thresh_i = (
+                bounds.comfort_h[0][i] - tuning.deadband_c - 0.25
+                if (ctx.schedule_enabled and bounds.is_ramp_h[0][i])
+                else (
+                    bounds.low_h[0][i] - 0.50
+                    if ctx.schedule_enabled
+                    else z.target_heat_c - 0.50
+                )
+            )
+            if held_by_dwell and (not fast_reopen_i) and ctx.cur_ops[i] < bounds.low_h[0][i]:
                 zone_reasons[z.id] = "dwell_hold_closed"
             elif (
                 not ctx.cur_vec[i]
                 and tuning.mid_cycle_open_penalty > 0.0
                 and ctx.is_heating_now
                 and ctx.mid_cycle_mature
-                and (
-                    ctx.cur_open_w == 0.0
-                    or (ctx.cur_open_w + ctx.open_unctrl_w) >= tuning.min_active_flow_weight
-                )
+                and (not fast_reopen_i)
+                and ctx.cur_ops[i] > open_thresh_i
                 and ctx.cur_ops[i] < bounds.comfort_h[0][i]
             ):
                 zone_reasons[z.id] = "mid_cycle_open_blocked"

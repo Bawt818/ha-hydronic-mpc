@@ -166,6 +166,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._last_known_valves: dict[str, bool] = {}
         self._last_known_uncontrolled_valves: dict[str, bool] = {}
         self._power_gain_ema: dict[str, float] = {}
+        self._mid_cycle_closed_ts: dict[str, float] = {}
         self._last_comp_on: bool = False
         self._last_hp_status: str = "no_request"
         self._last_cooling_active: bool = False
@@ -771,6 +772,14 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
 
         opt_valves, opt_last_change = self._prepare_optimizer_valves(telemetry.valve_open)
 
+        is_heating_now = telemetry.compressor_on and telemetry.hp_status.lower() == "heating"
+        if not is_heating_now:
+            self._mid_cycle_closed_ts.clear()
+        else:
+            for z in self.system_config.zones:
+                if opt_valves.get(z.id, False):
+                    self._mid_cycle_closed_ts.pop(z.id, None)
+
         zone_schedule_h = await self._build_zone_schedule_horizon(now_utc)
         decision = self.optimizer.decide(
             self.system_config,
@@ -793,7 +802,17 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             adaptive_cold_setback=self.adaptive_cold_setback_enabled,
             zone_eco_cool=self.zone_eco_targets_cool,
             zone_presets=self.zone_preset_modes,
+            mid_cycle_closed_ts=self._mid_cycle_closed_ts,
         )
+
+        if is_heating_now:
+            for z in self.system_config.zones:
+                was_open = opt_valves.get(z.id, False)
+                now_open = decision.recommended_valves.get(z.id, False)
+                if was_open and not now_open:
+                    self._mid_cycle_closed_ts[z.id] = now_ts
+                elif (not was_open) and now_open:
+                    self._mid_cycle_closed_ts.pop(z.id, None)
 
         self._update_shadow_valves(decision, opt_valves, now_ts)
         await self._apply_decision(decision, telemetry, now_ts)

@@ -399,8 +399,18 @@ def _score_candidate_terminal(
     for i, z in enumerate(config.zones):
         if cand[i] != ctx.cur_vec[i]:
             cost += tuning.switch_penalty
-            if (ctx.now_ts - ctx.last_change_ts.get(z.id, 0.0)) < ctx.dwell_s:
-                cost += 0.35
+            closed_mc_ts = ctx.mid_cycle_closed_ts.get(z.id)
+            fast_reopen = (
+                ctx.is_heating_now
+                and (not ctx.cur_vec[i])
+                and closed_mc_ts is not None
+                and 0.0 <= (ctx.now_ts - closed_mc_ts) <= 600.0
+                and ctx.cur_ops[i] < bounds.low_h[0][i]
+                and peaks[i] <= bounds.high_h[0][i]
+            )
+            if not (cand[i] and fast_reopen):
+                if (ctx.now_ts - ctx.last_change_ts.get(z.id, 0.0)) < ctx.dwell_s:
+                    cost += 0.35
             if ctx.is_heating_now and ctx.cur_vec[i] and not cand[i]:
                 in_setback_hold = (
                     ctx.schedule_enabled
@@ -429,15 +439,12 @@ def _score_candidate_terminal(
                     bounds.comfort_h[0][i] - tuning.deadband_c - 0.25
                     if (ctx.schedule_enabled and bounds.is_ramp_h[0][i])
                     else (
-                        bounds.low_h[0][i] - 0.20
+                        bounds.low_h[0][i] - 0.50
                         if ctx.schedule_enabled
                         else z.target_heat_c - 0.50
                     )
                 )
-                if ctx.cur_ops[i] > open_thresh and (
-                    ctx.cur_open_w == 0.0
-                    or (ctx.cur_open_w + ctx.open_unctrl_w) >= tuning.min_active_flow_weight
-                ):
+                if ctx.cur_ops[i] > open_thresh and not fast_reopen:
                     cost += tuning.mid_cycle_open_penalty
 
     return cost

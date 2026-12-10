@@ -1065,3 +1065,37 @@ def test_pv_forecast_does_not_trigger_morning_floor_forgiveness():
     )
     b_sun = build_comfort_bounds(ctx_sun)
     assert b_sun.low_h[0][0] < b_no_pv.low_h[0][0] - 0.15
+
+
+def test_pv_precharge_ceiling_carries_over_after_pv_ends():
+    """PV pre-charge upper bound carries across later Eco steps so stored slab heat does not trip overheat_guard."""
+    ts = datetime(2026, 12, 10, 9, 0, tzinfo=timezone.utc)  # 10:00 CET
+    config, obs = _make_two_zone_system()
+    config.zones[0].target_heat_c = 22.6
+    config.zones[0].eco_heat_c = 22.2
+    config.zones[0].night_setback_c = 0.4
+    config.zones[0].pv_precharge_max_c = 0.35
+    sched = [
+        [
+            ZoneScheduleStep(mode="eco", target_c=22.2, hrs_to_step_up=6.0 - 0.5 * k, next_up_target_c=22.6)
+            for _ in config.zones
+        ]
+        for k in range(16)
+    ]
+    # PV surplus active for k=0..2 (1.5h), then drops below threshold (0 W) for k>=3 while still Eco
+    pv = [1500.0, 1200.0, 800.0] + [0.0] * 13
+    tel = _make_telemetry(ts, outdoor_temp=1.0, living_temp=22.1, office_temp=21.7)
+    ctx = _make_ctx(
+        config,
+        obs,
+        tel,
+        t_out_val=1.0,
+        schedule_enabled=True,
+        zone_schedule_h=sched,
+        pv_surplus=pv,
+        adaptive_cold_setback=False,
+    )
+    bounds = build_comfort_bounds(ctx)
+    assert bounds.high_h[0][0] >= 22.80
+    # Step k=4 (Eco hold after PV drops) must retain the PV pre-charge ceiling instead of snapping to 22.35
+    assert bounds.high_h[4][0] >= bounds.high_h[0][0] - 1e-9

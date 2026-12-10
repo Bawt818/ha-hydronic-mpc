@@ -1,7 +1,7 @@
 """Heating MPC per-tick context and horizon comfort-bound builder."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 
 from ..comfort import OperativeTempCoeffs, clamp, prepare_operative_temp_coeffs, zone_window_u_pair
@@ -87,6 +87,7 @@ class HeatingContext:
     q_per_w_h: tuple[float, ...]
     ts_eq_h: tuple[tuple[float, ...], ...]
     active_actual_w: float
+    mid_cycle_closed_ts: dict[str, float] = field(default_factory=dict)
 
     def zone_t_op(
         self, i: int, ta_i: float, ts_i: float, t_win: float, t_wall: float
@@ -132,6 +133,7 @@ def build_heating_context(
     now_ts: float,
     zone_schedule_h: list[list[ZoneScheduleStep]] | None = None,
     adaptive_cold_setback: bool = True,
+    mid_cycle_closed_ts: dict[str, float] | None = None,
 ) -> HeatingContext:
     """Build per-tick heating MPC context from telemetry, observer state, and horizon inputs."""
     n = len(config.zones)
@@ -347,6 +349,7 @@ def build_heating_context(
         q_per_w_h=q_per_w_h,
         ts_eq_h=ts_eq_h,
         active_actual_w=active_actual_w,
+        mid_cycle_closed_ts=dict(mid_cycle_closed_ts) if mid_cycle_closed_ts else {},
     )
 
 
@@ -453,6 +456,7 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
         )
 
     saw_comfort = [False] * n
+    pv_peak_high = [0.0] * n
     for k in range(n_steps):
         row_low: list[float] = []
         row_high: list[float] = []
@@ -527,8 +531,12 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
                         high_val = sk.target_c + max(
                             tuning.deadband_c, z.pv_precharge_max_c * pv_cov_h[k]
                         )
+                        if high_val > pv_peak_high[i]:
+                            pv_peak_high[i] = high_val
                     else:
                         high_val = sk.target_c + maint_upper_db
+                        if pv_peak_high[i] > high_val:
+                            high_val = pv_peak_high[i]
                     row_eco_hold.append(False)
                     row_ramp.append(False)
                     row_down_1h.append(down_1h_k)
@@ -552,6 +560,8 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
                         high_val = comfort_ref + max(
                             tuning.deadband_c, z.pv_precharge_max_c * pv_cov_h[k]
                         )
+                        if high_val > pv_peak_high[i]:
+                            pv_peak_high[i] = high_val
                     elif up_ahead_k and pv_cov_h[0] <= 0.25:
                         high_val = comfort_ref
                     elif saw_comfort[i]:
@@ -560,6 +570,8 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
                         high_val = comfort_ref
                     else:
                         high_val = eco_target + tuning.deadband_c
+                    if pv_peak_high[i] > high_val:
+                        high_val = pv_peak_high[i]
                     row_eco_hold.append((not up_ahead_k) and pv_cov_h[k] <= 0.25)
                     row_ramp.append(up_ahead_k and pv_cov_h[0] <= 0.25)
                     row_down_1h.append(False)
@@ -571,8 +583,12 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
                     high_val = z.target_heat_c + max(
                         tuning.deadband_c, z.pv_precharge_max_c * pv_cov_h[k]
                     )
+                    if high_val > pv_peak_high[i]:
+                        pv_peak_high[i] = high_val
                 else:
                     high_val = z.target_heat_c + maint_upper_db
+                    if pv_peak_high[i] > high_val:
+                        high_val = pv_peak_high[i]
                 row_eco_hold.append(False)
                 row_ramp.append(False)
                 row_down_1h.append(False)
@@ -598,6 +614,8 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
                         if hrs_to_night_h[k] <= 1.0
                         else maint_upper_db
                     )
+                    if hrs_to_night_h[k] > 1.0 and pv_peak_high[i] > high_val:
+                        high_val = pv_peak_high[i]
                     row_eco_hold.append(False)
                     row_ramp.append(False)
                     row_down_1h.append(hrs_to_night_h[k] <= 1.0)
@@ -619,10 +637,14 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
                         high_val = z.target_heat_c + max(
                             tuning.deadband_c, z.pv_precharge_max_c * pv_cov_h[k]
                         )
+                        if high_val > pv_peak_high[i]:
+                            pv_peak_high[i] = high_val
                     elif hrs_to_ev_h[k] > sync_ramp_h and pv_cov_h[0] <= 0.25:
                         high_val = night_target + tuning.deadband_c
                     else:
                         high_val = z.target_heat_c
+                    if pv_peak_high[i] > high_val:
+                        high_val = pv_peak_high[i]
                     up_day = hrs_to_ev_h[k] <= sync_ramp_h
                     row_eco_hold.append((not up_day) and pv_cov_h[k] <= 0.25)
                     row_ramp.append(up_day and pv_cov_h[0] <= 0.25)

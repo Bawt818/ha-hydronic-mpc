@@ -118,6 +118,7 @@ class HydronicMPCOptimizer:
         adaptive_cold_setback: bool = True,
         zone_eco_cool: dict[str, float] | None = None,
         zone_presets: dict[str, str] | None = None,
+        mid_cycle_closed_ts: dict[str, float] | None = None,
     ) -> ControlDecision:
         t_start = time.perf_counter()
         n = len(config.zones)
@@ -196,6 +197,7 @@ class HydronicMPCOptimizer:
             comp_stopped_ts=comp_stopped_ts,
             zone_schedule_h=zone_schedule_h,
             adaptive_cold_setback=adaptive_cold_setback,
+            mid_cycle_closed_ts=mid_cycle_closed_ts,
         )
 
     def _decide_cooling(
@@ -210,6 +212,7 @@ class HydronicMPCOptimizer:
         t_start: float,
         zone_eco_cool: dict[str, float] | None = None,
         zone_presets: dict[str, str] | None = None,
+        mid_cycle_closed_ts: dict[str, float] | None = None,
     ) -> ControlDecision:
         return decide_cooling(
             config,
@@ -246,6 +249,7 @@ class HydronicMPCOptimizer:
         comp_stopped_ts: float | None = None,
         zone_schedule_h: list[list[ZoneScheduleStep]] | None = None,
         adaptive_cold_setback: bool = True,
+        mid_cycle_closed_ts: dict[str, float] | None = None,
     ) -> ControlDecision:
         ctx = build_heating_context(
             config,
@@ -263,6 +267,7 @@ class HydronicMPCOptimizer:
             now_ts,
             zone_schedule_h=zone_schedule_h,
             adaptive_cold_setback=adaptive_cold_setback,
+            mid_cycle_closed_ts=mid_cycle_closed_ts,
         )
         bounds = build_comfort_bounds(ctx)
 

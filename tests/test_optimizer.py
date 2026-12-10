@@ -5183,6 +5183,222 @@ def test_eco_hold_below_floor_opens_despite_midday_solar_and_pv_forecast():
     assert dec.zone_reasons["office"] == "heating_demand"
 
 
+def test_mid_cycle_open_not_bypassed_when_small_zones_close():
+    """Closing small zones late in a heating cycle must not unlock cold large loops mid-cycle."""
+    from engine.schedule import ZoneScheduleStep
+
+    zones = [
+        ZoneConfig(
+            id="living_room",
+            name="Living Room",
+            temp_entity="sensor.t_lr",
+            valve_entities=["switch.v_lr"],
+            hydraulic_weight=9.1,
+            c_slab_mj_k=35.28,
+            c_air_mj_k=11.76,
+            g_sa_wk=752.2,
+            u_out_wk=30.9,
+            target_heat_c=22.6,
+            eco_heat_c=22.2,
+            night_setback_c=0.4,
+        ),
+        ZoneConfig(
+            id="pola",
+            name="Pola",
+            temp_entity="sensor.t_po",
+            valve_entities=["switch.v_po"],
+            hydraulic_weight=2.4,
+            c_slab_mj_k=15.54,
+            c_air_mj_k=5.18,
+            g_sa_wk=287.1,
+            u_out_wk=19.8,
+            target_heat_c=21.4,
+            eco_heat_c=20.6,
+            night_setback_c=0.8,
+        ),
+    ]
+    cfg = SystemConfig(
+        latitude=51.82,
+        longitude=19.57,
+        zones=zones,
+        tuning=TuningConfig(
+            always_on_weight=6.0,
+            min_active_flow_weight=2.5,
+            mid_cycle_open_penalty=0.50,
+            min_dwell_minutes=25,
+        ),
+    )
+    opt = HydronicMPCOptimizer()
+    t0 = datetime(2026, 12, 10, 10, 10, tzinfo=timezone.utc)  # 11:10 CET
+    fc = [ForecastStep(t0 + timedelta(hours=h), 1.0, 70.0, "cloudy") for h in range(1, 9)]
+    sched = [
+        [
+            ZoneScheduleStep(
+                mode="eco",
+                target_c=z.eco_heat_c,
+                hrs_to_step_up=5.0 - 0.5 * k,
+                next_up_target_c=z.target_heat_c,
+            )
+            for z in zones
+        ]
+        for k in range(16)
+    ]
+
+    # Only Pola (2.4 < min_active_flow_weight=2.5) is open late in a mature heating cycle (70 min).
+    # Living Room (22.02 C vs low ~22.15 C, above low_h - 0.50 C) must stay mid_cycle_open_blocked.
+    obs = CoupledThermalObserver(cfg, {"living_room": 22.02, "pola": 20.55})
+    obs.t_slab = [22.10, 20.80]
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living_room": 22.02, "pola": 20.55},
+        zone_humidities={},
+        valve_open={"living_room": False, "pola": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=10500.0,
+        flow_in_temp=31.0,
+        flow_out_temp=27.0,
+        outdoor_temp=1.0,
+        cloud_coverage_pct=70.0,
+        weather_condition="cloudy",
+        heating_cycle_age_s=4200.0,
+    )
+    dec = opt.decide(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {"living_room": False, "pola": True},
+        {"living_room": t0.timestamp() - 3600.0, "pola": t0.timestamp() - 3600.0},
+        t0.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+        zone_schedule_h=sched,
+        adaptive_cold_setback=True,
+    )
+    assert dec.recommended_valves["living_room"] is False
+    assert dec.zone_reasons["living_room"] == "mid_cycle_open_blocked"
+
+
+def test_mid_cycle_warm_loop_fast_reopen_within_10_min():
+    """A zone closed mid-cycle can reopen within 10 min once below floor, bypassing dwell & mid-cycle lock."""
+    from engine.schedule import ZoneScheduleStep
+
+    zones = [
+        ZoneConfig(
+            id="living_room",
+            name="Living Room",
+            temp_entity="sensor.t_lr",
+            valve_entities=["switch.v_lr"],
+            hydraulic_weight=9.1,
+            c_slab_mj_k=35.28,
+            c_air_mj_k=11.76,
+            g_sa_wk=752.2,
+            u_out_wk=30.9,
+            target_heat_c=22.6,
+            eco_heat_c=22.2,
+            night_setback_c=0.4,
+        ),
+        ZoneConfig(
+            id="office",
+            name="Office",
+            temp_entity="sensor.t_of",
+            valve_entities=["switch.v_of"],
+            hydraulic_weight=1.0,
+            c_slab_mj_k=5.04,
+            c_air_mj_k=1.68,
+            g_sa_wk=84.0,
+            u_out_wk=7.8,
+            target_heat_c=22.3,
+            eco_heat_c=21.7,
+            night_setback_c=0.6,
+        ),
+    ]
+    cfg = SystemConfig(
+        latitude=51.82,
+        longitude=19.57,
+        zones=zones,
+        tuning=TuningConfig(
+            always_on_weight=6.0,
+            min_active_flow_weight=2.5,
+            mid_cycle_open_penalty=0.50,
+            min_dwell_minutes=25,
+        ),
+    )
+    opt = HydronicMPCOptimizer()
+    t0 = datetime(2026, 12, 10, 9, 15, tzinfo=timezone.utc)  # 10:15 CET
+    fc = [ForecastStep(t0 + timedelta(hours=h), 1.0, 80.0, "cloudy") for h in range(1, 9)]
+    sched = [
+        [
+            ZoneScheduleStep(
+                mode="eco",
+                target_c=z.eco_heat_c,
+                hrs_to_step_up=6.0 - 0.5 * k,
+                next_up_target_c=z.target_heat_c,
+            )
+            for z in zones
+        ]
+        for k in range(16)
+    ]
+
+    obs = CoupledThermalObserver(cfg, {"living_room": 21.95, "office": 21.95})
+    obs.t_slab = [22.10, 22.05]
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living_room": 21.95, "office": 21.95},
+        zone_humidities={},
+        valve_open={"living_room": False, "office": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=10500.0,
+        flow_in_temp=31.0,
+        flow_out_temp=27.0,
+        outdoor_temp=1.0,
+        cloud_coverage_pct=80.0,
+        weather_condition="cloudy",
+        heating_cycle_age_s=2400.0,
+    )
+
+    # Closed 5 min ago (300s <= 600s) -> warm-loop grace bypasses 25m dwell and 0.50 mid-cycle open penalty
+    dec_grace = opt.decide(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {"living_room": False, "office": True},
+        {"living_room": t0.timestamp() - 300.0, "office": t0.timestamp() - 2400.0},
+        t0.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+        zone_schedule_h=sched,
+        adaptive_cold_setback=True,
+        mid_cycle_closed_ts={"living_room": t0.timestamp() - 300.0},
+    )
+    assert dec_grace.recommended_valves["living_room"] is True
+    assert dec_grace.zone_reasons["living_room"] == "heating_demand"
+
+    # Closed 15 min ago (900s > 600s) -> grace expired, stays locked mid-cycle
+    dec_expired = opt.decide(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {"living_room": False, "office": True},
+        {"living_room": t0.timestamp() - 900.0, "office": t0.timestamp() - 2400.0},
+        t0.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+        zone_schedule_h=sched,
+        adaptive_cold_setback=True,
+        mid_cycle_closed_ts={"living_room": t0.timestamp() - 900.0},
+    )
+    assert dec_expired.recommended_valves["living_room"] is False
+    assert dec_expired.zone_reasons["living_room"] in ("dwell_hold_closed", "mid_cycle_open_blocked")
+
+
 
 
 
