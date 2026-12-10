@@ -86,7 +86,7 @@ Hydronic Coupled MPC creates **one central Hub device** and **one Device per con
 | `coast_to_target` | Closed | Slightly below target now, but existing slab inertia / solar gain will coast the room back to target without opening the valve. |
 | `deferred` | Closed | Slightly below target, but the 8-hour optimizer found closing now has lower total cost (e.g., switching/hydraulic penalty outweighs minor deficit). |
 | `min_flow_blocked` | Closed | Room wants heat, but its `hydraulic_weight` alone is below `min_active_flow_weight` and no other room can safely pair with it right now. |
-| `mid_cycle_open_blocked` | Closed | Kept closed while a mature heating cycle is already running (`mid_cycle_open_penalty`) to avoid perturbing the active cycle. |
+| `mid_cycle_open_blocked` | Closed | Kept closed while a mature heating cycle is already running (`mid_cycle_open_penalty`) to avoid perturbing the active cycle (bypassed only for deep `> 0.50 °C` deficits, hard safe-flow, or a 10-minute warm-loop reopen grace after a brief mid-cycle closure). |
 | `dwell_hold_closed` | Closed | Recently closed and held closed until `min_dwell_minutes` elapses. |
 | `hvac_off` | Closed | Zone `climate` entity is set to `off` (or season mode does not match zone HVAC mode). |
 | `sensor_unhealthy_hold` | Hold | Room temperature sensor is unavailable/stale; holding last safe valve state. |

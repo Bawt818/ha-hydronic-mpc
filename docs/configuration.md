@@ -139,7 +139,7 @@ Model known non-UFH heat sources (gaming PCs, server racks, ovens, dryers, wood 
 
 | Field | Key | Default | Guidance |
 | :--- | :--- | :---: | :--- |
-| **Heat Source Type** | `gain_type` | `power_sensor` | `power_sensor` (reads live Watts from a `sensor.*`) or `state_step` (injects `fixed_watts` whenever the entity is in `active_states`). |
+| **Heat Source Type** | `gain_type` | `power_sensor` | `power_sensor` (reads live Watts from a `sensor.*`, smoothed with a 20-minute EMA to reflect cavity lag while preserving total Wh, with excess above `300 W` decaying as a 10-minute burst in the MPC horizon) or `state_step` (injects `fixed_watts` un-filtered whenever the entity is in `active_states`). |
 | **Gain Name** | `name` | — | Label (e.g., `Office PC`, `Kitchen Oven`). |
 | **Primary Zone** | `zone_id` | — | Zone where the heat is primarily released. |
 | **Source Entity** | `entity_id` | — | Power `sensor.*` (for `power_sensor`) or state entity (for `state_step`). |
@@ -214,6 +214,9 @@ See [Scheduling & PV Pre-Charging](scheduling-and-pv.md) for full behavioral det
 | **Expert Weights** | Valve Switch Penalty | `switch_penalty` | `0.015` |
 | **Expert Weights** | Mid-Cycle Valve Close Penalty | `mid_cycle_close_penalty` | `0.0` |
 | **Expert Weights** | Mid-Cycle Valve Open Penalty | `mid_cycle_open_penalty` | `0.5` |
+
+> [!NOTE]
+> Once a heating cycle is mature (`>= 5 min`), `mid_cycle_open_penalty` remains enforced even if smaller zones close mid-cycle, preventing large cold loops from dumping chilled water near the end of a compressor run (except for emergency deficits `> 0.50 °C` below floor, hard safe-flow padding, or a one-time 10-minute warm-loop grace if the same zone closed mid-cycle).
 | **Expert Weights** | Cold Wall/Window Radiant Factor | `envelope_radiant_coeff` | `1.0` |
 
 See [Tuning, Advanced Features & Troubleshooting](tuning-and-advanced.md) for what each parameter does and when to adjust it.

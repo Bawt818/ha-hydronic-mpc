@@ -59,9 +59,10 @@ You can inspect which source is active and when the next transition occurs on `s
 Because the optimizer reads the schedule across the full 8-hour horizon:
 
 - **Predictive Night / Eco Coast-Down (`night_coast_down`):** Proactively closes setback zones while operative temperature is still above the effective Eco floor so you do not waste a heating cycle right before or during Eco, without starving rooms that drop below their Eco floor.
+- **Morning Eco Cycle-Start Co-Opening:** From `07:00` until bedtime, when another zone starts a heating cycle, Eco zones already within `0.15 °C` of their Eco floor can co-open with the cycle (up to `min(comfort_target, eco_target + 0.30 °C)`) so rooms like bedrooms/studies don't miss a morning heat-pump cycle, while overnight (`< 07:00`) ceilings remain strictly capped at `eco_target + deadband_c`.
 - **Synchronized Pre-Heat Ramp-Up (`ramp_co_open`):** Before an upcoming Eco → Comfort step-up, the optimizer begins warming rooms ahead of time so operative temperature arrives on schedule—coordinating rooms together so small rooms don't short-cycle the heat pump alone.
 - **Daytime Deferral (`day_deferral`):** In the legacy 3-phase schedule, holds setback zones at or above their Eco floor during low-demand daytime periods when evening Comfort is still far away and no PV surplus is present, waiting until PV surplus arrives or the synchronized afternoon ramp-up begins. Per-zone schedules (`schedule.*` / Scheduler Card) use Eco hold (`night_coast_down`) above the Eco floor and open normally once a room falls below its Eco floor.
-- **Morning Solar Eco-Floor Forgiveness (`solar_morning_forgiveness_c`, default `0.25 °C`):** If a room is slightly below its Eco floor in the morning but strong solar gain is forecast to warm it naturally, the optimizer forgives up to `solar_morning_forgiveness_c` instead of firing a short morning heat-pump cycle.
+- **Morning Solar Eco-Floor Forgiveness (`solar_morning_forgiveness_c`, default `0.25 °C`):** Driven solely by forecast window solar gain (`q_sol`), not PV export forecasts—if a room is slightly below its Eco floor in the morning and strong window sun will warm it naturally, the optimizer forgives up to `solar_morning_forgiveness_c` without destabilizing cold-weather setback floors on cloudy mornings.
 
 ---
 
@@ -76,7 +77,7 @@ Deep Eco setbacks work great in mild weather (+5 to +15 °C), but during freezin
 
 ## Daytime PV Pre-Charging
 
-If you have rooftop solar (PV), concrete UFH slabs act as a massive thermal battery. When surplus PV power is available, Hydronic Coupled MPC can gently over-charge eligible slabs up to a per-zone cap so the house coasts further into the evening on free solar heat.
+If you have rooftop solar (PV), concrete UFH slabs act as a massive thermal battery. When surplus PV power is available, Hydronic Coupled MPC can gently over-charge eligible slabs up to a per-zone cap so the house coasts further into the evening on free solar heat. Across the 8-hour horizon, the PV pre-charge ceiling carries forward onto later steps so stored slab heat is not penalized as `overheat_guard` as solar production tapers.
 
 ### Recommended Sensors (Configure → Schedule & PV Self-Consumption)
 
