@@ -1412,3 +1412,266 @@ def test_cycle_trim_comfort_deficit_guard_and_default_hold():
     assert res_early_rel.cycle_trim_active is False
     assert res_early_rel.recommended_offset_k == -0.5
 
+
+def test_sync_ramp_h_slowest_primary_slab_air_and_curve_duty():
+    """sync_ramp_h tracks slowest primary (>=1.5) zone with slab+air deficit and curve duty."""
+    from engine.models import SystemConfig, TuningConfig, ZoneConfig
+    from engine.observer import CoupledThermalObserver
+
+    ts = datetime(2026, 12, 11, 10, 0, tzinfo=timezone.utc)
+    living = ZoneConfig(
+        id="living",
+        name="Living",
+        temp_entity="sensor.t_liv",
+        valve_entities=["switch.v_liv"],
+        hydraulic_weight=8.0,
+        c_slab_mj_k=22.0,
+        c_air_mj_k=3.0,
+        g_sa_wk=500.0,
+        u_out_wk=28.0,
+        target_heat_c=22.0,
+        night_setback_c=0.4,
+    )
+    pola = ZoneConfig(
+        id="pola",
+        name="Pola",
+        temp_entity="sensor.t_pola",
+        valve_entities=["switch.v_pola"],
+        hydraulic_weight=2.4,
+        c_slab_mj_k=16.0,
+        c_air_mj_k=5.0,
+        g_sa_wk=220.0,
+        u_out_wk=20.0,
+        target_heat_c=21.8,
+        night_setback_c=1.0,
+    )
+    minor = ZoneConfig(
+        id="bath",
+        name="Bath",
+        temp_entity="sensor.t_bath",
+        valve_entities=["switch.v_bath"],
+        hydraulic_weight=0.8,
+        c_slab_mj_k=35.0,
+        c_air_mj_k=2.0,
+        g_sa_wk=100.0,
+        u_out_wk=12.0,
+        target_heat_c=24.0,
+        night_setback_c=3.0,
+    )
+
+    cfg_prim = SystemConfig(
+        52.0,
+        21.0,
+        zones=[living, pola],
+        tuning=TuningConfig(always_on_weight=4.0, nominal_hp_power_w=10500.0, cycle_trim_enabled=False),
+    )
+    cfg_minor = SystemConfig(
+        52.0,
+        21.0,
+        zones=[living, minor],
+        tuning=TuningConfig(always_on_weight=4.0, nominal_hp_power_w=10500.0, cycle_trim_enabled=False),
+    )
+
+    # Slowest primary zone (Pola cold at 20.6 C) lengthens sync_ramp_h even when heavy Living is warm
+    obs_warm_liv_cold_pola = CoupledThermalObserver(cfg_prim, {"living": 21.95, "pola": 20.6})
+    obs_warm_liv_cold_pola.t_slab = [22.4, 20.8]
+    tel_no_ctrl = _make_telemetry(ts, outdoor_temp=0.0, living_temp=21.95, office_temp=20.6)
+    ctx_prim = _make_ctx(cfg_prim, obs_warm_liv_cold_pola, tel_no_ctrl, t_out_val=0.0, schedule_enabled=True)
+    b_prim = build_comfort_bounds(ctx_prim)
+    assert b_prim.sync_ramp_h > 3.5
+
+    # Cold minor zone (< 1.5 weight) does NOT hijack sync_ramp_h away from warm primary Living (clamped to 2.5 in mild)
+    obs_warm_liv_cold_minor = CoupledThermalObserver(cfg_minor, {"living": 21.95, "bath": 18.0})
+    obs_warm_liv_cold_minor.t_slab = [22.4, 18.0]
+    tel_mild = _make_telemetry(ts, outdoor_temp=12.0, living_temp=21.95, office_temp=18.0)
+    ctx_minor = _make_ctx(cfg_minor, obs_warm_liv_cold_minor, tel_mild, t_out_val=12.0, schedule_enabled=True)
+    b_minor = build_comfort_bounds(ctx_minor)
+    assert abs(b_minor.sync_ramp_h - 2.5) < 1e-6
+
+    # Cold slab increases sync_ramp_h relative to warm slab at identical air/outdoor temps
+    obs_cold_slab = CoupledThermalObserver(cfg_prim, {"living": 21.8, "pola": 21.2})
+    obs_cold_slab.t_slab = [21.9, 20.5]
+    obs_warm_slab = CoupledThermalObserver(cfg_prim, {"living": 21.8, "pola": 21.2})
+    obs_warm_slab.t_slab = [22.5, 22.4]
+    b_cs = build_comfort_bounds(_make_ctx(cfg_prim, obs_cold_slab, tel_no_ctrl, t_out_val=0.0, schedule_enabled=True))
+    b_ws = build_comfort_bounds(_make_ctx(cfg_prim, obs_warm_slab, tel_no_ctrl, t_out_val=0.0, schedule_enabled=True))
+    assert b_cs.sync_ramp_h > b_ws.sync_ramp_h
+
+    # Fixed-speed with hp_offset_k configured lowers effective duty to 0.45 vs 0.55 -> longer sync_ramp_h
+    obs_mid_duty = CoupledThermalObserver(cfg_prim, {"living": 21.90, "pola": 21.60})
+    obs_mid_duty.t_slab = [22.2, 22.0]
+    tel_mid = _make_telemetry(ts, outdoor_temp=6.0, living_temp=21.90, office_temp=21.60)
+    b_no_curve = build_comfort_bounds(
+        _make_ctx(cfg_prim, obs_mid_duty, tel_mid, t_out_val=6.0, schedule_enabled=True)
+    )
+    tel_curve = _make_telemetry(ts, outdoor_temp=6.0, living_temp=21.90, office_temp=21.60)
+    tel_curve.hp_offset_k = -1.0
+    b_curve = build_comfort_bounds(
+        _make_ctx(cfg_prim, obs_mid_duty, tel_curve, t_out_val=6.0, schedule_enabled=True)
+    )
+    assert 2.5 < b_no_curve.sync_ramp_h < b_curve.sync_ramp_h <= 6.0
+
+
+def test_daytime_opportunistic_eco_ceiling_and_morning_end_hour():
+    """After morning_end_hour, Eco zones with Comfort inside horizon co-open up to Comfort when another zone calls."""
+    from datetime import timedelta
+    from engine.models import ForecastStep, SystemConfig, TuningConfig, ZoneConfig
+    from engine.optimizer import HydronicMPCOptimizer
+    from engine.schedule import ZoneScheduleStep
+
+    zones = [
+        ZoneConfig(
+            id="living_room",
+            name="Living Room",
+            temp_entity="sensor.t_lr",
+            valve_entities=["switch.v_lr"],
+            hydraulic_weight=9.1,
+            c_slab_mj_k=35.28,
+            c_air_mj_k=11.76,
+            g_sa_wk=752.2,
+            u_out_wk=30.9,
+            target_heat_c=22.6,
+            eco_heat_c=22.2,
+            night_setback_c=0.4,
+        ),
+        ZoneConfig(
+            id="pola",
+            name="Pola",
+            temp_entity="sensor.t_po",
+            valve_entities=["switch.v_po"],
+            hydraulic_weight=2.4,
+            c_slab_mj_k=15.54,
+            c_air_mj_k=5.18,
+            g_sa_wk=287.1,
+            u_out_wk=19.8,
+            target_heat_c=21.4,
+            eco_heat_c=20.6,
+            night_setback_c=0.8,
+        ),
+        ZoneConfig(
+            id="bedroom",
+            name="Bedroom",
+            temp_entity="sensor.t_bed",
+            valve_entities=["switch.v_bed"],
+            hydraulic_weight=2.0,
+            c_slab_mj_k=12.0,
+            c_air_mj_k=4.0,
+            g_sa_wk=200.0,
+            u_out_wk=14.0,
+            target_heat_c=19.8,
+            eco_heat_c=19.0,
+            night_setback_c=0.8,
+        ),
+    ]
+    cfg = SystemConfig(
+        latitude=51.82,
+        longitude=19.57,
+        zones=zones,
+        tuning=TuningConfig(always_on_weight=6.0, morning_end_hour=9.0, pv_installed_kwp=0.0),
+    )
+    opt = HydronicMPCOptimizer()
+    t_1035 = datetime(2026, 12, 11, 9, 35, tzinfo=timezone.utc)  # 10:35 CET
+    fc = [ForecastStep(t_1035 + timedelta(hours=h), 1.0, 90.0, "cloudy") for h in range(1, 9)]
+
+    def _sched(step_up_h: float) -> list[list[ZoneScheduleStep]]:
+        return [
+            [
+                ZoneScheduleStep(
+                    mode="eco",
+                    target_c=z.eco_heat_c,
+                    hrs_to_step_up=step_up_h - 0.5 * k,
+                    next_up_target_c=z.target_heat_c,
+                )
+                for z in zones
+            ]
+            for k in range(16)
+        ]
+
+    # 1) 10:35 CET (>= 9.0): Living calls (22.05), Pola at 20.95 (> eco+0.15) with Comfort in 6.5h (outside ramp, <= 8h);
+    #    Bedroom (19.9) already above comfort_ref (19.8). Pola relaxes to 21.4 and co-opens; Bedroom stays closed.
+    obs_call = CoupledThermalObserver(cfg, {"living_room": 22.05, "pola": 20.95, "bedroom": 19.9})
+    obs_call.t_slab = [22.15, 21.15, 19.95]
+    tel_call = _make_telemetry(t_1035, outdoor_temp=1.0, living_temp=22.05, office_temp=20.95)
+    tel_call.zone_temps["living_room"] = 22.05
+    tel_call.zone_temps["pola"] = 20.95
+    tel_call.zone_temps["bedroom"] = 19.9
+    dec_open = opt.decide(
+        cfg,
+        obs_call,
+        tel_call,
+        fc,
+        {z.id: False for z in zones},
+        {},
+        t_1035.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+        zone_schedule_h=_sched(6.5),
+        adaptive_cold_setback=False,
+    )
+    assert dec_open.recommended_valves["living_room"] is True
+    assert dec_open.recommended_valves["pola"] is True
+    assert dec_open.recommended_valves["bedroom"] is False
+    assert abs(dec_open.effective_upper_target_c["pola"] - 21.4) < 0.02
+
+    # 2) Same time & Pola temp, but Living is warm (22.50 -> not calling): Pola stays closed with Eco ceiling
+    obs_idle = CoupledThermalObserver(cfg, {"living_room": 22.50, "pola": 20.95, "bedroom": 19.9})
+    obs_idle.t_slab = [22.60, 21.15, 19.95]
+    tel_idle = _make_telemetry(t_1035, outdoor_temp=1.0, living_temp=22.50, office_temp=20.95)
+    tel_idle.zone_temps = {"living_room": 22.50, "pola": 20.95, "bedroom": 19.9}
+    dec_idle = opt.decide(
+        cfg,
+        obs_idle,
+        tel_idle,
+        fc,
+        {z.id: False for z in zones},
+        {},
+        t_1035.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+        zone_schedule_h=_sched(6.5),
+        adaptive_cold_setback=False,
+    )
+    assert dec_idle.recommended_valves["pola"] is False
+    assert dec_idle.effective_upper_target_c["pola"] <= 20.76
+
+    # 3) Setting morning_end_hour = 11.0 keeps 10:35 CET in strict morning Eco mode (20.83 > low+0.15 stays closed)
+    cfg.tuning.morning_end_hour = 11.0
+    dec_late_morn = opt.decide(
+        cfg,
+        obs_call,
+        tel_call,
+        fc,
+        {z.id: False for z in zones},
+        {},
+        t_1035.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+        zone_schedule_h=_sched(6.5),
+        adaptive_cold_setback=False,
+    )
+    assert dec_late_morn.recommended_valves["pola"] is False
+    assert dec_late_morn.effective_upper_target_c["pola"] <= 20.76
+
+    # 4) Restoring morning_end_hour = 9.0, but Comfort step-up is > horizon_hours (10.0h > 8h): stays strict Eco
+    cfg.tuning.morning_end_hour = 9.0
+    dec_far = opt.decide(
+        cfg,
+        obs_call,
+        tel_call,
+        fc,
+        {z.id: False for z in zones},
+        {},
+        t_1035.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+        zone_schedule_h=_sched(10.0),
+        adaptive_cold_setback=False,
+    )
+    assert dec_far.recommended_valves["pola"] is False
+    assert dec_far.effective_upper_target_c["pola"] <= 20.76
+
+

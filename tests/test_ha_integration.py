@@ -83,6 +83,7 @@ def test_json_manifests_and_syntax():
     assert "hp_target_temp_entity" in hub_secs["optional_hp_sensors"]["data"]
     assert "schedule_entity" in strings["options"]["step"]["zone_edit_form"]["sections"]["schedule_cooling_pv"]["data"]
     assert "schedule_entity" in strings["options"]["step"]["schedule_pv"]["data"]
+    assert "morning_end_hour" in strings["options"]["step"]["schedule_pv"]["data"]
     assert "finish" in strings["options"]["step"]["init"]["menu_options"]
     assert "pv_power_entity" in strings["options"]["step"]["schedule_pv"]["sections"]["pv_settings"]["data"]
     assert "floor_type" in strings["selector"]
@@ -1630,6 +1631,7 @@ def test_refactored_config_and_options_flow():
         spv_menu = await opt_all.async_step_schedule_pv(
             {
                 "schedule_entity": "schedule.house_heating",
+                "morning_end_hour": 10.5,
                 "solar_morning_forgiveness_c": 0.20,
                 "pv_settings": {
                     "pv_power_entity": "sensor.pv_now",
@@ -1656,6 +1658,7 @@ def test_refactored_config_and_options_flow():
         assert updated_titles[-1] == "Main Floor MPC"
         assert all_saved["data"]["hub"]["schedule_entity"] == "schedule.house_heating"
         assert all_saved["data"]["hub"]["pv_power_entity"] == "sensor.pv_now"
+        assert all_saved["data"]["tuning"]["morning_end_hour"] == 10.5
         entry.options = all_saved["data"]
 
         # 8. Tuning conditional sections + post_dhw validation

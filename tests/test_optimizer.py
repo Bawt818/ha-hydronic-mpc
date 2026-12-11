@@ -2910,6 +2910,8 @@ def test_night_predictive_shutoff_and_daytime_deferral_upper_cap():
     t_day = datetime(2026, 11, 25, 8, 30, tzinfo=timezone.utc)  # 09:30 CET
     cfg.tuning.pv_installed_kwp = 0.0
     fc_day = [ForecastStep(t_day + timedelta(hours=h), 2.0, 95.0, "cloudy") for h in range(1, 9)]
+    obs_day = CoupledThermalObserver(cfg, {"living": 22.0, "bedroom": 19.9, "pola": 21.06})
+    obs_day.t_slab = [22.1, 20.0, 21.15]
     tel_day = TelemetrySnapshot(
         timestamp_utc=t_day,
         zone_temps={"living": 22.0, "bedroom": 19.9, "pola": 21.06},
@@ -2926,7 +2928,7 @@ def test_night_predictive_shutoff_and_daytime_deferral_upper_cap():
     )
     dec_day = opt.decide(
         cfg,
-        obs,
+        obs_day,
         tel_day,
         fc_day,
         {"living": False, "bedroom": False, "pola": False},
@@ -2935,7 +2937,7 @@ def test_night_predictive_shutoff_and_daytime_deferral_upper_cap():
         season_mode="heating",
         schedule_enabled=True,
         local_tz_name="Europe/Warsaw",
-            adaptive_cold_setback=False,
+        adaptive_cold_setback=False,
     )
     assert dec_day.effective_upper_target_c["pola"] <= 21.20
 
@@ -5238,7 +5240,7 @@ def test_mid_cycle_open_not_bypassed_when_small_zones_close():
             ZoneScheduleStep(
                 mode="eco",
                 target_c=z.eco_heat_c,
-                hrs_to_step_up=5.0 - 0.5 * k,
+                hrs_to_step_up=7.0 - 0.5 * k,
                 next_up_target_c=z.target_heat_c,
             )
             for z in zones
