@@ -391,7 +391,10 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
     )
     duty = (
         0.45
-        if (tuning.cycle_trim_enabled and tuning.hp_modulation_type == "fixed_speed")
+        if (
+            tuning.hp_modulation_type == "fixed_speed"
+            and (tuning.cycle_trim_enabled or ctx.telemetry.hp_offset_k is not None)
+        )
         else 0.55
     )
     setback_ramps: list[tuple[float, float]] = []
@@ -408,16 +411,23 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
             if z.night_setback_c <= 0.0:
                 continue
             ramp_target = z.target_heat_c
-        e_need_j = (z.c_slab_mj_k + z.c_air_mj_k) * 1e6 * max(0.0, ramp_target - ctx.cur_ops[i])
+        q_loss_i = max(0.0, ctx.u_ctrl_eff[i] * max(0.0, ramp_target - t_out_mean) - z.base_gain_w)
+        t_slab_target_i = ramp_target + 0.5 * (q_loss_i / max(20.0, z.g_sa_wk))
+        e_slab_air_j = (
+            z.c_slab_mj_k * max(0.0, t_slab_target_i - ctx.observer.t_slab[i])
+            + z.c_air_mj_k * max(0.0, ramp_target - ctx.observer.t_air[i])
+        ) * 1e6
+        e_op_j = (z.c_slab_mj_k + z.c_air_mj_k) * 1e6 * max(0.0, ramp_target - ctx.cur_ops[i])
+        e_need_j = max(e_slab_air_j, e_op_j)
         q_gross_i = tuning.nominal_hp_power_w * (z.hydraulic_weight / max(1.0, ctx.total_house_w))
-        q_loss_i = ctx.u_ctrl_eff[i] * max(0.0, ramp_target - t_out_mean)
         q_net_i = max(200.0, duty * q_gross_i - q_loss_i)
-        r_h = clamp(e_need_j / (q_net_i * 3600.0) + 1.0, 3.5, 6.0)
+        r_h = clamp(e_need_j / (q_net_i * 3600.0) + 1.0, 2.5, 6.0)
         setback_ramps.append((z.hydraulic_weight, r_h))
+    primary_ramps = [r_h for w, r_h in setback_ramps if w >= 1.5]
     sync_ramp_h = (
-        max(setback_ramps, key=lambda item: (item[0], item[1]))[1]
-        if setback_ramps
-        else 3.5
+        max(primary_ramps)
+        if primary_ramps
+        else (max(r_h for _, r_h in setback_ramps) if setback_ramps else 3.5)
     )
 
     low_h: list[list[float]] = []
