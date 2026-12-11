@@ -344,6 +344,7 @@ def _score_candidate_terminal(
                 if u
                 and z.hvac_mode == "heat"
                 and bounds.eco_co_open_i[i]
+                and (ctx.cur_vec[i] or not (ctx.is_heating_now and ctx.mid_cycle_mature))
                 and max(ctx.cur_ops[i], peaks[i]) <= bounds.high_h[0][i]
                 and any(
                     cand[j] and j != i and (ctx.cur_ops[j] < bounds.low_h[0][j] or ctx.cur_vec[j])
@@ -355,6 +356,7 @@ def _score_candidate_terminal(
     # Night / Eco coast-down: proactively close setback zones comfortably above floor
     if ctx.schedule_enabled:
         coast_close_cost = max(0.035, tuning.switch_penalty + 0.015)
+        open_count = sum(1 for u in cand if u)
         for i, z in enumerate(config.zones):
             eco_coast_eligible = (
                 (bounds.is_eco_hold_h[0][i] and bounds.has_setback_i[i])
@@ -364,6 +366,7 @@ def _score_candidate_terminal(
             if (
                 cand[i]
                 and eco_coast_eligible
+                and not (bounds.eco_co_open_i[i] and (open_count - 1) > 0)
                 and ctx.cur_ops[i] > bounds.low_h[0][i] + 0.15
             ):
                 cost += coast_close_cost

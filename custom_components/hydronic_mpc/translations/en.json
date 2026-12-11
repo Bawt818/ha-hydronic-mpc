@@ -640,10 +640,12 @@
         "description": "Enabled HACS Scheduler Card schedules targeting zone thermostats are discovered automatically. Optionally select a default HA Schedule helper here (unscheduled zones hold Comfort 24/7).",
         "data": {
           "schedule_entity": "Default House Schedule Helper (Optional)",
+          "morning_end_hour": "Daytime Opportunistic Pre-Heat Start Hour (0–24)",
           "solar_morning_forgiveness_c": "Morning Solar Eco-Floor Forgiveness (°C)"
         },
         "data_description": {
-          "schedule_entity": "Fallback HA schedule.* helper for rooms without their own override or Scheduler Card (e.g., schedule.heating)."
+          "schedule_entity": "Fallback HA schedule.* helper for rooms without their own override or Scheduler Card (e.g., schedule.heating).",
+          "morning_end_hour": "Local hour (e.g., 9.0 = 09:00, 10.0 = 10:00) after which Eco rooms with an upcoming Comfort period may piggyback onto active heating cycles up to their Comfort target. Before this hour, overnight/wake-up Eco ceilings stay low."
         },
         "sections": {
           "pv_settings": {

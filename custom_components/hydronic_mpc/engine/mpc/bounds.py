@@ -676,7 +676,12 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
         is_mode_eco_h.append(row_mode_eco)
 
     eco_co_open_i = [False] * n
-    if ctx.schedule_enabled and in_hour_range(ctx.step_local_hours[0], 7.0, tuning.night_start_hour):
+    hour0 = ctx.step_local_hours[0]
+    wake_start = min(7.0, tuning.morning_end_hour)
+    if ctx.schedule_enabled and in_hour_range(hour0, wake_start, tuning.night_start_hour):
+        is_daytime_preheat = in_hour_range(
+            hour0, tuning.morning_end_hour, tuning.night_start_hour
+        )
         calling = [
             ctx.eligible[j] and (ctx.cur_ops[j] < low_h[0][j] or ctx.cur_vec[j])
             for j in range(n)
@@ -685,20 +690,46 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
             if not (ctx.eligible[i] and is_eco_hold_h[0][i] and has_setback_i[i]):
                 continue
             other_calling = any(calling[j] for j in range(n) if j != i)
-            can_co_open = (
-                (not (ctx.is_heating_now and ctx.mid_cycle_mature))
-                and other_calling
-                and (ctx.cur_ops[i] <= low_h[0][i] + 0.15)
-            )
-            already_open_morning = ctx.cur_vec[i] and other_calling
-            if can_co_open or already_open_morning:
-                for k in range(ctx.steps_6h):
-                    if is_eco_hold_h[k][i]:
-                        eco_target_k = comfort_h[k][i] - eff_setback_h[k][i]
-                        relaxed_hi = min(comfort_h[k][i], eco_target_k + 0.30)
-                        if relaxed_hi > high_h[k][i]:
-                            high_h[k][i] = relaxed_hi
-                if can_co_open:
+            if is_daytime_preheat:
+                if use_zone_sched and zone_schedule_h is not None:
+                    s0 = zone_schedule_h[0][i]
+                    has_upcoming_comfort = (
+                        s0.hrs_to_step_up is not None
+                        and s0.hrs_to_step_up <= float(tuning.horizon_hours)
+                    )
+                else:
+                    has_upcoming_comfort = hrs_to_ev_h[0] <= float(tuning.horizon_hours)
+                if not has_upcoming_comfort:
+                    continue
+                can_co_open = (
+                    (not (ctx.is_heating_now and ctx.mid_cycle_mature))
+                    and other_calling
+                    and (ctx.cur_ops[i] < comfort_h[0][i] - tuning.deadband_c)
+                )
+                already_open_day = (
+                    ctx.cur_vec[i]
+                    and other_calling
+                    and (ctx.cur_ops[i] < comfort_h[0][i])
+                )
+                if can_co_open or already_open_day:
+                    for k in range(ctx.steps_6h):
+                        if is_eco_hold_h[k][i] and comfort_h[k][i] > high_h[k][i]:
+                            high_h[k][i] = comfort_h[k][i]
+                    eco_co_open_i[i] = True
+            else:
+                can_co_open = (
+                    (not (ctx.is_heating_now and ctx.mid_cycle_mature))
+                    and other_calling
+                    and (ctx.cur_ops[i] <= low_h[0][i] + 0.15)
+                )
+                already_open_morning = ctx.cur_vec[i] and other_calling
+                if can_co_open or already_open_morning:
+                    for k in range(ctx.steps_6h):
+                        if is_eco_hold_h[k][i]:
+                            eco_target_k = comfort_h[k][i] - eff_setback_h[k][i]
+                            relaxed_hi = min(comfort_h[k][i], eco_target_k + 0.30)
+                            if relaxed_hi > high_h[k][i]:
+                                high_h[k][i] = relaxed_hi
                     eco_co_open_i[i] = True
 
     return ComfortBounds(

@@ -119,6 +119,7 @@ _PV_NUMERIC_SPECS: tuple[tuple[str, float, float, float], ...] = (
 )
 
 SCHEDULE_PV_TUNING_KEYS: tuple[str, ...] = (
+    "morning_end_hour",
     "solar_morning_forgiveness_c",
     *(k for k, *_ in _PV_NUMERIC_SPECS),
 )
@@ -793,6 +794,9 @@ def schedule_pv_schema(t: dict[str, Any], cur_hub: dict[str, Any]) -> vol.Schema
             opt_entity_key(
                 CONF_SCHEDULE_ENTITY, cur_hub.get(CONF_SCHEDULE_ENTITY)
             ): entity_selector("schedule"),
+            vol.Required(
+                "morning_end_hour", default=t["morning_end_hour"]
+            ): num_selector(6.0, 14.0, 0.5),
             vol.Required(
                 "solar_morning_forgiveness_c", default=t["solar_morning_forgiveness_c"]
             ): num_selector(0.0, 1.0, 0.05),
