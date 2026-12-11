@@ -6,6 +6,7 @@ import time
 
 from .comfort import clamp
 
+from .gain_persistence import GainPersistenceProfile
 from .models import (
     ControlDecision,
     ForecastStep,
@@ -62,6 +63,8 @@ class HydronicMPCOptimizer:
         q_int_now: dict[str, float],
         q_int_burst_now: dict[str, float] | None = None,
         local_tz_name: str | None = None,
+        gain_watts_now: dict[str, float] | None = None,
+        gain_profiles: dict[str, GainPersistenceProfile] | None = None,
     ) -> tuple[
         list[float],
         list[list[float]],
@@ -79,6 +82,8 @@ class HydronicMPCOptimizer:
             q_int_now,
             q_int_burst_now=q_int_burst_now,
             local_tz_name=local_tz_name,
+            gain_watts_now=gain_watts_now,
+            gain_profiles=gain_profiles,
         )
 
     def _candidate_vectors(
@@ -124,6 +129,8 @@ class HydronicMPCOptimizer:
         mid_cycle_closed_ts: dict[str, float] | None = None,
         prev_required_water_temp_c: float | None = None,
         tick_dt_s: float = 300.0,
+        gain_watts_now: dict[str, float] | None = None,
+        gain_profiles: dict[str, GainPersistenceProfile] | None = None,
     ) -> ControlDecision:
         t_start = time.perf_counter()
         n = len(config.zones)
@@ -164,6 +171,8 @@ class HydronicMPCOptimizer:
                 q_int_map,
                 q_int_burst_now=q_int_burst_now,
                 local_tz_name=local_tz_name,
+                gain_watts_now=gain_watts_now,
+                gain_profiles=gain_profiles,
             )
         )
 
@@ -259,6 +268,8 @@ class HydronicMPCOptimizer:
         mid_cycle_closed_ts: dict[str, float] | None = None,
         prev_required_water_temp_c: float | None = None,
         tick_dt_s: float = 300.0,
+        gain_watts_now: dict[str, float] | None = None,
+        gain_profiles: dict[str, GainPersistenceProfile] | None = None,
     ) -> ControlDecision:
         ctx = build_heating_context(
             config,

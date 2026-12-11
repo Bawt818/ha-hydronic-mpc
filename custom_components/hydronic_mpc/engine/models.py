@@ -70,6 +70,7 @@ class GainConfig:
     fixed_watts: float = 0.0
     secondary_zone_id: str | None = None
     secondary_fraction: float = 0.0
+    predict_habitual: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -92,6 +93,7 @@ class GainConfig:
             fixed_watts=float(data.get("fixed_watts", 0.0)),
             secondary_zone_id=data.get("secondary_zone_id") or None,
             secondary_fraction=float(data.get("secondary_fraction", 0.0)),
+            predict_habitual=bool(data.get("predict_habitual", False)),
         )
 
 

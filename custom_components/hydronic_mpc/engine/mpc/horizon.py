@@ -10,6 +10,7 @@ from ..comfort import (
     envelope_radiant_offset_c,
     operative_temperature,
 )
+from ..gain_persistence import GainPersistenceProfile, forecast_gain_watts
 from ..models import (
     ForecastStep,
     SystemConfig,
@@ -160,6 +161,8 @@ def build_horizon_inputs(
     q_int_now: dict[str, float],
     q_int_burst_now: dict[str, float] | None = None,
     local_tz_name: str | None = None,
+    gain_watts_now: dict[str, float] | None = None,
+    gain_profiles: dict[str, GainPersistenceProfile] | None = None,
 ) -> tuple[
     list[float],
     list[list[float]],
@@ -190,6 +193,8 @@ def build_horizon_inputs(
         for i, z in enumerate(config.zones)
     ]
     q_sust_vec = [q_int_vec[i] - q_burst_vec[i] for i in range(len(config.zones))]
+    zone_idx_map = config.zone_index()
+    profiles_map = gain_profiles or {}
     base_tz = telemetry.timestamp_utc.tzinfo or timezone.utc
 
     for k in range(n_steps):
@@ -241,16 +246,44 @@ def build_horizon_inputs(
                 tuning.pv_installed_kwp,
             )
         )
-        # Decay sustained loads slowly (tau ~ 2h) and >300W appliance bursts fast (tau ~ 10m)
         t_mid_s = (k + 0.5) * dt_s
-        sust_decay = math.exp(-t_mid_s / 7200.0)
-        burst_decay = math.exp(-t_mid_s / 600.0)
-        q_int_h.append(
-            [
-                q_sust_vec[i] * sust_decay + q_burst_vec[i] * burst_decay
-                for i in range(len(config.zones))
-            ]
-        )
+        if gain_watts_now is not None:
+            lag_h = t_mid_s / 3600.0
+            step_q_int = [0.0] * len(config.zones)
+            for gain in config.gains:
+                w_pred = forecast_gain_watts(
+                    gain,
+                    float(gain_watts_now.get(gain.id, 0.0)),
+                    profiles_map.get(gain.id),
+                    lag_h,
+                    phase_dt_local,
+                )
+                if w_pred <= 1e-6:
+                    continue
+                sec_idx = (
+                    zone_idx_map.get(gain.secondary_zone_id)
+                    if gain.secondary_zone_id
+                    else None
+                )
+                pri_idx = zone_idx_map.get(gain.zone_id)
+                if sec_idx is not None:
+                    frac = max(0.0, min(1.0, gain.secondary_fraction))
+                    step_q_int[sec_idx] += w_pred * frac
+                    if pri_idx is not None:
+                        step_q_int[pri_idx] += w_pred * (1.0 - frac)
+                elif pri_idx is not None:
+                    step_q_int[pri_idx] += w_pred
+            q_int_h.append(step_q_int)
+        else:
+            # Legacy fallback when per-source gains are not supplied
+            sust_decay = math.exp(-t_mid_s / 7200.0)
+            burst_decay = math.exp(-t_mid_s / 600.0)
+            q_int_h.append(
+                [
+                    q_sust_vec[i] * sust_decay + q_burst_vec[i] * burst_decay
+                    for i in range(len(config.zones))
+                ]
+            )
 
     pv_surplus_h: list[float] = []
     has_live_pv = (telemetry.grid_export_w is not None) or (telemetry.pv_power_w is not None)

@@ -9,6 +9,7 @@ from .comfort import (
     zone_window_u_pair,
     zone_window_u_wk,
 )
+from .gain_persistence import GainPersistenceProfile
 from .models import (
     ControlDecision,
     CouplingConfig,
@@ -38,6 +39,7 @@ __all__ = [
     "CouplingConfig",
     "ForecastStep",
     "GainConfig",
+    "GainPersistenceProfile",
     "HydronicMPCOptimizer",
     "SystemConfig",
     "TelemetrySnapshot",
