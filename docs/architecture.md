@@ -12,8 +12,9 @@ The `HydronicMPCCoordinator` (`coordinator.py`) runs every **5 minutes** (`UPDAT
 - `telemetry.py` — live HA state readers (temperatures, valves, shutters, internal gains, solar pyranometer scaling)
 - `weather.py` — `WeatherForecastFetcher` caching `weather.get_forecasts` for 15 minutes (with preferred forecast-type memory, 60-second failure retry backoff, and 1-hour stale-grace fallback) while still reading live outdoor temperature, cloud cover, and weather condition every tick
 - `schedule_bridge.py` — Scheduler Card switch auto-discovery and native HA `schedule.*` horizon resolution
+- `gain_history.py` — daily non-blocking Recorder loader (`get_significant_states` + `statistics_during_period`) refreshing per-source internal heat gain persistence profiles
 
-Persistent state (EKF state vector, covariance, learned `u_out_scale` / `solar_mult`, valve dwell timestamps, cycle-trim hold state, preset temperatures, and daily curve-write timestamps) is stored atomically in Home Assistant `.storage/hydronic_mpc_state_*`.
+Persistent state (EKF state vector, covariance, learned `u_out_scale` / `solar_mult`, learned internal gain persistence profiles, valve dwell timestamps, cycle-trim hold state, preset temperatures, and daily curve-write timestamps) is stored atomically in Home Assistant `.storage/hydronic_mpc_state_*`.
 
 ```mermaid
 sequenceDiagram
@@ -114,7 +115,7 @@ The observer maintains a $3N$-dimensional state vector $[T_{\text{air}, 1..N},\ 
 
 - **Solar Geometry (`solar.py`):** Computes sun elevation and azimuth from Home Assistant's configured latitude/longitude, decomposes clear-sky irradiance through an energy-conserving cloud model (`decompose_cloudy_irradiance`, collapsing direct beam `DNI → 0` under overcast skies so vertical windows receive only diffuse and ground-reflected radiation rather than phantom direct beam), and projects irradiance onto each configured window's azimuth, tilt, SHGC, overhang elevation cutoff, side-wall azimuth bounds, fixed shading factor, and live/expected shutter closure.
 - **Modular Optimizer Facade (`engine/optimizer.py` + `engine/mpc/`):** `HydronicMPCOptimizer` delegates each stage of the 8-hour horizon solve (`horizon_hours = 8`, `step_minutes = 30`, i.e., 16 steps) to focused submodules:
-  - `engine/mpc/horizon.py` — weather/solar/PV horizon precomputation, feasible valve candidate enumeration, safe-flow bounds/padding, and shared operative-temperature helpers.
+  - `engine/mpc/horizon.py` — weather/solar/PV horizon precomputation, per-source internal heat gain persistence & optional habitual forecasting (`engine/gain_persistence.py`, `gain_history.py`), feasible valve candidate enumeration, safe-flow bounds/padding, and shared operative-temperature helpers.
   - `engine/mpc/bounds.py` — per-tick `HeatingContext` assembly and `ComfortBounds` builder (per-zone or legacy schedules, adaptive cold setback, slab+air slowest-primary `sync_ramp_h` duration (`2.5–6.0 h`), early-morning vs. post-`morning_end_hour` opportunistic Eco co-open ceilings, solar/PV forgiveness, and PV pre-charge headroom).
   - `engine/mpc/rollout.py` — closed-loop future valve policy, isolated per-step UFH heat-delivery model (`compute_step_ufh_power`), asymmetric horizon/terminal candidate scoring (`overheat_weight = 4.0` vs `underheat_weight = 1.0`, `deadband_c = 0.15 °C`, soft flow batching, valve dwell locks, mid-cycle stability penalties, cold-cloudy / PV / post-DHW bonuses), and pure 6h diagnostic coasting rollout.
   - `engine/mpc/reasons.py` — unhealthy-sensor fallback, per-zone diagnostic reason classification, and hub schedule-phase summary.

@@ -139,13 +139,14 @@ Model known non-UFH heat sources (gaming PCs, server racks, ovens, dryers, wood 
 
 | Field | Key | Default | Guidance |
 | :--- | :--- | :---: | :--- |
-| **Heat Source Type** | `gain_type` | `power_sensor` | `power_sensor` (reads live Watts from a `sensor.*`, smoothed with a 20-minute EMA to reflect cavity lag while preserving total Wh, with excess above `300 W` decaying as a 10-minute burst in the MPC horizon) or `state_step` (injects `fixed_watts` un-filtered whenever the entity is in `active_states`). |
+| **Heat Source Type** | `gain_type` | `power_sensor` | `power_sensor` (reads live Watts from a `sensor.*`, smoothed with a 20-minute EMA to reflect cavity lag while preserving total Wh) or `state_step` (injects `fixed_watts` un-filtered whenever the entity is in `active_states`). In the MPC horizon, each source is forecast individually using an empirical survival curve learned daily from Recorder history blended with a power-law prior ($\tau_{\min}=0.35\text{ h}$ to $\tau_{\max}=4.0\text{ h}$), and power spikes above the source's typical active level relax back toward it over ~1 hour. |
 | **Gain Name** | `name` | — | Label (e.g., `Office PC`, `Kitchen Oven`). |
 | **Primary Zone** | `zone_id` | — | Zone where the heat is primarily released. |
 | **Source Entity** | `entity_id` | — | Power `sensor.*` (for `power_sensor`) or state entity (for `state_step`). |
 | **Room Heat Fraction** | `efficiency` | `1.0` | Fraction of electrical power that becomes room air heat (e.g., `1.0` for PC/heater, `0.6–0.8` for vented oven/dryer). |
 | **Heat Output When Active (W)** | `fixed_watts` | `0.0` | Used for `state_step` (e.g., `1500` W for an active oven or `2500` W for a fireplace). |
 | **Active States** | `active_states` | `on, run, running, preheating, heating` | Comma-separated states considered active for `state_step`. |
+| **Predict Habitual Gains** | `predict_habitual` | `false` | Optional. When enabled and at least 7 days of Recorder history exist, anticipates predictable recurring weekday/weekend schedules (e.g., an evening PC) before the device is turned on. |
 | **Secondary Bleed Zone / Fraction** | `secondary_zone_id`, `secondary_fraction` | *(none)* / `0.0` | Optional fraction (`0–1`) of heat that spills directly into an adjacent zone (e.g., kitchen oven bleeding `0.3` into an open living room). |
 
 ---
