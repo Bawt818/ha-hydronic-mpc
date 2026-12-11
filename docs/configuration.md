@@ -166,6 +166,7 @@ Defines thermal conductance edges $G_{ij}$ (W/K) between adjacent rooms that exc
 | Field | Key | Default | Description |
 | :--- | :--- | :---: | :--- |
 | **Default House Schedule Helper** | `schedule_entity` | *(none)* | Fallback HA `schedule.*` helper for zones without a zone override or HACS Scheduler Card. |
+| **Daytime Opportunistic Pre-Heat Start Hour** | `morning_end_hour` | `9.0` | Local hour (`6.0–14.0`) after which Eco rooms with Comfort ahead within the horizon may co-open up to their Comfort target when another zone calls. |
 | **Morning Solar Eco-Floor Forgiveness (°C)** | `solar_morning_forgiveness_c` | `0.25` | Relaxes the morning Eco floor slightly when incoming solar gain is expected to warm the room soon. |
 | **Live PV Production Sensor** | `pv_power_entity` | *(none)* | Current PV generation power sensor (W or kW). |
 | **Net Grid Export Power Sensor** | `grid_export_entity` | *(none)* | Net export power sensor (W or kW) used to detect real-time surplus. |
