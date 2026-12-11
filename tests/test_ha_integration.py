@@ -3795,3 +3795,55 @@ def test_req_water_temp_ema_persistence_and_raw_attribute():
     asyncio.run(_run())
 
 
+def test_cycle_fatigue_floors_at_elapsed_compressor_age_after_reload():
+    """Reloading mid-cycle with stale lower cycle_fatigue_min floors fatigue at compressor_cycle_age_s/60."""
+    states_map = {
+        "binary_sensor.comp": ("on", {}),
+        "sensor.hp_status": ("heating", {}),
+        "sensor.t_out": ("2.0", {}),
+        "sensor.t_liv": ("22.0", {}),
+        "switch.liv_1": ("on", {}),
+    }
+
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        hass = HomeAssistant(states_map)
+        entry = ConfigEntry(
+            "entry_fatigue_floor",
+            {
+                "hub_name": "Hydronic Coupled MPC",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "outdoor_temp_entity": "sensor.t_out",
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.t_liv",
+                        "valve_entities": ["switch.liv_1"],
+                        "hydraulic_weight": 9.0,
+                        "target_heat_c": 22.0,
+                    }
+                ],
+            },
+        )
+        coord1 = coord_mod.HydronicMPCCoordinator(hass, entry)
+        await coord1._async_update_data()
+        # Simulate stale storage save: _comp_started_ts is 65 min ago, but _cycle_fatigue_min only saved 30 min
+        coord1._comp_started_ts -= 3900.0
+        coord1._cycle_fatigue_min = 30.0
+        await coord1.async_save_storage()
+
+        coord2 = coord_mod.HydronicMPCCoordinator(hass, entry)
+        await coord2.async_load_storage()
+        coord2._fatigue_last_ts = None  # reload resets dt_min on first tick or elapsed is tiny
+        d_reload = await coord2._async_update_data()
+        assert d_reload.telemetry.compressor_cycle_age_s is not None
+        assert d_reload.telemetry.compressor_cycle_age_s >= 3890.0
+        assert d_reload.telemetry.cycle_fatigue_min is not None
+        assert d_reload.telemetry.cycle_fatigue_min >= 65.0
+
+    asyncio.run(_run())
+
+

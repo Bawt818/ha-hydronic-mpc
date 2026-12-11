@@ -1410,7 +1410,7 @@ def test_cycle_trim_comfort_deficit_guard_and_default_hold():
         cycle_trim_active=True, cycle_trim_offset_k=-2.0, comp_stopped_ts=now_ts - 1260.0,
     )
     assert res_early_rel.cycle_trim_active is False
-    assert res_early_rel.recommended_offset_k == -0.5
+    assert res_early_rel.recommended_offset_k == 0.0
 
 
 def test_sync_ramp_h_slowest_primary_slab_air_and_curve_duty():
@@ -1673,5 +1673,132 @@ def test_daytime_opportunistic_eco_ceiling_and_morning_end_hour():
     )
     assert dec_far.recommended_valves["pola"] is False
     assert dec_far.effective_upper_target_c["pola"] <= 20.76
+
+
+def test_primary_max_prevents_cool_bedroom_diluting_warmer_room():
+    """Low-setpoint primary rooms must not dilute required_water_temp for warmer open primary zones."""
+    from engine.models import SystemConfig, TuningConfig, ZoneConfig
+    from engine.mpc.hp_control import compute_required_water_temp
+    from engine.observer import CoupledThermalObserver
+
+    zones = [
+        ZoneConfig(
+            id="bedroom",
+            name="Bedroom",
+            temp_entity="sensor.t_bed",
+            valve_entities=["switch.v_bed"],
+            hydraulic_weight=2.0,
+            g_sa_wk=220.0,
+            u_out_wk=15.0,
+            target_heat_c=19.8,
+        ),
+        ZoneConfig(
+            id="pola",
+            name="Pola",
+            temp_entity="sensor.t_pola",
+            valve_entities=["switch.v_pola"],
+            hydraulic_weight=2.4,
+            g_sa_wk=287.0,
+            u_out_wk=19.8,
+            target_heat_c=21.4,
+        ),
+        ZoneConfig(
+            id="office",
+            name="Office",
+            temp_entity="sensor.t_off",
+            valve_entities=["switch.v_off"],
+            hydraulic_weight=1.0,
+            g_sa_wk=80.0,
+            u_out_wk=16.0,
+            target_heat_c=23.5,
+        ),
+    ]
+    cfg = SystemConfig(52.0, 21.0, zones=zones, tuning=TuningConfig(always_on_weight=6.0))
+    obs = CoupledThermalObserver(cfg, {"bedroom": 19.65, "pola": 21.0, "office": 23.0})
+    obs.t_slab = [19.8, 21.3, 23.4]
+
+    low_h = [[19.65, 21.25, 23.35]] * 8
+    high_h = [[19.95, 21.55, 23.65]] * 8
+    req_pola_only = compute_required_water_temp(
+        cfg, obs, [2.0] * 8, [[0.0, 0.0, 0.0]] * 8, [[0.0, 0.0, 0.0]] * 8,
+        low_h, high_h, [19.65, 21.0, 23.0],
+        final_valves={"bedroom": False, "pola": True, "office": False},
+    )
+    req_bed_and_pola = compute_required_water_temp(
+        cfg, obs, [2.0] * 8, [[0.0, 0.0, 0.0]] * 8, [[0.0, 0.0, 0.0]] * 8,
+        low_h, high_h, [19.65, 21.0, 23.0],
+        final_valves={"bedroom": True, "pola": True, "office": False},
+    )
+    req_with_minor = compute_required_water_temp(
+        cfg, obs, [2.0] * 8, [[0.0, 0.0, 0.0]] * 8, [[0.0, 0.0, 0.0]] * 8,
+        low_h, high_h, [19.65, 21.0, 23.0],
+        final_valves={"bedroom": True, "pola": True, "office": True},
+    )
+    assert req_pola_only is not None and req_bed_and_pola is not None and req_with_minor is not None
+    assert req_bed_and_pola == req_pola_only
+    assert 0.0 < (req_with_minor - req_bed_and_pola) <= 0.51
+
+
+def test_aoz_fixed_speed_releases_negative_offset_on_idle_underheat():
+    """AOZ fixed-speed HP idle at -2.0 K releases suppression toward 0.0 K (bypassing cooldown) when zones are cold."""
+    from engine.models import SystemConfig, TelemetrySnapshot, TuningConfig, ZoneConfig
+    from engine.mpc.hp_control import compute_hp_offset_control
+
+    cfg = SystemConfig(
+        latitude=52.0,
+        longitude=21.0,
+        zones=[
+            ZoneConfig(
+                id="pola",
+                name="Pola",
+                temp_entity="sensor.t_pola",
+                valve_entities=["switch.v_pola"],
+                hydraulic_weight=2.4,
+                target_heat_c=21.4,
+            )
+        ],
+        tuning=TuningConfig(
+            always_on_weight=6.0,
+            hp_modulation_type="fixed_speed",
+            hp_write_cooldown_hours=3.0,
+            hp_suppress_offset_k=-2.0,
+            hp_boost_offset_k=1.0,
+        ),
+    )
+    t0 = datetime(2026, 12, 11, 15, 30, tzinfo=timezone.utc)
+    now_ts = t0.timestamp()
+    tel_idle = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"pola": 20.93},
+        zone_humidities={},
+        valve_open={"pola": True},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=24.0,
+        outdoor_temp=2.0,
+        hp_offset_k=-2.0,
+        hp_target_temp=24.7,  # base_curve_temp = 26.7 C
+    )
+    # Within 3h cooldown (45 min since last write); pola is 0.32 C below low_0 (21.25) -> releases upward, capped at 0.0 K
+    res = compute_hp_offset_control(
+        cfg,
+        tel_idle,
+        [21.07],
+        [21.25],
+        [21.55],
+        now_ts,
+        [now_ts - 2700.0],
+        all_open_valves={"pola": True},
+        demand_open_valves={"pola": True},
+        cur_ops=[20.93],
+        required_water_temp_c=25.0,
+        demand_open_w=2.4,
+        is_heating_now=False,
+    )
+    assert res.recommended_offset_k is not None
+    assert -2.0 < res.recommended_offset_k <= 0.0
+
 
 
