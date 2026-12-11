@@ -557,7 +557,10 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 self._comp_started_ts = now_ts
             compressor_cycle_age_s: float | None = max(0.0, now_ts - self._comp_started_ts)
             self._comp_stopped_ts = None
-            self._cycle_fatigue_min = min(360.0, self._cycle_fatigue_min + dt_min)
+            self._cycle_fatigue_min = min(
+                360.0,
+                max(self._cycle_fatigue_min + dt_min, compressor_cycle_age_s / 60.0),
+            )
             self._was_comp_on = True
         else:
             if self._was_comp_on or (

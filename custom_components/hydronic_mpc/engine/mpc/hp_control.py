@@ -265,8 +265,7 @@ def compute_required_water_temp(
 
     if use_open_only:
         if primary_reqs:
-            w_sum = sum(z.hydraulic_weight for z, _ in primary_reqs)
-            base_req = sum(z.hydraulic_weight * r for z, r in primary_reqs) / max(0.1, w_sum)
+            base_req = max(r for _, r in primary_reqs)
             zone_max = max(r for _, r in all_reqs)
             req_temp = base_req + clamp(zone_max - base_req, 0.0, 0.5)
         elif tuning.always_on_weight > 1e-6:
@@ -367,7 +366,8 @@ def _compute_base_offset(
     is_heating_now: bool,
     pv_boost_eligible: bool,
     bypass_cooldown: bool,
-) -> tuple[float, str]:
+    cur_ops: list[float] | None = None,
+) -> tuple[float, str, bool]:
     """Layer 1: Compute steady-state / horizon base curve offset (K)."""
     tuning = config.tuning
     no_aoz = max(0.0, tuning.always_on_weight) <= 1e-6
@@ -381,18 +381,25 @@ def _compute_base_offset(
         for i, z in enumerate(config.zones)
         if z.hvac_mode == "heat" and all_open_valves and all_open_valves.get(z.id, False)
     ]
+    demand_indices = [
+        i
+        for i in all_open_indices
+        if demand_open_valves and demand_open_valves.get(config.zones[i].id, False)
+    ]
     max_overheat = max(
         (peaks_6h[i] - high_0[i] for i in all_open_indices),
         default=0.0,
     )
     max_underheat = max(
-        (
-            low_0[i] - peaks_6h[i]
-            for i in all_open_indices
-            if demand_open_valves and demand_open_valves.get(config.zones[i].id, False)
-        ),
+        (low_0[i] - peaks_6h[i] for i in demand_indices),
         default=0.0,
     )
+    idle_deficit = (
+        max((low_0[i] - cur_ops[i] for i in demand_indices), default=0.0)
+        if (not telemetry.compressor_on and cur_ops is not None)
+        else 0.0
+    )
+    eff_underheat = max(max_underheat, idle_deficit)
 
     if no_aoz and demand_open_w <= 1e-6 and open_uncontrolled_w <= 1e-6:
         if all_open_indices:
@@ -411,10 +418,14 @@ def _compute_base_offset(
         else:
             base_curve_temp = telemetry.hp_target_temp - cur_offset
             raw_offset = required_water_temp_c - base_curve_temp
-            if max_overheat > 0.1 and max_underheat <= 0.1:
+            if max_overheat > 0.1 and eff_underheat <= 0.1:
                 raw_offset -= clamp(2.0 * max_overheat, 0.0, 2.0)
-            elif (no_aoz or is_inverter) and max_underheat > 0.1:
-                raw_offset += clamp(2.0 * max_underheat, 0.0, 2.0)
+            elif eff_underheat > 0.1:
+                underheat_gain = (
+                    4.0 if (not telemetry.compressor_on and cur_offset < -0.25) else 2.0
+                )
+                underheat_cap = 3.0 if underheat_gain > 2.0 else 2.0
+                raw_offset += clamp(underheat_gain * eff_underheat, 0.0, underheat_cap)
             raw_clamped = clamp(raw_offset, suppress_min, upper_bound)
             if (
                 not pv_boost_eligible
@@ -452,7 +463,13 @@ def _compute_base_offset(
     if not is_inverter and is_heating_now and base_offset > cur_offset:
         base_offset = cur_offset
 
-    return base_offset, reason
+    idle_underheat_rescue = (
+        (not telemetry.compressor_on)
+        and (cur_offset < -0.25)
+        and (base_offset > cur_offset)
+        and (eff_underheat >= 0.20)
+    )
+    return base_offset, reason, idle_underheat_rescue
 
 
 def _evaluate_cycle_trim(
@@ -712,7 +729,7 @@ def compute_hp_offset_control(
     )
 
     # Layer 1: Base water-temperature target offset
-    target_offset, base_reason = _compute_base_offset(
+    target_offset, base_reason, idle_underheat_rescue = _compute_base_offset(
         config,
         telemetry,
         peaks_6h,
@@ -727,6 +744,7 @@ def compute_hp_offset_control(
         is_heating_now,
         pv_boost_eligible,
         bypass_cooldown,
+        cur_ops=cur_ops,
     )
 
     if abs(target_offset - cur_offset) < 0.4:
@@ -740,7 +758,7 @@ def compute_hp_offset_control(
         )
 
     is_restoring = (abs(cur_offset) >= 0.4) and (abs(target_offset) < abs(cur_offset))
-    if not cooldown_ok and not bypass_cooldown:
+    if not cooldown_ok and not bypass_cooldown and not idle_underheat_rescue:
         return HpControlResult(
             recommended_offset_k=None,
             cycle_trim_active=False,
