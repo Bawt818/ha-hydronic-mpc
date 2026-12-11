@@ -17,6 +17,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .coordinator import HydronicMPCCoordinator, CoordinatorData
+from .engine.gain_persistence import blended_survival, effective_tau_h
 from .engine.models import ZoneConfig
 from .engine.observer import (
     SOLAR_MULT_MAX,
@@ -118,6 +119,46 @@ def _zone_solar_mult_attrs(
         "d_bias_baseline_w": round(coordinator.observer.d_bias_base.get(zone_id, 0.0), 1),
         "solar_gain_w": round(est.solar_gain_w, 1) if est is not None else None,
     }
+
+
+def _zone_internal_gain_attrs(
+    coordinator: HydronicMPCCoordinator, _data: CoordinatorData, zone_id: str
+) -> dict[str, Any]:
+    sources: dict[str, dict[str, Any]] = {}
+    for gain in coordinator.system_config.gains:
+        frac = max(0.0, min(1.0, gain.secondary_fraction))
+        if gain.secondary_zone_id == zone_id:
+            share = frac
+        elif gain.zone_id == zone_id:
+            share = (1.0 - frac) if gain.secondary_zone_id else 1.0
+        else:
+            continue
+        if share <= 1e-6:
+            continue
+        live_total = float(coordinator._last_gain_watts.get(gain.id, 0.0))
+        prof = coordinator.gain_profiles.get(gain.id)
+        p_fallback = (
+            max(0.0, gain.fixed_watts * gain.efficiency)
+            if gain.gain_type == "state_step"
+            else live_total
+        )
+        has_history = bool(
+            prof is not None and prof.n_eff > 0.0 and prof.survival_probs
+        )
+        sources[gain.id] = {
+            "name": gain.name,
+            "live_w": round(live_total * share, 1),
+            "p_active_w": round(prof.p_active_w * share, 1)
+            if (prof is not None and prof.p_active_w > 1e-6)
+            else round(p_fallback * share, 1),
+            "survival_2h": round(blended_survival(prof, 2.0, p_fallback), 3),
+            "survival_4h": round(blended_survival(prof, 4.0, p_fallback), 3),
+            "effective_tau_h": round(effective_tau_h(prof, p_fallback), 2),
+            "n_eff": round(prof.n_eff, 1) if prof is not None else 0.0,
+            "predict_habitual": bool(gain.predict_habitual),
+            "mode": "history+prior" if has_history else "prior_only",
+        }
+    return {"sources": sources}
 
 
 def _hub_active_flow_attrs(
@@ -308,6 +349,7 @@ ZONE_SENSOR_SPECS: dict[str, _ZoneSensorSpec] = {
             value_fn=_zone_est_value("internal_gain_w", 1),
             device_class=SensorDeviceClass.POWER,
             unit=UnitOfPower.WATT,
+            attrs_fn=_zone_internal_gain_attrs,
         ),
         _ZoneSensorSpec(
             key="disturbance_bias_w",

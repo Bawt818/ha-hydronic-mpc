@@ -1,6 +1,7 @@
 """DataUpdateCoordinator bridging Home Assistant telemetry and the MPC engine."""
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import logging
@@ -54,6 +55,7 @@ from .const import (
     STORAGE_VERSION,
     UPDATE_INTERVAL_MINUTES,
 )
+from .engine.gain_persistence import GainPersistenceProfile
 from .engine.models import (
     ControlDecision,
     ForecastStep,
@@ -66,6 +68,7 @@ from .engine.mpc.horizon import DHW_STATUSES as _DHW_STATUSES
 from .engine.observer import CoupledThermalObserver
 from .engine.optimizer import HydronicMPCOptimizer
 from .engine.schedule import ZoneScheduleStep
+from .gain_history import async_refresh_gain_profiles
 from .schedule_bridge import async_build_zone_schedule_horizon
 from .telemetry import (
     UNAVAILABLE_STATES as _UNAVAILABLE,
@@ -74,6 +77,7 @@ from .telemetry import (
     read_controlled_valves,
     read_cooling_active_opt,
     read_float,
+    read_internal_gains_per_source,
     read_internal_gains_split,
     read_power_w,
     read_shutter_closures,
@@ -167,6 +171,10 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._last_known_valves: dict[str, bool] = {}
         self._last_known_uncontrolled_valves: dict[str, bool] = {}
         self._power_gain_ema: dict[str, float] = {}
+        self.gain_profiles: dict[str, GainPersistenceProfile] = {}
+        self._last_gain_watts: dict[str, float] = {}
+        self._gain_profiles_task: asyncio.Task[Any] | None = None
+        self._gain_profiles_last_attempt_ts: float = 0.0
         self._mid_cycle_closed_ts: dict[str, float] = {}
         self._last_comp_on: bool = False
         self._last_hp_status: str = "no_request"
@@ -349,6 +357,23 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self.calibration_backup = raw_cal_backup if isinstance(raw_cal_backup, dict) else None
         raw_cal_meta = stored.get("last_calibration_meta")
         self.last_calibration_meta = raw_cal_meta if isinstance(raw_cal_meta, dict) else None
+        raw_profiles = stored.get("gain_profiles")
+        if isinstance(raw_profiles, dict):
+            gain_map = {g.id: g for g in self.system_config.gains}
+            loaded_profiles: dict[str, GainPersistenceProfile] = {}
+            for gid, pdata in raw_profiles.items():
+                if not isinstance(pdata, dict):
+                    continue
+                gcfg = gain_map.get(str(gid))
+                if gcfg is None:
+                    continue
+                try:
+                    prof = GainPersistenceProfile.from_dict(pdata)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if prof.entity_id == gcfg.entity_id:
+                    loaded_profiles[gcfg.id] = prof
+            self.gain_profiles = loaded_profiles
         self._apply_runtime_zone_overrides()
 
     async def async_save_storage(self) -> None:
@@ -387,6 +412,9 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 "req_water_temp_ema": self._req_water_temp_ema,
                 "calibration_backup": self.calibration_backup,
                 "last_calibration_meta": self.last_calibration_meta,
+                "gain_profiles": {
+                    gid: prof.to_dict() for gid, prof in self.gain_profiles.items()
+                },
             }
         )
 
@@ -438,6 +466,9 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         if self._debounce_handle is not None:
             self._debounce_handle.cancel()
             self._debounce_handle = None
+        if self._gain_profiles_task is not None and not self._gain_profiles_task.done():
+            self._gain_profiles_task.cancel()
+            self._gain_profiles_task = None
 
     @callback
     def _handle_important_state_change(self, event: Event) -> None:
@@ -485,6 +516,56 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             ema_state=self._power_gain_ema,
             dt_s=dt_s,
         )
+
+    def _read_internal_gains_per_source(
+        self, dt_s: float = 300.0
+    ) -> tuple[dict[str, float], dict[str, float]]:
+        return read_internal_gains_per_source(
+            self.hass,
+            self.system_config.zones,
+            self.system_config.gains,
+            ema_state=self._power_gain_ema,
+            dt_s=dt_s,
+        )
+
+    def _maybe_schedule_gain_profile_refresh(self, now_ts: float) -> None:
+        gains = self.system_config.gains
+        if not gains:
+            self.gain_profiles.clear()
+            return
+        if not hasattr(self.hass, "async_create_task"):
+            return
+        if self._gain_profiles_task is not None and not self._gain_profiles_task.done():
+            return
+        if (now_ts - self._gain_profiles_last_attempt_ts) < 900.0:
+            return
+        needs_refresh = any(
+            (g.id not in self.gain_profiles)
+            or (self.gain_profiles[g.id].entity_id != g.entity_id)
+            or ((now_ts - self.gain_profiles[g.id].updated_ts) >= 86400.0)
+            for g in gains
+        )
+        if not needs_refresh:
+            return
+        self._gain_profiles_last_attempt_ts = now_ts
+        local_tz_name = getattr(self.hass.config, "time_zone", None)
+
+        async def _run_refresh() -> None:
+            try:
+                refreshed = await async_refresh_gain_profiles(
+                    self.hass,
+                    list(self.system_config.gains),
+                    local_tz_name=local_tz_name,
+                )
+                if refreshed:
+                    self.gain_profiles = refreshed
+                    await self.async_save_storage()
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:  # pragma: no cover - defensive background guard
+                _LOGGER.debug("Background gain persistence refresh failed: %s", err)
+
+        self._gain_profiles_task = self.hass.async_create_task(_run_refresh())
 
     async def _fetch_weather_forecast(
         self,
@@ -771,7 +852,9 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             )
         )
         telemetry.solar_override_wm2 = solar_override_wm2
-        q_int_now, q_int_burst_now = self._read_internal_gains_split(dt_s)
+        q_int_now, gain_watts_now = self._read_internal_gains_per_source(dt_s)
+        self._last_gain_watts = gain_watts_now
+        self._maybe_schedule_gain_profile_refresh(now_ts)
 
         estimates_list = self.observer.predict_and_update(
             dt_s, telemetry, q_sol_now, q_int_now
@@ -800,7 +883,6 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             season_mode=self.season_mode,
             hp_write_history=self.hp_write_history,
             q_int_now=q_int_now,
-            q_int_burst_now=q_int_burst_now,
             schedule_enabled=self.night_setback_enabled,
             local_tz_name=getattr(self.hass.config, "time_zone", None),
             cycle_trim_active=self._cycle_trim_active,
@@ -813,6 +895,8 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             mid_cycle_closed_ts=self._mid_cycle_closed_ts,
             prev_required_water_temp_c=self._req_water_temp_ema,
             tick_dt_s=dt_s,
+            gain_watts_now=gain_watts_now,
+            gain_profiles=self.gain_profiles,
         )
         self._req_water_temp_ema = (
             decision.required_water_temp_c if decision.season_mode == "heating" else None
