@@ -695,6 +695,10 @@ def gain_details_schema(
         fields[vol.Required("fixed_watts", default=default_fw)] = num_selector(0.0, 15000.0, 50.0)
         fields[vol.Optional("active_states", default=states_str)] = TextSelector()
 
+    fields[vol.Optional("predict_habitual", default=bool(d.get("predict_habitual", False)))] = (
+        BooleanSelector()
+    )
+
     fields[vol.Required("secondary_bleed")] = collapsed_section(
         {
             vol.Optional(
@@ -721,6 +725,7 @@ def gain_payload_from_input(
         "entity_id": flat["entity_id"],
         "gain_type": gain_type,
         "efficiency": float(flat.get("efficiency", 1.0)),
+        "predict_habitual": bool(flat.get("predict_habitual", False)),
         "secondary_zone_id": flat.get("secondary_zone_id") or None,
         "secondary_fraction": float(flat.get("secondary_fraction", 0.0)),
     }

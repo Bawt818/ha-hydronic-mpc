@@ -548,7 +548,11 @@
           "entity_id": "Source Entity",
           "efficiency": "Room Heat Fraction",
           "fixed_watts": "Heat Output When Active (W)",
-          "active_states": "Active States (comma-separated)"
+          "active_states": "Active States (comma-separated)",
+          "predict_habitual": "Predict Habitual Gains"
+        },
+        "data_description": {
+          "predict_habitual": "When enabled and at least 7 days of Recorder history exist, anticipate predictable daily routines (e.g., an evening PC) before the device turns on."
         },
         "sections": {
           "secondary_bleed": {
@@ -574,7 +578,11 @@
           "entity_id": "Source Entity",
           "efficiency": "Room Heat Fraction",
           "fixed_watts": "Heat Output When Active (W)",
-          "active_states": "Active States (comma-separated)"
+          "active_states": "Active States (comma-separated)",
+          "predict_habitual": "Predict Habitual Gains"
+        },
+        "data_description": {
+          "predict_habitual": "When enabled and at least 7 days of Recorder history exist, anticipate predictable daily routines (e.g., an evening PC) before the device turns on."
         },
         "sections": {
           "secondary_bleed": {
