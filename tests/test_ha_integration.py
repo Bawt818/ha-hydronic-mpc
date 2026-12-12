@@ -86,21 +86,26 @@ def test_json_manifests_and_syntax():
     assert "morning_end_hour" in strings["options"]["step"]["schedule_pv"]["data"]
     assert "finish" in strings["options"]["step"]["init"]["menu_options"]
     assert "pv_power_entity" in strings["options"]["step"]["schedule_pv"]["sections"]["pv_settings"]["data"]
+    assert "heat_source_type" in strings["selector"]
     assert "floor_type" in strings["selector"]
     assert "gain_type" in strings["selector"]
     assert "glazing_preset" in strings["selector"]
     assert "min_safe_flow_mode" in strings["selector"]
-    assert "min_flow_safety" in strings["config"]["step"]["user"]["sections"]
+    for hub_step in ("hub_hp", "hub_boiler", "hub_shared"):
+        assert hub_step in strings["config"]["step"]
+        assert "min_flow_safety" in strings["config"]["step"][hub_step]["sections"]
+    assert "missing_heating_telemetry" in strings["config"]["error"]
     for err_key in (
         "invalid_dhw_window",
         "invalid_azimuth_range",
         "same_coupling_zones",
         "missing_state_entities",
+        "missing_heating_telemetry",
         "calibration_failed",
         "calibration_no_backup",
     ):
         assert err_key in strings["options"]["error"]
-    assert "data_description" in strings["config"]["step"]["user"]
+    assert "data_description" in strings["config"]["step"]["hub_hp"]
     assert "luxtronik" not in (COMP_DIR / "strings.json").read_text().lower().replace("luxtronik_", "")
     assert "Luxtronik" not in (COMP_DIR / "strings.json").read_text()
     assert "Luxtronik" not in (COMP_DIR / "switch.py").read_text().split('"""', 2)[2]
@@ -1446,16 +1451,21 @@ def test_refactored_config_and_options_flow():
             )
         )
 
-        # 1. Initial flow flattens sections and preserves default targets
+        # 1. Initial flow Step 1 selects heat_source_type, Step 2 (hub_hp) flattens sections
         flow = cf_mod.HydronicMPCConfigFlow()
         flow.async_show_form = lambda **kw: {"type": "form", **kw}
         flow.async_create_entry = lambda title, data: {"type": "create_entry", "title": title, "data": data}
-        user_form = await flow.async_step_user()
+        select_form = await flow.async_step_user()
+        assert select_form["step_id"] == "user"
+        assert "heat_source_type" in select_form["data_schema"]
+
+        user_form = await flow.async_step_user({"heat_source_type": "gshp_fixed"})
+        assert user_form["step_id"] == "hub_hp"
         assert "optional_hp_sensors" in user_form["data_schema"]
         assert user_form["data_schema"]["optional_hp_sensors"]["options"] == {"collapsed": True}
         assert "pv_power_entity" not in user_form["data_schema"]
 
-        zone_step = await flow.async_step_user(
+        zone_step = await flow.async_step_hub_hp(
             {
                 "hub_name": "My Hydronic",
                 "compressor_entity": "binary_sensor.comp",
@@ -2188,9 +2198,12 @@ def test_no_aoz_config_flow_uncontrolled_zones_and_hub_thermal_demand():
         cf = cf_mod.HydronicMPCConfigFlow()
         cf.async_show_form = lambda **kw: {"type": "form", **kw}
         cf.async_create_entry = lambda **kw: {"type": "create_entry", **kw}
-        step1 = await cf.async_step_user()
+        step0 = await cf.async_step_user()
+        assert step0["step_id"] == "user"
+        step1 = await cf.async_step_user({"heat_source_type": "gshp_fixed"})
+        assert step1["step_id"] == "hub_hp"
         assert "min_flow_safety" in step1["data_schema"]
-        step2 = await cf.async_step_user(
+        step2 = await cf.async_step_hub_hp(
             {
                 "hub_name": "No-AOZ Hub",
                 "compressor_entity": "binary_sensor.comp",
@@ -3845,5 +3858,280 @@ def test_cycle_fatigue_floors_at_elapsed_compressor_age_after_reload():
         assert d_reload.telemetry.cycle_fatigue_min >= 65.0
 
     asyncio.run(_run())
+
+
+def test_boiler_and_shared_config_flow_validation_and_defaults():
+    async def _run():
+        _install_ha_mocks({})
+        cf_mod = importlib.import_module("custom_components.hydronic_mpc.config_flow")
+
+        # 1. Boiler: missing both active entity and flow/return pair triggers validation error
+        cf_boiler = cf_mod.HydronicMPCConfigFlow()
+        cf_boiler.async_show_form = lambda **kw: {"type": "form", **kw}
+        cf_boiler.async_create_entry = lambda **kw: {"type": "create_entry", **kw}
+        hub_form = await cf_boiler.async_step_user({"heat_source_type": "boiler"})
+        assert hub_form["step_id"] == "hub_boiler"
+        assert "brine_in_entity" not in hub_form["data_schema"]["optional_hp_sensors"]["schema"]
+
+        err_form = await cf_boiler.async_step_hub_boiler(
+            {
+                "hub_name": "Gas Boiler",
+                "outdoor_temp_entity": "sensor.t_out",
+                "always_on_weight": 2.0,
+                "nominal_hp_power_w": 18000.0,
+                "min_flow_safety": {"min_safe_flow_weight": 0.0, "min_safe_flow_mode": "when_active"},
+                "optional_hp_sensors": {},
+                "weather_overrides": {},
+                "hp_curve_control": {},
+            }
+        )
+        assert err_form["errors"] == {"base": "missing_heating_telemetry"}
+
+        # Providing flow_in + flow_out passes validation and seeds boiler defaults
+        zone_form = await cf_boiler.async_step_hub_boiler(
+            {
+                "hub_name": "Gas Boiler",
+                "outdoor_temp_entity": "sensor.t_out",
+                "flow_in_entity": "sensor.flow_in",
+                "flow_out_entity": "sensor.flow_out",
+                "always_on_weight": 2.0,
+                "nominal_hp_power_w": 18000.0,
+                "min_flow_safety": {"min_safe_flow_weight": 0.0, "min_safe_flow_mode": "when_active"},
+                "optional_hp_sensors": {},
+                "weather_overrides": {},
+                "hp_curve_control": {},
+            }
+        )
+        assert zone_form["step_id"] == "add_zone"
+        created_boiler = await cf_boiler.async_step_add_zone(
+            {
+                "name": "Living",
+                "temp_entity": "sensor.t_liv",
+                "valve_entities": ["switch.v_liv"],
+                "floor_area_m2": 30.0,
+                "floor_type": "hardwood",
+                "add_another": False,
+            }
+        )
+        assert created_boiler["data"]["heat_source_type"] == "boiler"
+        assert created_boiler["data"]["tuning"]["heat_source_type"] == "boiler"
+        assert created_boiler["data"]["tuning"]["hp_modulation_type"] == "inverter"
+        assert created_boiler["data"]["tuning"]["hp_target_temp_ref"] == "flow"
+        assert created_boiler["data"]["tuning"]["min_safe_flow_mode"] == "when_active"
+        assert created_boiler["data"]["tuning"]["post_dhw_bonus_enabled"] is False
+
+        # 2. District / Shared: omits hp_status_entity and hp_curve_control
+        cf_shared = cf_mod.HydronicMPCConfigFlow()
+        cf_shared.async_show_form = lambda **kw: {"type": "form", **kw}
+        cf_shared.async_create_entry = lambda **kw: {"type": "create_entry", **kw}
+        shared_form = await cf_shared.async_step_user({"heat_source_type": "district_shared"})
+        assert shared_form["step_id"] == "hub_shared"
+        assert "hp_status_entity" not in shared_form["data_schema"]
+        assert "hp_curve_control" not in shared_form["data_schema"]
+
+    asyncio.run(_run())
+
+
+def test_options_flow_heat_source_switching_and_tailored_tuning():
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks({})
+        cf_mod = importlib.import_module("custom_components.hydronic_mpc.config_flow")
+        hass = HomeAssistant({})
+        entry = ConfigEntry(
+            "entry_opt_hs",
+            {
+                "hub_name": "Test Hub",
+                "heat_source_type": "gshp_fixed",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "outdoor_temp_entity": "sensor.t_out",
+                "hp_offset_entity": "number.hp_offset",
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.t_liv",
+                        "valve_entities": ["switch.v_liv"],
+                    }
+                ],
+                "tuning": {"heat_source_type": "gshp_fixed", "hp_modulation_type": "fixed_speed"},
+            },
+        )
+        opt = cf_mod.HydronicMPCOptionsFlow()
+        opt.config_entry = entry
+        opt.hass = hass
+        opt.async_show_form = lambda **kw: {"type": "form", **kw}
+        opt.async_show_menu = lambda **kw: {"type": "menu", **kw}
+        opt.async_create_entry = lambda **kw: {"type": "create_entry", **kw}
+
+        # Tuning schema removes hp_modulation_type
+        tuning_form = await opt.async_step_tuning()
+        hp_curve_fields = tuning_form["data_schema"]["hp_curve_control"]["schema"]
+        assert "hp_modulation_type" not in hp_curve_fields
+        assert "cycle_trim" in tuning_form["data_schema"]
+
+        # Switching heat_source_type in hub_settings immediately re-renders hub_settings_shared
+        hub_form = await opt.async_step_hub_settings()
+        assert hub_form["step_id"] == "hub_settings"
+        rerendered = await opt.async_step_hub_settings(
+            {
+                "heat_source_type": "district_shared",
+                "hub_name": "Test Hub",
+                "compressor_entity": "binary_sensor.comp",
+                "outdoor_temp_entity": "sensor.t_out",
+                "optional_hp_sensors": {},
+                "weather_overrides": {},
+                "hp_curve_control": {},
+            }
+        )
+        assert rerendered["step_id"] == "hub_settings_shared"
+        assert "hp_curve_control" not in rerendered["data_schema"]
+
+        # Tuning for district_shared hides hp_curve_control, cycle_trim, post_dhw, cooling_safety
+        tuning_shared = await opt.async_step_tuning()
+        assert "hp_curve_control" not in tuning_shared["data_schema"]
+        assert "cycle_trim" not in tuning_shared["data_schema"]
+        assert "post_dhw" not in tuning_shared["data_schema"]
+        assert "cooling_safety" not in tuning_shared["data_schema"]
+
+    asyncio.run(_run())
+
+
+def test_legacy_entry_heat_source_migration_in_coordinator():
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(
+            {
+                "binary_sensor.comp": ("off", {}),
+                "sensor.hp_status": ("no_request", {}),
+                "sensor.t_out": ("5.0", {}),
+                "sensor.t_liv": ("21.0", {}),
+                "switch.liv_1": ("off", {}),
+            }
+        )
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        hass = HomeAssistant(
+            {
+                "binary_sensor.comp": ("off", {}),
+                "sensor.hp_status": ("no_request", {}),
+                "sensor.t_out": ("5.0", {}),
+                "sensor.t_liv": ("21.0", {}),
+                "switch.liv_1": ("off", {}),
+            }
+        )
+        legacy_fixed = ConfigEntry(
+            "legacy_fixed",
+            {
+                "hub_name": "Legacy Fixed",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "outdoor_temp_entity": "sensor.t_out",
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.t_liv",
+                        "valve_entities": ["switch.liv_1"],
+                    }
+                ],
+                "tuning": {"hp_modulation_type": "fixed_speed"},
+            },
+        )
+        coord_fixed = coord_mod.HydronicMPCCoordinator(hass, legacy_fixed)
+        assert coord_fixed.system_config.tuning.heat_source_type == "gshp_fixed"
+
+        legacy_inv = ConfigEntry(
+            "legacy_inv",
+            {
+                "hub_name": "Legacy Inverter",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "outdoor_temp_entity": "sensor.t_out",
+                "zones": legacy_fixed.data["zones"],
+                "tuning": {"hp_modulation_type": "inverter"},
+            },
+        )
+        coord_inv = coord_mod.HydronicMPCCoordinator(hass, legacy_inv)
+        assert coord_inv.system_config.tuning.heat_source_type == "gshp_inverter"
+
+    asyncio.run(_run())
+
+
+def test_calibration_flow_delta_heating_detection():
+    async def _run():
+        from datetime import datetime, timedelta, timezone
+
+        HomeAssistant, _ = _install_ha_mocks({})
+        cal_mod = importlib.import_module("custom_components.hydronic_mpc.calibration")
+
+        t_end = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
+        t_start = t_end - timedelta(hours=2)
+
+        class _FakeState:
+            def __init__(self, state, dt):
+                self.state = str(state)
+                self.last_changed = dt
+                self.last_updated = dt
+                self.attributes = {}
+
+        class _FakeRecorder:
+            async def async_add_executor_job(self, fn, *args):
+                return fn(*args)
+
+        history_map = {
+            "sensor.t_out": [_FakeState("2.0", t_start)],
+            "sensor.t_liv": [_FakeState("21.0", t_start)],
+            "switch.v_liv": [_FakeState("on", t_start)],
+            "sensor.flow_in": [
+                _FakeState("34.0", t_start),
+                _FakeState("23.0", t_start + timedelta(hours=1)),
+            ],
+            "sensor.flow_out": [
+                _FakeState("30.0", t_start),
+                _FakeState("22.5", t_start + timedelta(hours=1)),
+            ],
+        }
+
+        rec_mod = sys.modules["homeassistant.components.recorder"]
+        rec_mod.get_instance = lambda _hass: _FakeRecorder()
+        hist_mod = sys.modules["homeassistant.components.recorder.history"]
+        hist_mod.get_significant_states = lambda _hass, _s, _e, entity_ids=None, **_kw: {
+            eid: history_map.get(eid, []) for eid in (entity_ids or [])
+        }
+
+        hass = HomeAssistant({})
+        hub_data = {
+            "heat_source_type": "district_shared",
+            "outdoor_temp_entity": "sensor.t_out",
+            "flow_in_entity": "sensor.flow_in",
+            "flow_out_entity": "sensor.flow_out",
+            "nominal_hp_power_w": 7500.0,
+        }
+        raw = {
+            "zones": [
+                {
+                    "id": "living",
+                    "name": "Living",
+                    "temp_entity": "sensor.t_liv",
+                    "valve_entities": ["switch.v_liv"],
+                    "hydraulic_weight": 2.0,
+                }
+            ],
+            "tuning": {"heat_source_type": "district_shared", "nominal_hp_power_w": 7500.0},
+        }
+        cfg = cal_mod.build_system_config_from_dict(hass, raw, hub_data)
+        dataset = await cal_mod.async_load_calibration_dataset(
+            hass,
+            cfg,
+            hub_data,
+            days=1,
+            now_utc=t_end,
+        )
+        # First hour has flow_in=34, flow_out=30 (dT=4K >= 1.5K) -> heating active (7500 W)
+        # Second hour has flow_in=23 < 25C -> idle (0 W)
+        assert max(dataset.hp_heat_w) == 7500.0
+        assert min(dataset.hp_heat_w) == 0.0
+
+    asyncio.run(_run())
+
 
 
