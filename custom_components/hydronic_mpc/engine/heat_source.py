@@ -48,6 +48,8 @@ class HeatSourceProfile:
     default_target_temp_ref: str
     default_min_safe_flow_mode: str
     default_post_dhw_bonus_enabled: bool
+    duty_bin_priors: tuple[float, float, float, float, float]
+    binary_modulation_prior: float
 
     @property
     def is_modulating(self) -> bool:
@@ -76,6 +78,8 @@ HEAT_SOURCE_PROFILES: dict[str, HeatSourceProfile] = {
         default_target_temp_ref=HP_TARGET_REF_RETURN,
         default_min_safe_flow_mode=MIN_SAFE_FLOW_ALWAYS,
         default_post_dhw_bonus_enabled=True,
+        duty_bin_priors=(0.55, 0.55, 0.55, 0.55, 0.55),
+        binary_modulation_prior=1.0,
     ),
     HEAT_SOURCE_GSHP_INVERTER: HeatSourceProfile(
         source_type=HEAT_SOURCE_GSHP_INVERTER,
@@ -97,6 +101,8 @@ HEAT_SOURCE_PROFILES: dict[str, HeatSourceProfile] = {
         default_target_temp_ref=HP_TARGET_REF_FLOW,
         default_min_safe_flow_mode=MIN_SAFE_FLOW_ALWAYS,
         default_post_dhw_bonus_enabled=True,
+        duty_bin_priors=(0.82, 0.82, 0.82, 0.80, 0.78),
+        binary_modulation_prior=0.85,
     ),
     HEAT_SOURCE_ASHP_INVERTER: HeatSourceProfile(
         source_type=HEAT_SOURCE_ASHP_INVERTER,
@@ -118,6 +124,8 @@ HEAT_SOURCE_PROFILES: dict[str, HeatSourceProfile] = {
         default_target_temp_ref=HP_TARGET_REF_FLOW,
         default_min_safe_flow_mode=MIN_SAFE_FLOW_ALWAYS,
         default_post_dhw_bonus_enabled=True,
+        duty_bin_priors=(0.62, 0.65, 0.68, 0.78, 0.82),
+        binary_modulation_prior=0.80,
     ),
     HEAT_SOURCE_ASHP_FIXED: HeatSourceProfile(
         source_type=HEAT_SOURCE_ASHP_FIXED,
@@ -139,6 +147,8 @@ HEAT_SOURCE_PROFILES: dict[str, HeatSourceProfile] = {
         default_target_temp_ref=HP_TARGET_REF_FLOW,
         default_min_safe_flow_mode=MIN_SAFE_FLOW_ALWAYS,
         default_post_dhw_bonus_enabled=True,
+        duty_bin_priors=(0.42, 0.44, 0.46, 0.52, 0.55),
+        binary_modulation_prior=1.0,
     ),
     HEAT_SOURCE_BOILER: HeatSourceProfile(
         source_type=HEAT_SOURCE_BOILER,
@@ -160,6 +170,8 @@ HEAT_SOURCE_PROFILES: dict[str, HeatSourceProfile] = {
         default_target_temp_ref=HP_TARGET_REF_FLOW,
         default_min_safe_flow_mode=MIN_SAFE_FLOW_WHEN_ACTIVE,
         default_post_dhw_bonus_enabled=False,
+        duty_bin_priors=(0.75, 0.75, 0.75, 0.75, 0.75),
+        binary_modulation_prior=0.80,
     ),
     HEAT_SOURCE_DISTRICT_SHARED: HeatSourceProfile(
         source_type=HEAT_SOURCE_DISTRICT_SHARED,
@@ -181,6 +193,8 @@ HEAT_SOURCE_PROFILES: dict[str, HeatSourceProfile] = {
         default_target_temp_ref=HP_TARGET_REF_FLOW,
         default_min_safe_flow_mode=MIN_SAFE_FLOW_WHEN_ACTIVE,
         default_post_dhw_bonus_enabled=False,
+        duty_bin_priors=(0.85, 0.85, 0.85, 0.85, 0.85),
+        binary_modulation_prior=0.85,
     ),
 }
 

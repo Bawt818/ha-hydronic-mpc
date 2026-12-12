@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 import math
 
 from ..comfort import OperativeTempCoeffs, clamp, prepare_operative_temp_coeffs, zone_window_u_pair
+from ..duty_cycle import DutyCycleLearner
 from ..heat_source import is_dhw_active, is_heating_active
 from ..models import SystemConfig, TelemetrySnapshot
 from ..observer import CoupledThermalObserver
@@ -90,6 +91,8 @@ class HeatingContext:
     ts_eq_h: tuple[tuple[float, ...], ...]
     active_actual_w: float
     mid_cycle_closed_ts: dict[str, float] = field(default_factory=dict)
+    eff_duty_h: tuple[float, ...] = ()
+    eff_duty_mean: float = 0.55
 
     def zone_t_op(
         self, i: int, ta_i: float, ts_i: float, t_win: float, t_wall: float
@@ -137,6 +140,7 @@ def build_heating_context(
     zone_schedule_h: list[list[ZoneScheduleStep]] | None = None,
     adaptive_cold_setback: bool = True,
     mid_cycle_closed_ts: dict[str, float] | None = None,
+    duty_learner: DutyCycleLearner | None = None,
 ) -> HeatingContext:
     """Build per-tick heating MPC context from telemetry, observer state, and horizon inputs."""
     n = len(config.zones)
@@ -303,6 +307,24 @@ def build_heating_context(
         if (telemetry.hp_heat_output_w and telemetry.hp_heat_output_w > 500.0)
         else tuning.nominal_hp_power_w
     )
+    learner = duty_learner if duty_learner is not None else DutyCycleLearner(profile.source_type)
+    cycle_trim_or_offset = (not profile.is_modulating) and (
+        tuning.cycle_trim_enabled or telemetry.hp_offset_k is not None
+    )
+    t_out_mean = sum(t_out_h) / max(1, len(t_out_h))
+    eff_duty_h = tuple(
+        learner.effective_duty(
+            t_out_h[k],
+            profile,
+            cycle_trim_active_or_offset=cycle_trim_or_offset,
+        )
+        for k in range(n_steps)
+    )
+    eff_duty_mean = learner.effective_duty(
+        t_out_mean,
+        profile,
+        cycle_trim_active_or_offset=cycle_trim_or_offset,
+    )
 
     return HeatingContext(
         config=config,
@@ -368,6 +390,8 @@ def build_heating_context(
         ts_eq_h=ts_eq_h,
         active_actual_w=active_actual_w,
         mid_cycle_closed_ts=dict(mid_cycle_closed_ts) if mid_cycle_closed_ts else {},
+        eff_duty_h=eff_duty_h,
+        eff_duty_mean=eff_duty_mean,
     )
 
 
@@ -407,14 +431,7 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
         if ctx.adaptive_cold_setback
         else 1.0
     )
-    duty = (
-        0.45
-        if (
-            tuning.hp_modulation_type == "fixed_speed"
-            and (tuning.cycle_trim_enabled or ctx.telemetry.hp_offset_k is not None)
-        )
-        else 0.55
-    )
+    duty = ctx.eff_duty_mean
     setback_ramps: list[tuple[float, float]] = []
     for i, z in enumerate(config.zones):
         if z.hvac_mode != "heat":

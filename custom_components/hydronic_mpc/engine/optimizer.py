@@ -5,7 +5,7 @@ import math
 import time
 
 from .comfort import clamp
-
+from .duty_cycle import DutyCycleLearner
 from .gain_persistence import GainPersistenceProfile
 from .models import (
     ControlDecision,
@@ -139,6 +139,7 @@ class HydronicMPCOptimizer:
         tick_dt_s: float = 300.0,
         gain_watts_now: dict[str, float] | None = None,
         gain_profiles: dict[str, GainPersistenceProfile] | None = None,
+        duty_learner: DutyCycleLearner | None = None,
     ) -> ControlDecision:
         t_start = time.perf_counter()
         n = len(config.zones)
@@ -226,6 +227,7 @@ class HydronicMPCOptimizer:
             mid_cycle_closed_ts=mid_cycle_closed_ts,
             prev_required_water_temp_c=prev_required_water_temp_c,
             tick_dt_s=tick_dt_s,
+            duty_learner=duty_learner,
         )
 
     def _decide_cooling(
@@ -282,6 +284,7 @@ class HydronicMPCOptimizer:
         tick_dt_s: float = 300.0,
         gain_watts_now: dict[str, float] | None = None,
         gain_profiles: dict[str, GainPersistenceProfile] | None = None,
+        duty_learner: DutyCycleLearner | None = None,
     ) -> ControlDecision:
         ctx = build_heating_context(
             config,
@@ -300,6 +303,7 @@ class HydronicMPCOptimizer:
             zone_schedule_h=zone_schedule_h,
             adaptive_cold_setback=adaptive_cold_setback,
             mid_cycle_closed_ts=mid_cycle_closed_ts,
+            duty_learner=duty_learner,
         )
         bounds = build_comfort_bounds(ctx)
 

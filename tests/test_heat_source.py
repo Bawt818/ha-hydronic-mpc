@@ -91,6 +91,12 @@ def test_heat_source_registry_completeness_and_invariants():
     assert shared.supports_pv_boost is False
     assert shared.default_min_safe_flow_mode == "when_active"
 
+    # Every profile has valid 5-bin duty priors and binary modulation prior
+    for profile in HEAT_SOURCE_PROFILES.values():
+        assert len(profile.duty_bin_priors) == 5
+        assert all(0.20 <= p <= 0.95 for p in profile.duty_bin_priors)
+        assert 0.0 < profile.binary_modulation_prior <= 1.0
+
 
 def test_legacy_heat_source_migration_and_tuning_config():
     assert normalize_heat_source_type(None, None) == "gshp_fixed"

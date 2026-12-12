@@ -162,6 +162,13 @@ def compute_step_ufh_power(
 
     pt_plan = ctx.pass_through_plan
     nom_hp_w = tuning.nominal_hp_power_w
+    duty_k = ctx.eff_duty_h[k] if k < len(ctx.eff_duty_h) else ctx.eff_duty_mean
+    sustained_cap_w = duty_k * nom_hp_w
+    step_cap_w = (
+        min(nom_hp_w, max(sustained_cap_w, ctx.active_actual_w))
+        if (k == 0 and ctx.is_heating_now)
+        else sustained_cap_w
+    )
 
     if any_u:
         base_per_w = q_per_w if q_per_w >= active_per_w else active_per_w
@@ -186,7 +193,7 @@ def compute_step_ufh_power(
                 ctrl_heat_sum += hyd_w[i] * z_pw
 
         total_raw_heat = ao_unctrl_w * base_per_w + ctrl_heat_sum
-        cap_scale = nom_hp_w / total_raw_heat if total_raw_heat > nom_hp_w else 1.0
+        cap_scale = step_cap_w / total_raw_heat if total_raw_heat > step_cap_w else 1.0
         q_ufh = [0.0] * n
         for i in range(n):
             hw = hyd_w[i]
