@@ -2521,13 +2521,13 @@ def test_cold_weather_setback_scaling_and_synchronized_ramp_lead():
             local_tz_name="Europe/Warsaw",
         )
 
-    # 1) Cold-weather setback scaling (cloudy): 100% at >= +5 C, 62.5% at 0 C, 25% at <= -5 C
+    # 1) Cold-weather setback scaling (cloudy): 100% at >= +3 C, 80.5% at 0 C, 35% at <= -7 C
     dec_mild = _eff_low(6.0)
     dec_mid = _eff_low(0.0)
     dec_arctic = _eff_low(-10.0)
     assert abs(dec_mild.effective_lower_target_c["pola"] - (21.7 - 0.5)) < 0.02
-    assert abs(dec_mid.effective_lower_target_c["pola"] - (21.7 - 0.5 * 0.625)) < 0.03
-    assert abs(dec_arctic.effective_lower_target_c["pola"] - (21.7 - 0.5 * 0.25)) < 0.02
+    assert abs(dec_mid.effective_lower_target_c["pola"] - (21.7 - 0.5 * 0.805)) < 0.03
+    assert abs(dec_arctic.effective_lower_target_c["pola"] - (21.7 - 0.5 * 0.35)) < 0.02
 
     # Morning solar forgiveness restores full setback headroom even in sub-zero weather
     t_pre_dawn = datetime(2026, 6, 21, 1, 0, tzinfo=timezone.utc)  # 03:00 CEST before bright 06:00-09:00 sun

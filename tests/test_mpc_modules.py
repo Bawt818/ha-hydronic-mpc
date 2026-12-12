@@ -180,7 +180,8 @@ def test_build_comfort_bounds_adaptive_cold_setback_and_pv_precharge():
     ts = datetime(2026, 1, 15, 2, 0, tzinfo=timezone.utc)
     config, obs = _make_two_zone_system(deadband_c=0.15, pv_hp_elec_power_w=2000.0)
 
-    # Very cold night (-5°C or below): adaptive cold setback scales setback down to 25%
+    # Very cold night (-7°C or below): adaptive cold setback scales setback down to 35%
+    obs.t_out_slow = -8.0
     tel_cold = _make_telemetry(ts, outdoor_temp=-8.0)
     ctx_cold = _make_ctx(
         config,
@@ -192,10 +193,26 @@ def test_build_comfort_bounds_adaptive_cold_setback_and_pv_precharge():
         adaptive_cold_setback=True,
     )
     b_cold = build_comfort_bounds(ctx_cold)
-    assert abs(b_cold.eff_setback_h[0][0] - 0.25) < 1e-6
+    assert abs(b_cold.eff_setback_h[0][0] - 0.35) < 1e-6
 
-    # Floor check: small setback (0.3°C) at -5°C -> max(0.25 * 0.3, 0.1) = 0.1°C
-    config.zones[0].night_setback_c = 0.3
+    # Blended reference: 6h smoothed outdoor EMA (t_out_slow=5.0) + 25% forecast (-7.0) -> 2.0°C -> scale 0.935
+    obs.t_out_slow = 5.0
+    ctx_blend = _make_ctx(
+        config,
+        obs,
+        _make_telemetry(ts, outdoor_temp=5.0),
+        t_out_val=-7.0,
+        local_hours=[2.0 + 0.5 * k for k in range(16)],
+        schedule_enabled=True,
+        adaptive_cold_setback=True,
+    )
+    b_blend = build_comfort_bounds(ctx_blend)
+    expected_scale = 0.35 + 0.65 * ((2.0 + 7.0) / 10.0)
+    assert abs(b_blend.eff_setback_h[0][0] - expected_scale) < 1e-6
+    obs.t_out_slow = 5.0
+
+    # Floor check: small setback (0.2°C) at -8°C -> max(0.35 * 0.2, 0.1) = 0.1°C
+    config.zones[0].night_setback_c = 0.2
     b_floor = build_comfort_bounds(ctx_cold)
     assert abs(b_floor.eff_setback_h[0][0] - 0.10) < 1e-6
     config.zones[0].night_setback_c = 1.0
@@ -1799,6 +1816,105 @@ def test_aoz_fixed_speed_releases_negative_offset_on_idle_underheat():
     )
     assert res.recommended_offset_k is not None
     assert -2.0 < res.recommended_offset_k <= 0.0
+
+
+def test_learned_duty_cycle_in_bounds_and_rollout_power():
+    """Learned d(T_out) controls sync_ramp_h and caps future-step sustained power while preserving k==0 active ceiling."""
+    from engine.duty_cycle import DutyCycleLearner
+    from engine.models import SystemConfig, TelemetrySnapshot, TuningConfig, ZoneConfig
+    from engine.mpc.bounds import build_comfort_bounds, build_heating_context
+    from engine.mpc.rollout import compute_step_ufh_power
+    from engine.observer import CoupledThermalObserver
+
+    cfg = SystemConfig(
+        latitude=52.0,
+        longitude=21.0,
+        zones=[
+            ZoneConfig(
+                id="living",
+                name="Living",
+                temp_entity="sensor.t_liv",
+                valve_entities=["switch.v_liv"],
+                hydraulic_weight=6.0,
+                target_heat_c=21.5,
+                night_setback_c=1.5,
+                c_slab_mj_k=2.5,
+                c_air_mj_k=0.5,
+                u_out_wk=120.0,
+                g_sa_wk=180.0,
+            )
+        ],
+        tuning=TuningConfig(
+            heat_source_type="gshp_fixed",
+            nominal_hp_power_w=10000.0,
+            always_on_weight=0.0,
+            cycle_trim_enabled=False,
+        ),
+    )
+    obs = CoupledThermalObserver(cfg)
+    obs.t_air[0] = 20.0
+    obs.t_slab[0] = 21.0
+    t0 = datetime(2026, 12, 12, 5, 0, tzinfo=timezone.utc)
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 20.0},
+        zone_humidities={},
+        valve_open={"living": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=9500.0,
+        flow_in_temp=34.0,
+        flow_out_temp=29.0,
+        outdoor_temp=2.0,
+    )
+    n_steps = 12
+    t_out_h = [2.0] * n_steps
+    q_sol_h = [[0.0] for _ in range(n_steps)]
+    q_int_h = [[100.0] for _ in range(n_steps)]
+    hours = [5.0 + 0.5 * k for k in range(n_steps)]
+    pv = [0.0] * n_steps
+
+    # 1) Day-1 default parity for gshp_fixed (0.55 without cycle_trim/offset, 0.45 with cycle_trim)
+    ctx_default = build_heating_context(
+        cfg, obs, tel, t_out_h, q_sol_h, q_int_h, 0.0, hours, pv,
+        True, {"living": True}, {"living": 0.0}, t0.timestamp(),
+    )
+    assert abs(ctx_default.eff_duty_mean - 0.55) < 1e-4
+    bounds_default = build_comfort_bounds(ctx_default)
+
+    # 2) Learned low duty -> longer sync_ramp_h; learned high duty -> shorter sync_ramp_h
+    low_learner = DutyCycleLearner("gshp_fixed")
+    low_learner.bin_means[2] = 0.25
+    low_learner.bin_hours[2] = 48.0
+    ctx_low = build_heating_context(
+        cfg, obs, tel, t_out_h, q_sol_h, q_int_h, 0.0, hours, pv,
+        True, {"living": True}, {"living": 0.0}, t0.timestamp(),
+        duty_learner=low_learner,
+    )
+    bounds_low = build_comfort_bounds(ctx_low)
+
+    high_learner = DutyCycleLearner("gshp_fixed")
+    high_learner.bin_means[2] = 0.90
+    high_learner.bin_hours[2] = 48.0
+    ctx_high = build_heating_context(
+        cfg, obs, tel, t_out_h, q_sol_h, q_int_h, 0.0, hours, pv,
+        True, {"living": True}, {"living": 0.0}, t0.timestamp(),
+        duty_learner=high_learner,
+    )
+    bounds_high = build_comfort_bounds(ctx_high)
+
+    assert bounds_low.sync_ramp_h > bounds_default.sync_ramp_h > bounds_high.sync_ramp_h
+
+    # 3) Rollout power capping: k >= 1 capped at sustained_cap_w = eff_duty * nom_hp_w;
+    #    k == 0 when is_heating_now allowed up to min(nom_hp_w, max(sustained_cap_w, active_actual_w)).
+    cold_slab = [18.0]  # large deficit to push raw power up
+    q_k0 = compute_step_ufh_power(ctx_low, [True], cold_slab, k=0)
+    q_k1 = compute_step_ufh_power(ctx_low, [True], cold_slab, k=1)
+    sustained_cap_low = ctx_low.eff_duty_h[1] * cfg.tuning.nominal_hp_power_w
+    assert q_k1[0] <= sustained_cap_low + 1e-3
+    assert q_k0[0] > sustained_cap_low
+    assert q_k0[0] >= 0.40 * ctx_low.active_actual_w - 1e-3
+
 
 
 
