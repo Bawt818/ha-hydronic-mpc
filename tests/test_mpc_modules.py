@@ -1966,5 +1966,104 @@ def test_ashp_defrost_holds_open_valves_in_optimizer():
     assert dec.zone_reasons["living"] == "defrost_flow_hold"
 
 
+def test_ashp_cop_shifting_and_inverter_hydraulic_relaxation():
+    from datetime import timedelta
+    from engine.mpc.bounds import build_comfort_bounds, build_heating_context
+    from engine.mpc.rollout import _score_candidate_terminal, compute_step_ufh_power
+
+    z_small = ZoneConfig(
+        id="bath",
+        name="Bath",
+        temp_entity="sensor.t_bath",
+        valve_entities=["switch.v_bath"],
+        hydraulic_weight=1.0,  # below min_active_flow_weight=2.5
+        target_heat_c=21.0,
+        c_air_mj_k=1.5,
+        c_slab_mj_k=8.0,
+        g_sa_wk=150.0,
+        u_out_wk=50.0,
+    )
+    z_big = ZoneConfig(
+        id="living",
+        name="Living",
+        temp_entity="sensor.t_liv",
+        valve_entities=["switch.v_liv"],
+        hydraulic_weight=6.0,
+        target_heat_c=21.0,
+        c_air_mj_k=2.0,
+        c_slab_mj_k=12.0,
+        g_sa_wk=260.0,
+        u_out_wk=80.0,
+    )
+    t0 = datetime(2026, 2, 10, 8, 0, tzinfo=timezone.utc)
+    # Cold morning (-2C) rising to warm afternoon (+11C)
+    t_out_h = [-2.0] * 4 + [3.0] * 4 + [11.0] * 8
+    hours = [(t0 + timedelta(minutes=30 * k)).hour + (t0 + timedelta(minutes=30 * k)).minute / 60.0 for k in range(16)]
+    q_sol_h = [[0.0, 0.0] for _ in range(16)]
+    q_int_h = [[0.0, 0.0] for _ in range(16)]
+    pv = [0.0] * 16
+
+    # 1) ASHP has COP variation & afternoon preheat ceiling bump; GSHP has flat COP
+    cfg_ashp = SystemConfig(
+        latitude=52.23,
+        longitude=21.01,
+        zones=[z_small, z_big],
+        tuning=TuningConfig(heat_source_type="ashp_inverter", nominal_hp_power_w=10000.0, min_hp_power_w=2500.0),
+    )
+    cfg_gshp = SystemConfig(
+        latitude=52.23,
+        longitude=21.01,
+        zones=[z_small, z_big],
+        tuning=TuningConfig(heat_source_type="gshp_fixed", nominal_hp_power_w=10000.0),
+    )
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"bath": 21.0, "living": 21.0},
+        zone_humidities={"bath": 45.0, "living": 45.0},
+        valve_open={"bath": True, "living": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=4000.0,
+        flow_in_temp=33.0,
+        flow_out_temp=29.0,
+        outdoor_temp=-2.0,
+    )
+    obs_a = CoupledThermalObserver(cfg_ashp, {"bath": 21.0, "living": 21.0})
+    obs_g = CoupledThermalObserver(cfg_gshp, {"bath": 21.0, "living": 21.0})
+
+    ctx_ashp = build_heating_context(
+        cfg_ashp, obs_a, tel, t_out_h, q_sol_h, q_int_h, 0.0, hours, pv,
+        False, {"bath": True, "living": False}, {"bath": 0.0, "living": 0.0}, t0.timestamp(),
+    )
+    ctx_gshp = build_heating_context(
+        cfg_gshp, obs_g, tel, t_out_h, q_sol_h, q_int_h, 0.0, hours, pv,
+        False, {"bath": True, "living": False}, {"bath": 0.0, "living": 0.0}, t0.timestamp(),
+    )
+    assert ctx_ashp.has_cop_variation is True
+    assert ctx_gshp.has_cop_variation is False
+    assert ctx_ashp.cop_h[12] > ctx_ashp.cop_h[0] * 1.25
+
+    bounds_ashp = build_comfort_bounds(ctx_ashp)
+    bounds_gshp = build_comfort_bounds(ctx_gshp)
+    assert bounds_ashp.high_h[12][1] > bounds_gshp.high_h[12][1]
+
+    # 2) Power-aware hydraulic relaxation:
+    #    When AOZ + open zones demand >= min_hp_power_w (2500W), solo small zone (bath) gets no min_flow_penalty.
+    #    When demand is well below min_hp_power_w (e.g. mild +10C), penalty re-engages.
+    ctx_warm = build_heating_context(
+        cfg_ashp, obs_a, tel, [10.0] * 16, q_sol_h, q_int_h, 0.0, hours, pv,
+        False, {"bath": True, "living": False}, {"bath": 0.0, "living": 0.0}, t0.timestamp(),
+    )
+    bounds_warm = build_comfort_bounds(ctx_warm)
+    c_cold = _score_candidate_terminal(ctx_ashp, bounds_ashp, [True, False], [21.0, 21.0], True)
+    c_warm = _score_candidate_terminal(ctx_warm, bounds_warm, [True, False], [21.0, 21.0], True)
+    # Cold case has higher demand (>= min_hp_power_w) -> lower hydraulic penalty than mild low-load case
+    assert c_cold < c_warm
+
+    # 3) Modulating active floor is capped at 0.25 * min(active_actual_w, min_hp_power_w)
+    q_mod = compute_step_ufh_power(ctx_ashp, [True, False], [22.0, 22.0], k=0)
+    assert q_mod[0] > 0.0
+
+
 
 

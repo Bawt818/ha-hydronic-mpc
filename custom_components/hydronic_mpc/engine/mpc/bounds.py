@@ -6,7 +6,13 @@ import math
 
 from ..comfort import OperativeTempCoeffs, clamp, prepare_operative_temp_coeffs, zone_window_u_pair
 from ..duty_cycle import DutyCycleLearner
-from ..heat_source import is_defrost_active, is_dhw_active, is_heating_active
+from ..heat_source import (
+    estimate_cop,
+    estimate_live_heat_output_w,
+    is_defrost_active,
+    is_dhw_active,
+    is_heating_active,
+)
 from ..models import SystemConfig, TelemetrySnapshot
 from ..observer import CoupledThermalObserver
 from ..schedule import ZoneScheduleStep
@@ -94,6 +100,11 @@ class HeatingContext:
     eff_duty_h: tuple[float, ...] = ()
     eff_duty_mean: float = 0.55
     is_defrost_now: bool = False
+    cop_h: tuple[float, ...] = ()
+    cop_ref: float = 1.0
+    has_cop_variation: bool = False
+    is_modulating: bool = False
+    min_hp_power_w: float = 0.0
 
     def zone_t_op(
         self, i: int, ta_i: float, ts_i: float, t_win: float, t_wall: float
@@ -309,11 +320,40 @@ def build_heating_context(
         )
         for k in range(n_steps)
     )
+    live_heat_w, _ = estimate_live_heat_output_w(
+        profile,
+        hp_heat_output_w=telemetry.hp_heat_output_w,
+        flow_in_temp=telemetry.flow_in_temp,
+        flow_out_temp=telemetry.flow_out_temp,
+        hp_flow_rate_l_min=telemetry.hp_flow_rate_l_min,
+        hp_elec_power_w=telemetry.hp_elec_power_w,
+        hp_modulation_pct=telemetry.hp_modulation_pct,
+        outdoor_temp=telemetry.outdoor_temp,
+        brine_in_temp=telemetry.brine_in_temp,
+        nominal_hp_power_w=tuning.nominal_hp_power_w,
+    )
     active_actual_w = (
-        float(telemetry.hp_heat_output_w)
-        if (telemetry.hp_heat_output_w and telemetry.hp_heat_output_w > 500.0)
+        float(live_heat_w)
+        if (live_heat_w is not None and live_heat_w > 100.0)
         else tuning.nominal_hp_power_w
     )
+    cop_h = tuple(
+        estimate_cop(
+            profile,
+            t_out_h[k],
+            clamp(24.0 + 0.55 * max(0.0, 20.0 - t_out_h[k]), 28.0, 45.0),
+            telemetry.brine_in_temp,
+        )
+        for k in range(n_steps)
+    )
+    cop_ref = sum(cop_h) / max(1, len(cop_h)) if cop_h else 1.0
+    has_cop_variation = (
+        profile.is_air_source
+        and bool(cop_h)
+        and (max(cop_h) / max(0.1, min(cop_h))) >= 1.05
+    )
+    is_modulating = profile.is_modulating
+    min_hp_power_w = tuning.effective_min_hp_power_w(profile)
     learner = duty_learner if duty_learner is not None else DutyCycleLearner(profile.source_type)
     cycle_trim_or_offset = (not profile.is_modulating) and (
         tuning.cycle_trim_enabled or telemetry.hp_offset_k is not None
@@ -400,6 +440,11 @@ def build_heating_context(
         eff_duty_h=eff_duty_h,
         eff_duty_mean=eff_duty_mean,
         is_defrost_now=is_defrost_now,
+        cop_h=cop_h,
+        cop_ref=cop_ref,
+        has_cop_variation=has_cop_variation,
+        is_modulating=is_modulating,
+        min_hp_power_w=min_hp_power_w,
     )
 
 
@@ -774,6 +819,22 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
                             if relaxed_hi > high_h[k][i]:
                                 high_h[k][i] = relaxed_hi
                     eco_co_open_i[i] = True
+
+    if ctx.has_cop_variation and ctx.cop_ref > 0.0:
+        for k in range(n_steps):
+            cop_ratio = ctx.cop_h[k] / ctx.cop_ref
+            if cop_ratio > 1.08:
+                for i, z in enumerate(config.zones):
+                    if not ctx.eligible[i]:
+                        continue
+                    if ctx.schedule_enabled and is_eco_hold_h[k][i]:
+                        continue
+                    cop_bump = min(0.45, tuning.hard_overheat_c, 1.5 * (cop_ratio - 1.08))
+                    if cop_bump > 0.0:
+                        cap_hi = comfort_h[k][i] + max(tuning.hard_overheat_c, 0.45)
+                        high_h[k][i] = min(
+                            cap_hi, max(high_h[k][i], comfort_h[k][i] + cop_bump)
+                        )
 
     return ComfortBounds(
         pv_cov_h=pv_cov_h,
