@@ -4258,5 +4258,58 @@ def test_ashp_inverter_telemetry_units_and_profile_schemas():
     asyncio.run(_run())
 
 
+def test_coordinator_preserves_cycle_timers_across_defrost():
+    states_map = {
+        "binary_sensor.comp": ("on", {}),
+        "sensor.hp_status": ("heating", {}),
+        "binary_sensor.defrost": ("off", {}),
+        "sensor.t_out": ("1.0", {}),
+        "sensor.t_liv": ("20.5", {}),
+        "switch.liv_1": ("on", {}),
+    }
+
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        hass = HomeAssistant(states_map)
+        entry = ConfigEntry(
+            "entry_defrost",
+            {
+                "hub_name": "Test",
+                "heat_source_type": "ashp_inverter",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "hp_defrost_entity": "binary_sensor.defrost",
+                "outdoor_temp_entity": "sensor.t_out",
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.t_liv",
+                        "valve_entities": ["switch.liv_1"],
+                        "hydraulic_weight": 3.0,
+                    }
+                ],
+                "tuning": {"heat_source_type": "ashp_inverter"},
+            },
+        )
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        t0 = 1_700_000_000.0
+        h_age_0, c_age_0, _, _ = coord._update_hp_cycle_state(t0, True, "heating", hp_defrost_on=False)
+        assert h_age_0 == 0.0 and c_age_0 == 0.0
+
+        # 20 min later: defrost starts -> cycle timers preserved, not reset
+        h_age_1, c_age_1, _, _ = coord._update_hp_cycle_state(t0 + 1200.0, True, "defrost", hp_defrost_on=True)
+        assert abs(h_age_1 - 1200.0) < 1e-4
+        assert abs(c_age_1 - 1200.0) < 1e-4
+
+        # 5 min later: heating resumes -> cycle age continues from t0 (1500s)
+        h_age_2, c_age_2, _, _ = coord._update_hp_cycle_state(t0 + 1500.0, True, "heating", hp_defrost_on=False)
+        assert abs(h_age_2 - 1500.0) < 1e-4
+        assert abs(c_age_2 - 1500.0) < 1e-4
+
+    asyncio.run(_run())
+
+
 
 

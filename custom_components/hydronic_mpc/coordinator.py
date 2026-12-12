@@ -632,11 +632,15 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         has_active_entity: bool = True,
         has_status_entity: bool = True,
         cooling_active: bool = False,
+        hp_defrost_on: bool = False,
         flow_in_temp: float | None = None,
         flow_out_temp: float | None = None,
     ) -> tuple[float | None, float | None, float | None, float]:
         """Track heating/compressor cycle ages, post-DHW window, and rolling fatigue."""
         profile = self.system_config.tuning.heat_source_profile
+        defrost_now = is_defrost_active(
+            profile, defrost_on=hp_defrost_on, hp_status=hp_status
+        )
         is_heating_now = is_heating_active(
             profile,
             active_on=comp_on,
@@ -644,6 +648,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             has_active_entity=has_active_entity,
             has_status_entity=has_status_entity,
             cooling_active=cooling_active,
+            defrost_active=defrost_now,
             flow_in_temp=flow_in_temp,
             flow_out_temp=flow_out_temp,
         )
@@ -651,6 +656,13 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             if self._heating_started_ts is None:
                 self._heating_started_ts = now_ts
             heating_cycle_age_s: float | None = max(0.0, now_ts - self._heating_started_ts)
+        elif defrost_now:
+            # Preserve heating cycle timer across brief ASHP defrost interruptions
+            heating_cycle_age_s = (
+                max(0.0, now_ts - self._heating_started_ts)
+                if self._heating_started_ts is not None
+                else None
+            )
         else:
             self._heating_started_ts = None
             heating_cycle_age_s = None
@@ -690,6 +702,12 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 max(self._cycle_fatigue_min + dt_min, compressor_cycle_age_s / 60.0),
             )
             self._was_comp_on = True
+        elif defrost_now:
+            compressor_cycle_age_s = (
+                max(0.0, now_ts - self._comp_started_ts)
+                if self._comp_started_ts is not None
+                else None
+            )
         else:
             if self._was_comp_on or (
                 self._cycle_trim_active and self._comp_stopped_ts is None
@@ -809,6 +827,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             has_active_entity=has_active_ent,
             has_status_entity=has_status_ent,
             cooling_active=cooling_active,
+            hp_defrost_on=hp_defrost_on,
             flow_in_temp=flow_in_c,
             flow_out_temp=flow_out_c,
         )

@@ -1075,3 +1075,46 @@ def test_post_compressor_cooldown_and_deadband_and_bounds():
     assert U_OUT_SCALE_MIN < 1.0 < U_OUT_SCALE_MAX
     assert SOLAR_MULT_MIN < 1.0 < SOLAR_MULT_MAX
 
+
+def test_observer_defrost_zero_heat_and_pauses_adaptation():
+    cfg = _two_zone_cfg()
+    cfg.tuning = TuningConfig(heat_source_type="ashp_inverter", nominal_hp_power_w=10000.0)
+    obs = CoupledThermalObserver(cfg, {"living": 21.0, "bedroom": 20.0})
+    t0 = datetime(2026, 1, 15, 10, 0, tzinfo=timezone.utc)
+
+    # Active defrost (hp_defrost_on=True, even if compressor_on=True & hp_status="heating")
+    tel_defrost = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.0, "bedroom": 20.5},
+        zone_humidities={"living": 50.0, "bedroom": 50.0},
+        valve_open={"living": True, "bedroom": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=8000.0,
+        flow_in_temp=34.0,
+        flow_out_temp=30.0,
+        outdoor_temp=1.0,
+        hp_defrost_on=True,
+    )
+    obs_no_defrost = CoupledThermalObserver(cfg, {"living": 21.0, "bedroom": 20.5})
+    tel_heating = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.0, "bedroom": 20.5},
+        zone_humidities={"living": 50.0, "bedroom": 50.0},
+        valve_open={"living": True, "bedroom": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=8000.0,
+        flow_in_temp=34.0,
+        flow_out_temp=30.0,
+        outdoor_temp=1.0,
+        hp_defrost_on=False,
+    )
+    obs.predict_and_update(300.0, tel_defrost, {"living": 0.0, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0})
+    obs_no_defrost.predict_and_update(300.0, tel_heating, {"living": 0.0, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0})
+
+    # Defrost injects 0 W into slab (cooler slab than active heating) and pauses adaptation
+    assert obs.t_slab[0] < obs_no_defrost.t_slab[0]
+    assert obs.u_out_adapt_status["living"] == "compressor_active"
+    assert obs.solar_adapt_status["living"] == "compressor_active"
+

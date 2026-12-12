@@ -6,7 +6,7 @@ import math
 
 from ..comfort import OperativeTempCoeffs, clamp, prepare_operative_temp_coeffs, zone_window_u_pair
 from ..duty_cycle import DutyCycleLearner
-from ..heat_source import is_dhw_active, is_heating_active
+from ..heat_source import is_defrost_active, is_dhw_active, is_heating_active
 from ..models import SystemConfig, TelemetrySnapshot
 from ..observer import CoupledThermalObserver
 from ..schedule import ZoneScheduleStep
@@ -93,6 +93,7 @@ class HeatingContext:
     mid_cycle_closed_ts: dict[str, float] = field(default_factory=dict)
     eff_duty_h: tuple[float, ...] = ()
     eff_duty_mean: float = 0.55
+    is_defrost_now: bool = False
 
     def zone_t_op(
         self, i: int, ta_i: float, ts_i: float, t_win: float, t_wall: float
@@ -212,6 +213,11 @@ def build_heating_context(
         and mean_ghi < tuning.low_solar_thresh_wm2
     )
     profile = tuning.heat_source_profile
+    is_defrost_now = is_defrost_active(
+        profile,
+        defrost_on=telemetry.hp_defrost_on,
+        hp_status=telemetry.hp_status,
+    )
     is_heating_now = is_heating_active(
         profile,
         active_on=telemetry.compressor_on,
@@ -219,6 +225,7 @@ def build_heating_context(
         has_active_entity=telemetry.has_active_entity,
         has_status_entity=telemetry.has_status_entity,
         cooling_active=telemetry.cooling_active,
+        defrost_active=is_defrost_now,
         flow_in_temp=telemetry.flow_in_temp,
         flow_out_temp=telemetry.flow_out_temp,
     )
@@ -392,6 +399,7 @@ def build_heating_context(
         mid_cycle_closed_ts=dict(mid_cycle_closed_ts) if mid_cycle_closed_ts else {},
         eff_duty_h=eff_duty_h,
         eff_duty_mean=eff_duty_mean,
+        is_defrost_now=is_defrost_now,
     )
 
 

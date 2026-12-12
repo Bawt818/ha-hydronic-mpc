@@ -307,6 +307,53 @@ class HydronicMPCOptimizer:
         )
         bounds = build_comfort_bounds(ctx)
 
+        if ctx.is_defrost_now:
+            pad_prios_0 = [bounds.high_h[0][i] - ctx.cur_ops[i] for i in range(len(config.zones))]
+            defrost_vec = [bool(ctx.cur_vec[i] and ctx.eligible[i]) for i in range(len(config.zones))]
+            if ctx.eff_ctrl_safe_w > 1e-6:
+                defrost_vec = _pad_to_safe_flow(
+                    defrost_vec, config, ctx.eligible, ctx.eff_ctrl_safe_w, pad_prios_0
+                )
+            final_valves = apply_unhealthy_fallback(ctx, defrost_vec)
+            coast_peaks, _ = run_coast_rollout(ctx, bounds)
+            coast_map = {z.id: coast_peaks[i] for i, z in enumerate(config.zones)}
+            zone_reasons = {
+                z.id: (
+                    "defrost_flow_hold"
+                    if final_valves[z.id]
+                    else ("hvac_off" if not ctx.eligible[i] else "at_target")
+                )
+                for i, z in enumerate(config.zones)
+            }
+            open_w = sum(z.hydraulic_weight for z in config.zones if final_valves[z.id])
+            total_w = ctx.ao_w + sum(z.hydraulic_weight for z in config.zones) + ctx.total_unctrl_w
+            pv_surplus_now_w = pv_surplus_h[0] if pv_surplus_h else 0.0
+            pv_peak_w = max(pv_surplus_h) if pv_surplus_h else 0.0
+            return ControlDecision(
+                season_mode="heating",
+                recommended_valves=final_valves,
+                dew_point_locked={z.id: False for z in config.zones},
+                predicted_6h_peak_c=coast_map,
+                active_flow_fraction=(ctx.ao_w + open_w + ctx.open_unctrl_w) / max(0.1, total_w),
+                recommended_hp_offset_k=None,
+                reason="defrost_hold",
+                solve_time_ms=(time.perf_counter() - t_start) * 1000.0,
+                schedule_phase=classify_schedule_phase(ctx, bounds, final_valves),
+                pv_surplus_w=round(pv_surplus_now_w, 1),
+                pv_forecast_peak_w=round(pv_peak_w, 1),
+                effective_lower_target_c={z.id: round(bounds.low_h[0][i], 2) for i, z in enumerate(config.zones)},
+                effective_upper_target_c={z.id: round(bounds.high_h[0][i], 2) for i, z in enumerate(config.zones)},
+                required_water_temp_c=prev_required_water_temp_c,
+                raw_required_water_temp_c=None,
+                hp_control_reason="defrost_active",
+                coast_6h_peak_c=coast_map,
+                zone_reasons=zone_reasons,
+                thermal_demand=any(final_valves.values()) or (ctx.open_unctrl_w > 1e-6),
+                min_safe_flow_active=bool(ctx.eff_ctrl_safe_w > 1e-6 and any(final_valves.values())),
+                open_controlled_weight=round(open_w, 3),
+                open_uncontrolled_weight=round(ctx.open_unctrl_w, 3),
+            )
+
         pad_prios_0 = [bounds.high_h[0][i] - ctx.cur_ops[i] for i in range(len(config.zones))]
         cands = self._candidate_vectors(
             config,

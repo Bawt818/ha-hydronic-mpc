@@ -12,7 +12,11 @@ from .comfort import (
     operative_temperature,
     zone_window_u_pair,
 )
-from .heat_source import is_heating_active
+from .heat_source import (
+    estimate_live_heat_output_w,
+    is_defrost_active,
+    is_heating_active,
+)
 from .linalg import eye, mat_add, mat_inv, mat_mul, mat_sub, transpose, zeros
 from .models import SystemConfig, TelemetrySnapshot, ZoneEstimate
 from .solar import clear_sky_irradiance, cloud_transmittance, solar_position
@@ -233,26 +237,42 @@ class CoupledThermalObserver:
         now_ts = telemetry.timestamp_utc.timestamp()
         valves = [bool(telemetry.valve_open.get(z.id, False)) for z in self.config.zones]
 
-        # Strictly zero UFH heat during DHW or idle!
+        # Strictly zero UFH heat during DHW, defrost, or idle!
+        profile = self.config.tuning.heat_source_profile
+        defrost_now = is_defrost_active(
+            profile,
+            defrost_on=telemetry.hp_defrost_on,
+            hp_status=telemetry.hp_status,
+        )
         is_heating = is_heating_active(
-            self.config.tuning.heat_source_profile,
+            profile,
             active_on=telemetry.compressor_on,
             hp_status=telemetry.hp_status,
             has_active_entity=telemetry.has_active_entity,
             has_status_entity=telemetry.has_status_entity,
             cooling_active=telemetry.cooling_active,
+            defrost_active=defrost_now,
             flow_in_temp=telemetry.flow_in_temp,
             flow_out_temp=telemetry.flow_out_temp,
         )
         if is_heating:
-            if (
-                telemetry.hp_heat_output_w is not None
-                and math.isfinite(telemetry.hp_heat_output_w)
-                and telemetry.hp_heat_output_w > 500.0
-            ):
-                hp_heat_w = float(telemetry.hp_heat_output_w)
+            live_w, _ = estimate_live_heat_output_w(
+                profile,
+                hp_heat_output_w=telemetry.hp_heat_output_w,
+                flow_in_temp=telemetry.flow_in_temp,
+                flow_out_temp=telemetry.flow_out_temp,
+                hp_flow_rate_l_min=telemetry.hp_flow_rate_l_min,
+                hp_elec_power_w=telemetry.hp_elec_power_w,
+                hp_modulation_pct=telemetry.hp_modulation_pct,
+                outdoor_temp=telemetry.outdoor_temp,
+                brine_in_temp=telemetry.brine_in_temp,
+                nominal_hp_power_w=self.config.tuning.nominal_hp_power_w,
+            )
+            if live_w is not None and math.isfinite(live_w) and live_w > 100.0:
+                hp_heat_w = float(live_w)
             else:
-                hp_heat_w = self.config.tuning.nominal_hp_power_w
+                mult = profile.binary_modulation_prior if profile.is_modulating else 1.0
+                hp_heat_w = self.config.tuning.nominal_hp_power_w * mult
         else:
             hp_heat_w = 0.0
 
@@ -364,7 +384,7 @@ class CoupledThermalObserver:
                 self._last_q_int_burst_ts[z.id] = now_ts
             self._last_q_int[z.id] = q_int_list[i]
 
-        source_active = telemetry.compressor_on or is_heating
+        source_active = telemetry.compressor_on or is_heating or defrost_now
         comp_stable = source_active == self._last_comp_on
         self._last_comp_on = source_active
         if source_active:

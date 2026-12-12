@@ -1916,5 +1916,55 @@ def test_learned_duty_cycle_in_bounds_and_rollout_power():
     assert q_k0[0] >= 0.40 * ctx_low.active_actual_w - 1e-3
 
 
+def test_ashp_defrost_holds_open_valves_in_optimizer():
+    from datetime import timedelta
+    from engine.optimizer import HydronicMPCOptimizer
+    from engine.models import ForecastStep
+
+    z = ZoneConfig(
+        id="living",
+        name="Living",
+        temp_entity="sensor.t_liv",
+        valve_entities=["switch.v_liv"],
+        hydraulic_weight=4.0,
+        target_heat_c=21.0,
+        c_air_mj_k=2.0,
+        c_slab_mj_k=10.0,
+        g_sa_wk=220.0,
+        u_out_wk=60.0,
+    )
+    cfg = SystemConfig(
+        latitude=52.23,
+        longitude=21.01,
+        zones=[z],
+        tuning=TuningConfig(heat_source_type="ashp_inverter", nominal_hp_power_w=10000.0),
+    )
+    obs = CoupledThermalObserver(cfg, {"living": 23.0})  # well above target, would normally close
+    t0 = datetime(2026, 1, 15, 12, 0, tzinfo=timezone.utc)
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 23.0},
+        zone_humidities={"living": 45.0},
+        valve_open={"living": True},
+        compressor_on=True,
+        hp_status="defrost",
+        hp_heat_output_w=0.0,
+        flow_in_temp=28.0,
+        flow_out_temp=27.0,
+        outdoor_temp=1.0,
+        hp_defrost_on=True,
+    )
+    fc = [
+        ForecastStep(timestamp_utc=t0 + timedelta(minutes=30 * k), outdoor_temp=1.0, cloud_coverage_pct=80.0)
+        for k in range(16)
+    ]
+    dec = HydronicMPCOptimizer().decide(
+        cfg, obs, tel, fc, {"living": True}, {"living": 0.0}, t0.timestamp(), q_int_now={"living": 0.0}
+    )
+    assert dec.reason == "defrost_hold"
+    assert dec.recommended_valves["living"] is True
+    assert dec.zone_reasons["living"] == "defrost_flow_hold"
+
+
 
 
