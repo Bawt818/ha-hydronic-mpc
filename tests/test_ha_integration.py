@@ -4134,4 +4134,96 @@ def test_calibration_flow_delta_heating_detection():
     asyncio.run(_run())
 
 
+def test_duty_cycle_coordinator_persistence_reset_and_sensor():
+    """Coordinator learns duty cycle during demand, persists it, resets on source change or service, and updates hub sensor."""
+    states_map = {
+        "binary_sensor.comp": ("on", {}),
+        "sensor.hp_status": ("heating", {}),
+        "sensor.hp_heat": ("8000", {"unit_of_measurement": "W"}),
+        "sensor.t_out": ("2.0", {}),
+        "sensor.t_liv": ("20.5", {}),
+        "switch.liv_1": ("on", {}),
+    }
+
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        init_mod = importlib.import_module("custom_components.hydronic_mpc")
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        sensor_mod = importlib.import_module("custom_components.hydronic_mpc.sensor")
+
+        reg_handlers = {}
+        hass = HomeAssistant(states_map)
+        hass.data = {}
+        hass.services.async_register = lambda domain, service, handler, **_kw: reg_handlers.__setitem__(
+            (domain, service), handler
+        )
+        hass.services.async_remove = lambda domain, service: reg_handlers.pop((domain, service), None)
+
+        base_data = {
+            "hub_name": "Hydronic Coupled MPC",
+            "heat_source_type": "ashp_inverter",
+            "nominal_hp_power_w": 10000.0,
+            "compressor_entity": "binary_sensor.comp",
+            "hp_status_entity": "sensor.hp_status",
+            "hp_heat_output_entity": "sensor.hp_heat",
+            "outdoor_temp_entity": "sensor.t_out",
+            "zones": [
+                {
+                    "id": "living",
+                    "name": "Living",
+                    "temp_entity": "sensor.t_liv",
+                    "valve_entities": ["switch.liv_1"],
+                    "hydraulic_weight": 9.0,
+                    "target_heat_c": 22.0,
+                }
+            ],
+        }
+        entry = ConfigEntry("entry_duty", dict(base_data))
+        coord1 = coord_mod.HydronicMPCCoordinator(hass, entry)
+        d1 = await coord1._async_update_data()
+        coord1.data = d1
+        assert coord1.duty_learner.total_hours > 0.0
+        assert d1.duty_cycle_summary["observation_tier"] == "heat_output"
+
+        ent = sensor_mod.HubDiagnosticSensor(coord1, entry, "effective_heating_duty")
+        assert ent.native_value == d1.duty_cycle_summary["effective_duty_pct"]
+        attrs = ent.extra_state_attributes
+        assert attrs["observation_tier"] == "heat_output"
+        assert attrs["source_type"] == "ashp_inverter"
+        assert "2C" in attrs["bins"]
+
+        # Persist and reload with same heat_source_type -> preserved
+        await coord1.async_save_storage()
+        coord2 = coord_mod.HydronicMPCCoordinator(hass, entry)
+        await coord2.async_load_storage()
+        assert abs(coord2.duty_learner.total_hours - coord1.duty_learner.total_hours) < 1e-4
+
+        # Reload with different heat_source_type -> auto-reset
+        entry_changed = ConfigEntry("entry_duty", {**base_data, "heat_source_type": "gshp_fixed"})
+        coord3 = coord_mod.HydronicMPCCoordinator(hass, entry_changed)
+        await coord3.async_load_storage()
+        assert coord3.duty_learner.source_type == "gshp_fixed"
+        assert coord3.duty_learner.total_hours == 0.0
+
+        # Service reset_online_adaptation respects reset_duty_cycle flag
+        entry.runtime_data = coord1
+        hass.config_entries = types.SimpleNamespace(async_entries=lambda _d: [entry])
+        async def _noop_refresh():
+            return None
+        coord1.async_request_refresh = _noop_refresh
+        init_mod._async_register_services(hass)
+        handler = reg_handlers[("hydronic_mpc", "reset_online_adaptation")]
+
+        resp_keep = await handler(types.SimpleNamespace(data={"reset_duty_cycle": False}))
+        assert resp_keep["duty_cycle_reset"] is False
+        assert coord1.duty_learner.total_hours > 0.0
+
+        resp_reset = await handler(types.SimpleNamespace(data={"reset_duty_cycle": True}))
+        assert resp_reset["duty_cycle_reset"] is True
+        assert coord1.duty_learner.total_hours == 0.0
+
+    asyncio.run(_run())
+
+
+
 

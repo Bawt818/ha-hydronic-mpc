@@ -30,6 +30,7 @@ Hydronic Coupled MPC creates **one central Hub device** and **one Device per con
 | `sensor` | **Heat Pump Curve Writes Last 24h** | count | Number of curve offset writes performed in the rolling 24-hour budget window. |
 | `sensor` | **Weather Forecast Status** | string | `weather_entity`, `forecast_type`, `forecast_steps`, `forecast_cached`, `forecast_age_min`, `current_condition`, `current_cloud_pct`, `cloud_source`, `current_ghi_wm2`, `outdoor_temp_c`, `outdoor_temp_valid`, `last_error`. |
 | `sensor` | **Schedule & PV Status** | string | Current `schedule_phase` (`comfort`, `eco`, `ramp`, `pv_precharge`, `mixed`, `disabled`, etc.), `zone_schedule_sources`, `zone_next_schedule_change`, `pv_power_w`, `grid_export_w`, `pv_surplus_w`, `pv_forecast_peak_w`. |
+| `sensor` | **Effective Heating Duty** | `%` | Learned effective sustained heating delivery fraction at current outdoor temperature (shrunk toward `HeatSourceProfile` priors until demand-window hours accumulate). Attributes: `observation_tier`, `total_demand_hours`, `dt_ref_k`, `source_type`, `bins` (per-bin `duty_pct` and `hours`). |
 
 ---
 

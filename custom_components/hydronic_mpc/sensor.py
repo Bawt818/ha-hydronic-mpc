@@ -313,6 +313,21 @@ def _hub_schedule_pv_attrs(
     }
 
 
+def _hub_effective_duty_attrs(
+    _coordinator: HydronicMPCCoordinator, data: CoordinatorData
+) -> dict[str, Any]:
+    summary = data.duty_cycle_summary
+    if not summary:
+        return {}
+    return {
+        "observation_tier": summary.get("observation_tier"),
+        "total_demand_hours": summary.get("total_demand_hours"),
+        "dt_ref_k": summary.get("dt_ref_k"),
+        "source_type": summary.get("source_type"),
+        "bins": summary.get("bins"),
+    }
+
+
 ZONE_SENSOR_SPECS: dict[str, _ZoneSensorSpec] = {
     spec.key: spec
     for spec in (
@@ -443,6 +458,15 @@ HUB_SENSOR_SPECS: dict[str, _HubSensorSpec] = {
             state_class=None,
             entity_category=EntityCategory.DIAGNOSTIC,
             attrs_fn=_hub_schedule_pv_attrs,
+        ),
+        _HubSensorSpec(
+            key="effective_heating_duty",
+            name="Effective Heating Duty",
+            value_fn=lambda _c, d: d.duty_cycle_summary.get("effective_duty_pct"),
+            unit=PERCENTAGE,
+            suggested_display_precision=1,
+            entity_category=EntityCategory.DIAGNOSTIC,
+            attrs_fn=_hub_effective_duty_attrs,
         ),
     )
 }

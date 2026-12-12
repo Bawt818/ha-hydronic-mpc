@@ -70,6 +70,7 @@ def _build_reset_adaptation_schema() -> Any:
             vol.Optional("zone_ids"): zone_ids_validator,
             vol.Optional("reset_u_out_scale", default=True): bool,
             vol.Optional("reset_solar_mult", default=True): bool,
+            vol.Optional("reset_duty_cycle", default=True): bool,
         }
     )
 
@@ -162,6 +163,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
 
         reset_u_out = bool(data.get("reset_u_out_scale", True))
         reset_solar = bool(data.get("reset_solar_mult", True))
+        reset_duty = bool(data.get("reset_duty_cycle", True))
         try:
             summary = coordinator.observer.reset_online_adaptation(
                 reset_u_out=reset_u_out,
@@ -171,6 +173,11 @@ def _async_register_services(hass: HomeAssistant) -> None:
         except ValueError as err:
             raise HomeAssistantError(str(err)) from err
 
+        if reset_duty and hasattr(coordinator, "duty_learner"):
+            coordinator.duty_learner.reset(
+                coordinator.system_config.tuning.heat_source_profile.source_type
+            )
+
         await coordinator.async_save_storage()
         if hasattr(coordinator, "async_request_refresh"):
             await coordinator.async_request_refresh()
@@ -178,6 +185,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
             "entry_id": entry.entry_id,
             "reset_u_out_scale": reset_u_out,
             "reset_solar_mult": reset_solar,
+            "duty_cycle_reset": reset_duty,
             **summary,
         }
 

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import logging
 from typing import Any, Callable
@@ -56,6 +56,7 @@ from .const import (
     STORAGE_VERSION,
     UPDATE_INTERVAL_MINUTES,
 )
+from .engine.duty_cycle import DutyCycleLearner
 from .engine.gain_persistence import GainPersistenceProfile
 from .engine.heat_source import is_dhw_active, is_heating_active
 from .engine.models import (
@@ -101,6 +102,7 @@ class CoordinatorData:
     timestamp_utc: datetime
     hp_writes_today: int
     weather: WeatherDiagnostics
+    duty_cycle_summary: dict[str, Any] = field(default_factory=dict)
 
 
 class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
@@ -119,6 +121,10 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
 
         self.observer = CoupledThermalObserver(self.system_config)
         self.optimizer = HydronicMPCOptimizer()
+        self.duty_learner = DutyCycleLearner(
+            self.system_config.tuning.heat_source_profile.source_type
+        )
+        self._last_in_setback_ramp: bool = False
 
         self.shadow_mode: bool = True
         self.hp_curve_control_enabled: bool = False
@@ -379,6 +385,10 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 if prof.entity_id == gcfg.entity_id:
                     loaded_profiles[gcfg.id] = prof
             self.gain_profiles = loaded_profiles
+        self.duty_learner = DutyCycleLearner.from_dict(
+            stored.get("duty_cycle"),
+            self.system_config.tuning.heat_source_profile.source_type,
+        )
         self._apply_runtime_zone_overrides()
 
     async def async_save_storage(self) -> None:
@@ -420,6 +430,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 "gain_profiles": {
                     gid: prof.to_dict() for gid, prof in self.gain_profiles.items()
                 },
+                "duty_cycle": self.duty_learner.to_dict(),
             }
         )
 
@@ -899,8 +910,12 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
 
         opt_valves, opt_last_change = self._prepare_optimizer_valves(telemetry.valve_open)
 
+        profile = self.system_config.tuning.heat_source_profile
+        if self.duty_learner.source_type != profile.source_type:
+            self.duty_learner.reset(profile.source_type)
+
         is_heating_now = is_heating_active(
-            self.system_config.tuning.heat_source_profile,
+            profile,
             active_on=telemetry.compressor_on,
             hp_status=telemetry.hp_status,
             has_active_entity=telemetry.has_active_entity,
@@ -908,6 +923,50 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             cooling_active=telemetry.cooling_active,
             flow_in_temp=telemetry.flow_in_temp,
             flow_out_temp=telemetry.flow_out_temp,
+        )
+        is_dhw_now = is_dhw_active(
+            profile,
+            active_on=telemetry.compressor_on,
+            hp_status=telemetry.hp_status,
+        )
+        cooling_now = telemetry.cooling_active or self.season_mode == "cool"
+        open_ctrl_w = sum(
+            z.hydraulic_weight
+            for z in self.system_config.zones
+            if z.hvac_mode == "heat" and opt_valves.get(z.id, False)
+        )
+        total_ctrl_heat_w = sum(
+            z.hydraulic_weight for z in self.system_config.zones if z.hvac_mode == "heat"
+        )
+        if open_ctrl_w > 0.0:
+            mean_op_deficit_c = sum(
+                z.hydraulic_weight
+                * (
+                    z.target_heat_c
+                    - (estimates[z.id].t_operative if z.id in estimates else z.target_heat_c)
+                )
+                for z in self.system_config.zones
+                if z.hvac_mode == "heat" and opt_valves.get(z.id, False)
+            ) / open_ctrl_w
+        else:
+            mean_op_deficit_c = 0.0
+        self.duty_learner.update(
+            t_out,
+            dt_s,
+            profile,
+            self.system_config.tuning.nominal_hp_power_w,
+            is_heating_now=is_heating_now,
+            is_dhw_now=is_dhw_now,
+            cooling_active=cooling_now,
+            open_ctrl_weight=open_ctrl_w,
+            total_ctrl_heat_weight=total_ctrl_heat_w,
+            mean_op_deficit_c=mean_op_deficit_c,
+            in_setback_ramp=self._last_in_setback_ramp,
+            hp_heat_output_w=telemetry.hp_heat_output_w,
+            flow_in_temp=telemetry.flow_in_temp,
+            flow_out_temp=telemetry.flow_out_temp,
+            has_active_entity=telemetry.has_active_entity,
+            has_status_entity=telemetry.has_status_entity,
         )
         if not is_heating_now:
             self._mid_cycle_closed_ts.clear()
@@ -942,6 +1001,14 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             tick_dt_s=dt_s,
             gain_watts_now=gain_watts_now,
             gain_profiles=self.gain_profiles,
+            duty_learner=self.duty_learner,
+        )
+        self._last_in_setback_ramp = (
+            decision.season_mode == "heating"
+            and (
+                decision.reason == "ramp"
+                or any("ramp" in r for r in decision.zone_reasons.values())
+            )
         )
         self._req_water_temp_ema = (
             decision.required_water_temp_c if decision.season_mode == "heating" else None
@@ -987,6 +1054,15 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             forecast_age_s=weather_meta["forecast_age_s"],
         )
 
+        cycle_trim_or_offset = (not profile.is_modulating) and (
+            self.system_config.tuning.cycle_trim_enabled or telemetry.hp_offset_k is not None
+        )
+        duty_summary = self.duty_learner.summary(
+            t_out,
+            profile,
+            cycle_trim_active_or_offset=cycle_trim_or_offset,
+        )
+
         return CoordinatorData(
             estimates=estimates,
             decision=decision,
@@ -994,6 +1070,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             timestamp_utc=now_utc,
             hp_writes_today=len(recent_writes),
             weather=weather_diag,
+            duty_cycle_summary=duty_summary,
         )
 
     async def _apply_decision(

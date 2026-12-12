@@ -106,3 +106,9 @@ reset_online_adaptation:
       default: true
       selector:
         boolean:
+    reset_duty_cycle:
+      name: Reset Learned Heating Duty Cycle
+      description: Reset online-learned effective heating delivery bins back to heat-source priors.
+      default: true
+      selector:
+        boolean:
