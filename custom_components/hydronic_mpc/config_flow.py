@@ -19,7 +19,6 @@ from .calibration import (
 from .config_schemas import (
     HUB_ENTITY_SECTION_KEYS,
     HUB_INITIAL_SECTION_KEYS,
-    HUB_OPTIONAL_ENTITY_KEYS,
     SCHEDULE_PV_TUNING_KEYS,
     TUNING_SECTION_KEYS,
     calibration_revert_schema,
@@ -31,6 +30,7 @@ from .config_schemas import (
     gain_details_schema,
     gain_payload_from_input,
     gain_type_schema,
+    heat_source_select_schema,
     hub_form_schema,
     named_item_options,
     pass_through_add_schema,
@@ -43,7 +43,9 @@ from .config_schemas import (
     uncontrolled_zone_payload,
     uncontrolled_zone_schema,
     unique_id,
+    validate_hub_input,
     validate_tuning_input,
+    visible_optional_hub_keys,
     window_payload_from_input,
     window_schema,
     zone_form_schema,
@@ -54,6 +56,7 @@ from .const import (
     CONF_COUPLINGS,
     CONF_GAINS,
     CONF_GRID_EXPORT_ENTITY,
+    CONF_HEAT_SOURCE_TYPE,
     CONF_HP_OFFSET_ENTITY,
     CONF_HUB,
     CONF_HUB_NAME,
@@ -66,13 +69,14 @@ from .const import (
     CONF_WINDOWS,
     CONF_ZONES,
     DEFAULT_ALWAYS_ON_WEIGHT,
+    DEFAULT_HEAT_SOURCE_TYPE,
     DEFAULT_HUB_NAME,
     DEFAULT_MIN_SAFE_FLOW,
     DEFAULT_NOMINAL_HP_POWER_W,
     DOMAIN,
-    MIN_SAFE_FLOW_ALWAYS,
 )
 from .engine.calibration import CalibrationOptions
+from .engine.heat_source import get_heat_source_profile, normalize_heat_source_type
 from .engine.models import TuningConfig
 
 # Re-export for backwards compatibility with existing callers/tests
@@ -94,12 +98,31 @@ _NON_HUB_DATA_KEYS: frozenset[str] = frozenset(
 )
 
 
+def _hub_step_id_for_config(heat_source_type: str) -> str:
+    family = get_heat_source_profile(heat_source_type).family
+    if family == "boiler":
+        return "hub_boiler"
+    if family == "shared":
+        return "hub_shared"
+    return "hub_hp"
+
+
+def _hub_step_id_for_options(heat_source_type: str) -> str:
+    family = get_heat_source_profile(heat_source_type).family
+    if family == "boiler":
+        return "hub_settings_boiler"
+    if family == "shared":
+        return "hub_settings_shared"
+    return "hub_settings"
+
+
 class HydronicMPCConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle initial setup of Hydronic Coupled MPC."""
 
     VERSION = 1
 
     def __init__(self) -> None:
+        self._heat_source_type: str = DEFAULT_HEAT_SOURCE_TYPE
         self._hub_data: dict[str, Any] = {}
         self._zones: list[dict[str, Any]] = []
 
@@ -110,13 +133,59 @@ class HydronicMPCConfigFlow(ConfigFlow, domain=DOMAIN):
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> Any:
         if user_input is not None:
-            self._hub_data = flatten_sections(user_input, HUB_INITIAL_SECTION_KEYS)
-            return await self.async_step_add_zone()
+            self._heat_source_type = normalize_heat_source_type(
+                user_input.get(CONF_HEAT_SOURCE_TYPE)
+            )
+            step_id = _hub_step_id_for_config(self._heat_source_type)
+            if step_id == "hub_boiler":
+                return await self.async_step_hub_boiler()
+            if step_id == "hub_shared":
+                return await self.async_step_hub_shared()
+            return await self.async_step_hub_hp()
 
         return self.async_show_form(
             step_id="user",
-            data_schema=hub_form_schema(include_initial_sizing=True),
+            data_schema=heat_source_select_schema(self._heat_source_type),
         )
+
+    async def _async_step_hub(
+        self, step_id: str, user_input: dict[str, Any] | None = None
+    ) -> Any:
+        profile = get_heat_source_profile(self._heat_source_type)
+        if user_input is not None:
+            flat = flatten_sections(user_input, HUB_INITIAL_SECTION_KEYS)
+            flat[CONF_HEAT_SOURCE_TYPE] = self._heat_source_type
+            err = validate_hub_input(flat, profile)
+            if err is not None:
+                return self.async_show_form(
+                    step_id=step_id,
+                    data_schema=hub_form_schema(
+                        flat,
+                        heat_source_type=self._heat_source_type,
+                        include_initial_sizing=True,
+                    ),
+                    errors={"base": err},
+                )
+            self._hub_data = flat
+            return await self.async_step_add_zone()
+
+        return self.async_show_form(
+            step_id=step_id,
+            data_schema=hub_form_schema(
+                self._hub_data or None,
+                heat_source_type=self._heat_source_type,
+                include_initial_sizing=True,
+            ),
+        )
+
+    async def async_step_hub_hp(self, user_input: dict[str, Any] | None = None) -> Any:
+        return await self._async_step_hub("hub_hp", user_input)
+
+    async def async_step_hub_boiler(self, user_input: dict[str, Any] | None = None) -> Any:
+        return await self._async_step_hub("hub_boiler", user_input)
+
+    async def async_step_hub_shared(self, user_input: dict[str, Any] | None = None) -> Any:
+        return await self._async_step_hub("hub_shared", user_input)
 
     async def async_step_add_zone(self, user_input: dict[str, Any] | None = None) -> Any:
         if user_input is not None:
@@ -126,7 +195,9 @@ class HydronicMPCConfigFlow(ConfigFlow, domain=DOMAIN):
             if user_input.get("add_another"):
                 return await self.async_step_add_zone()
 
+            profile = get_heat_source_profile(self._heat_source_type)
             data = dict(self._hub_data)
+            data[CONF_HEAT_SOURCE_TYPE] = profile.source_type
             data[CONF_ZONES] = self._zones
             data[CONF_UNCONTROLLED_ZONES] = []
             data[CONF_WINDOWS] = []
@@ -139,8 +210,12 @@ class HydronicMPCConfigFlow(ConfigFlow, domain=DOMAIN):
                     self._hub_data.get("min_safe_flow_weight", DEFAULT_MIN_SAFE_FLOW)
                 ),
                 min_safe_flow_mode=str(
-                    self._hub_data.get("min_safe_flow_mode", MIN_SAFE_FLOW_ALWAYS)
+                    self._hub_data.get("min_safe_flow_mode", profile.default_min_safe_flow_mode)
                 ),
+                heat_source_type=profile.source_type,
+                hp_modulation_type=profile.modulation_type,
+                hp_target_temp_ref=profile.default_target_temp_ref,
+                post_dhw_bonus_enabled=profile.default_post_dhw_bonus_enabled,
             ).to_dict()
             return self.async_create_entry(
                 title=self._hub_data.get(CONF_HUB_NAME, DEFAULT_HUB_NAME),
@@ -297,23 +372,94 @@ class HydronicMPCOptionsFlow(OptionsFlow):
 
     # ---------------- HUB & WEATHER ----------------
 
-    async def async_step_hub_settings(self, user_input: dict[str, Any] | None = None) -> Any:
+    async def _async_step_hub_settings_form(
+        self, step_id: str, user_input: dict[str, Any] | None = None
+    ) -> Any:
         draft = self._get_draft()
         cur = self._merged_hub(draft)
+        cur_source = normalize_heat_source_type(
+            cur.get(CONF_HEAT_SOURCE_TYPE),
+            (draft.get(CONF_TUNING) or {}).get("hp_modulation_type"),
+        )
 
         if user_input is not None:
             cleaned = flatten_sections(user_input, HUB_ENTITY_SECTION_KEYS)
+            new_source = normalize_heat_source_type(
+                cleaned.get(CONF_HEAT_SOURCE_TYPE, cur_source)
+            )
+            if new_source != cur_source:
+                merged = dict(cur)
+                for k, v in cleaned.items():
+                    if v is not None and v != "":
+                        merged[k] = v
+                merged[CONF_HEAT_SOURCE_TYPE] = new_source
+                draft[CONF_HUB] = merged
+                tuning_dict = dict(draft.get(CONF_TUNING) or {})
+                tuning_dict["heat_source_type"] = new_source
+                tuning_dict["hp_modulation_type"] = get_heat_source_profile(
+                    new_source
+                ).modulation_type
+                draft[CONF_TUNING] = tuning_dict
+                return await self._async_step_hub_settings_form(
+                    _hub_step_id_for_options(new_source), None
+                )
+
+            profile = get_heat_source_profile(cur_source)
             merged = dict(cur)
             merged.update(cleaned)
-            for k in HUB_OPTIONAL_ENTITY_KEYS:
+            merged[CONF_HEAT_SOURCE_TYPE] = cur_source
+            for k in visible_optional_hub_keys(profile):
                 merged[k] = cleaned.get(k) or None
+            err = validate_hub_input(merged, profile)
+            if err is not None:
+                return self.async_show_form(
+                    step_id=step_id,
+                    data_schema=hub_form_schema(
+                        merged,
+                        heat_source_type=cur_source,
+                        include_heat_source_selector=True,
+                    ),
+                    errors={"base": err},
+                )
             draft[CONF_HUB] = merged
+            tuning_dict = dict(draft.get(CONF_TUNING) or {})
+            tuning_dict["heat_source_type"] = cur_source
+            tuning_dict["hp_modulation_type"] = profile.modulation_type
+            draft[CONF_TUNING] = tuning_dict
             new_title = merged.get(CONF_HUB_NAME)
             if new_title:
                 self._pending_title = str(new_title)
             return await self.async_step_init()
 
-        return self.async_show_form(step_id="hub_settings", data_schema=hub_form_schema(cur))
+        return self.async_show_form(
+            step_id=step_id,
+            data_schema=hub_form_schema(
+                cur,
+                heat_source_type=cur_source,
+                include_heat_source_selector=True,
+            ),
+        )
+
+    async def async_step_hub_settings(self, user_input: dict[str, Any] | None = None) -> Any:
+        draft = self._get_draft()
+        cur = self._merged_hub(draft)
+        cur_source = normalize_heat_source_type(
+            cur.get(CONF_HEAT_SOURCE_TYPE),
+            (draft.get(CONF_TUNING) or {}).get("hp_modulation_type"),
+        )
+        return await self._async_step_hub_settings_form(
+            _hub_step_id_for_options(cur_source), user_input
+        )
+
+    async def async_step_hub_settings_boiler(
+        self, user_input: dict[str, Any] | None = None
+    ) -> Any:
+        return await self._async_step_hub_settings_form("hub_settings_boiler", user_input)
+
+    async def async_step_hub_settings_shared(
+        self, user_input: dict[str, Any] | None = None
+    ) -> Any:
+        return await self._async_step_hub_settings_form("hub_settings_shared", user_input)
 
     # ---------------- ZONES ----------------
 
@@ -816,8 +962,12 @@ class HydronicMPCOptionsFlow(OptionsFlow):
 
     async def async_step_tuning(self, user_input: dict[str, Any] | None = None) -> Any:
         draft = self._get_draft()
-        t = TuningConfig.from_dict(draft.get(CONF_TUNING)).to_dict()
         merged_hub = self._merged_hub(draft)
+        raw_tuning = dict(draft.get(CONF_TUNING) or {})
+        if CONF_HEAT_SOURCE_TYPE in merged_hub and CONF_HEAT_SOURCE_TYPE not in raw_tuning:
+            raw_tuning[CONF_HEAT_SOURCE_TYPE] = merged_hub[CONF_HEAT_SOURCE_TYPE]
+        t = TuningConfig.from_dict(raw_tuning).to_dict()
+        cur_source = t[CONF_HEAT_SOURCE_TYPE]
         has_curve_ctrl = bool(merged_hub.get(CONF_HP_OFFSET_ENTITY))
         has_cooling = bool(merged_hub.get(CONF_COOLING_ACTIVE_ENTITY)) or any(
             z.get("humidity_entity") for z in draft[CONF_ZONES]
@@ -834,6 +984,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                         t,
                         has_curve_ctrl=has_curve_ctrl,
                         has_cooling=has_cooling,
+                        heat_source_type=cur_source,
                     ),
                     errors={"base": err},
                 )
@@ -846,6 +997,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
                 t,
                 has_curve_ctrl=has_curve_ctrl,
                 has_cooling=has_cooling,
+                heat_source_type=cur_source,
             ),
         )
 

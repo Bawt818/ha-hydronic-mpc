@@ -28,6 +28,7 @@ from .const import (
     CONF_FLOW_IN_ENTITY,
     CONF_FLOW_OUT_ENTITY,
     CONF_GRID_EXPORT_ENTITY,
+    CONF_HEAT_SOURCE_TYPE,
     CONF_HP_HEAT_OUTPUT_ENTITY,
     CONF_HP_OFFSET_ENTITY,
     CONF_HP_STATUS_ENTITY,
@@ -42,17 +43,16 @@ from .const import (
     CONF_WEATHER_ENTITY,
     CONF_ZONES,
     DEFAULT_ALWAYS_ON_WEIGHT,
+    DEFAULT_HEAT_SOURCE_TYPE,
     DEFAULT_HUB_NAME,
     DEFAULT_MIN_SAFE_FLOW,
     DEFAULT_NOMINAL_HP_POWER_W,
     ENVELOPE_EXPOSURE_PRESETS,
     FLOOR_TYPES,
-    HP_MODULATION_FIXED,
-    HP_MODULATION_MODES,
+    HEAT_SOURCE_TYPES,
     HP_TARGET_REF_MODES,
     HP_TARGET_REF_RETURN,
     LEGACY_PRESET_AREA_M2,
-    MIN_SAFE_FLOW_ALWAYS,
     MIN_SAFE_FLOW_MODES,
     PASS_THROUGH_SOURCE_AOZ,
     SHUTTER_TYPE_PRESETS,
@@ -60,6 +60,7 @@ from .const import (
     envelope_preset_from_factor,
     shutter_preset_from_attenuation,
 )
+from .engine.heat_source import HeatSourceProfile, get_heat_source_profile
 
 GLAZING_PRESETS: dict[str, float] = {
     "double": 0.60,
@@ -259,8 +260,65 @@ def glazing_preset_from_shgc(shgc: float) -> str:
 # ---------------- HUB ----------------
 
 
-def hub_entity_sections(cur: dict[str, Any]) -> dict[Any, Any]:
+def _hub_section_entities(profile: HeatSourceProfile) -> tuple[tuple[str, tuple[tuple[str, str | list[str]], ...]], ...]:
+    """Return collapsible hub sensor sections tailored to the heat source profile."""
+    opt_sensors: list[tuple[str, str | list[str]]] = [
+        (CONF_HP_HEAT_OUTPUT_ENTITY, "sensor"),
+    ]
+    if profile.supports_brine_sensor:
+        opt_sensors.append((CONF_BRINE_IN_ENTITY, "sensor"))
+    if profile.supports_curve_control:
+        opt_sensors.append((CONF_HP_TARGET_TEMP_ENTITY, "sensor"))
+    if profile.supports_cooling:
+        opt_sensors.append(
+            (CONF_COOLING_ACTIVE_ENTITY, ["binary_sensor", "sensor", "switch", "climate"])
+        )
+
+    sections: list[tuple[str, tuple[tuple[str, str | list[str]], ...]]] = [
+        ("optional_hp_sensors", tuple(opt_sensors)),
+        (
+            "weather_overrides",
+            (
+                (CONF_CLOUD_COVERAGE_ENTITY, "sensor"),
+                (CONF_SOLAR_IRRADIANCE_ENTITY, "sensor"),
+            ),
+        ),
+    ]
+    if profile.supports_curve_control:
+        sections.append(("hp_curve_control", ((CONF_HP_OFFSET_ENTITY, "number"),)))
+    return tuple(sections)
+
+
+def visible_optional_hub_keys(profile: HeatSourceProfile) -> tuple[str, ...]:
+    """Return all optional entity keys rendered on the tailored hub form."""
+    keys: list[str] = [k for k, _ in _HUB_TOP_OPTIONAL_ENTITIES]
+    if not profile.requires_active_entity:
+        keys.append(CONF_COMPRESSOR_ENTITY)
+    if not profile.requires_status_entity and profile.family != "shared":
+        keys.append(CONF_HP_STATUS_ENTITY)
+    for _, items in _hub_section_entities(profile):
+        keys.extend(k for k, _ in items)
+    return tuple(keys)
+
+
+def heat_source_select_schema(default: str = DEFAULT_HEAT_SOURCE_TYPE) -> vol.Schema:
+    """Build Step 1 schema for selecting the primary heat source type."""
+    return vol.Schema(
+        {
+            vol.Required(CONF_HEAT_SOURCE_TYPE, default=default): select_selector(
+                HEAT_SOURCE_TYPES, translation_key="heat_source_type"
+            )
+        }
+    )
+
+
+def hub_entity_sections(
+    cur: dict[str, Any],
+    *,
+    profile: HeatSourceProfile | None = None,
+) -> dict[Any, Any]:
     """Build the shared collapsible sections for hub hardware, weather, and curve control."""
+    prof = profile or get_heat_source_profile(cur.get(CONF_HEAT_SOURCE_TYPE))
     return {
         vol.Required(sec_key): collapsed_section(
             {
@@ -268,24 +326,58 @@ def hub_entity_sections(cur: dict[str, Any]) -> dict[Any, Any]:
                 for k, domain in items
             }
         )
-        for sec_key, items in _HUB_SECTION_ENTITIES
+        for sec_key, items in _hub_section_entities(prof)
     }
 
 
 def hub_form_schema(
     cur: dict[str, Any] | None = None,
     *,
+    heat_source_type: str | None = None,
     include_initial_sizing: bool = False,
+    include_heat_source_selector: bool = False,
 ) -> vol.Schema:
-    """Build the Hub form schema shared by initial setup and options hub_settings."""
+    """Build the Hub form schema tailored to the selected heat source profile."""
     c = cur or {}
-    fields: dict[Any, Any] = {
-        vol.Required(CONF_HUB_NAME, default=c.get(CONF_HUB_NAME, DEFAULT_HUB_NAME)): TextSelector(),
-    }
-    for k, domain in _HUB_TOP_REQUIRED_ENTITIES:
-        fields[req_entity_key(k, c.get(k))] = entity_selector(domain)
+    profile = get_heat_source_profile(heat_source_type or c.get(CONF_HEAT_SOURCE_TYPE))
+    fields: dict[Any, Any] = {}
+    if include_heat_source_selector:
+        fields[
+            vol.Required(CONF_HEAT_SOURCE_TYPE, default=profile.source_type)
+        ] = select_selector(HEAT_SOURCE_TYPES, translation_key="heat_source_type")
+    fields[vol.Required(CONF_HUB_NAME, default=c.get(CONF_HUB_NAME, DEFAULT_HUB_NAME))] = (
+        TextSelector()
+    )
+
+    active_domains: str | list[str] = (
+        profile.active_entity_domains[0]
+        if len(profile.active_entity_domains) == 1
+        else list(profile.active_entity_domains)
+    )
+    if profile.requires_active_entity:
+        fields[req_entity_key(CONF_COMPRESSOR_ENTITY, c.get(CONF_COMPRESSOR_ENTITY))] = (
+            entity_selector(active_domains)
+        )
+    else:
+        fields[opt_entity_key(CONF_COMPRESSOR_ENTITY, c.get(CONF_COMPRESSOR_ENTITY))] = (
+            entity_selector(active_domains)
+        )
+
+    if profile.requires_status_entity:
+        fields[req_entity_key(CONF_HP_STATUS_ENTITY, c.get(CONF_HP_STATUS_ENTITY))] = (
+            entity_selector("sensor")
+        )
+    elif profile.family == "boiler":
+        fields[opt_entity_key(CONF_HP_STATUS_ENTITY, c.get(CONF_HP_STATUS_ENTITY))] = (
+            entity_selector("sensor")
+        )
+
+    fields[req_entity_key(CONF_OUTDOOR_TEMP_ENTITY, c.get(CONF_OUTDOOR_TEMP_ENTITY))] = (
+        entity_selector("sensor")
+    )
     for k, domain in _HUB_TOP_OPTIONAL_ENTITIES:
         fields[opt_entity_key(k, c.get(k))] = entity_selector(domain)
+
     if include_initial_sizing:
         fields[vol.Required("always_on_weight", default=DEFAULT_ALWAYS_ON_WEIGHT)] = num_selector(
             0.0, 30.0, 0.5
@@ -298,13 +390,25 @@ def hub_form_schema(
                 vol.Required("min_safe_flow_weight", default=DEFAULT_MIN_SAFE_FLOW): num_selector(
                     0.0, 30.0, 0.5
                 ),
-                vol.Required("min_safe_flow_mode", default=MIN_SAFE_FLOW_ALWAYS): select_selector(
-                    MIN_SAFE_FLOW_MODES, translation_key="min_safe_flow_mode"
-                ),
+                vol.Required(
+                    "min_safe_flow_mode", default=profile.default_min_safe_flow_mode
+                ): select_selector(MIN_SAFE_FLOW_MODES, translation_key="min_safe_flow_mode"),
             }
         )
-    fields.update(hub_entity_sections(c))
+    fields.update(hub_entity_sections(c, profile=profile))
     return vol.Schema(fields)
+
+
+def validate_hub_input(cleaned: dict[str, Any], profile: HeatSourceProfile) -> str | None:
+    """Validate heat-source-specific required telemetry combinations."""
+    if profile.allows_flow_delta_detection:
+        has_active = bool(cleaned.get(CONF_COMPRESSOR_ENTITY))
+        has_flow_pair = bool(cleaned.get(CONF_FLOW_IN_ENTITY)) and bool(
+            cleaned.get(CONF_FLOW_OUT_ENTITY)
+        )
+        if not (has_active or has_flow_pair):
+            return "missing_heating_telemetry"
+    return None
 
 
 # ---------------- ZONES ----------------
@@ -818,7 +922,12 @@ def tuning_schema(
     *,
     has_curve_ctrl: bool,
     has_cooling: bool,
+    heat_source_type: str | None = None,
 ) -> vol.Schema:
+    profile = get_heat_source_profile(
+        heat_source_type or t.get(CONF_HEAT_SOURCE_TYPE),
+        t.get("hp_modulation_type"),
+    )
     fields: dict[Any, Any] = {
         vol.Required("always_on_weight", default=t["always_on_weight"]): num_selector(0.0, 30.0, 0.5),
         vol.Required("nominal_hp_power_w", default=t["nominal_hp_power_w"]): num_selector(2000, 30000, 100),
@@ -829,37 +938,35 @@ def tuning_schema(
         vol.Required("min_active_flow_weight", default=t["min_active_flow_weight"]): num_selector(0.0, 20.0, 0.5),
         vol.Required("min_dwell_minutes", default=t["min_dwell_minutes"]): num_selector(5, 120, 5),
     }
-    if has_curve_ctrl:
+    if has_curve_ctrl and profile.supports_curve_control:
         fields[vol.Required("hp_curve_control")] = collapsed_section(
             {
                 vol.Required(
-                    "hp_modulation_type",
-                    default=t.get("hp_modulation_type", HP_MODULATION_FIXED),
-                ): select_selector(HP_MODULATION_MODES, translation_key="hp_modulation_type"),
-                vol.Required(
                     "hp_target_temp_ref",
-                    default=t.get("hp_target_temp_ref", HP_TARGET_REF_RETURN),
+                    default=t.get("hp_target_temp_ref", profile.default_target_temp_ref),
                 ): select_selector(HP_TARGET_REF_MODES, translation_key="hp_target_temp_ref"),
                 **_num_fields(t, _HP_CURVE_NUMERIC_SPECS),
             }
         )
-        fields[vol.Required("cycle_trim")] = collapsed_section(
+        if profile.supports_cycle_trim:
+            fields[vol.Required("cycle_trim")] = collapsed_section(
+                {
+                    vol.Required(
+                        "cycle_trim_enabled", default=bool(t["cycle_trim_enabled"])
+                    ): BooleanSelector(),
+                    **_num_fields(t, _CYCLE_TRIM_NUMERIC_SPECS),
+                }
+            )
+    if profile.supports_dhw_status:
+        fields[vol.Required("post_dhw")] = collapsed_section(
             {
                 vol.Required(
-                    "cycle_trim_enabled", default=bool(t["cycle_trim_enabled"])
+                    "post_dhw_bonus_enabled", default=bool(t["post_dhw_bonus_enabled"])
                 ): BooleanSelector(),
-                **_num_fields(t, _CYCLE_TRIM_NUMERIC_SPECS),
+                **_num_fields(t, _POST_DHW_NUMERIC_SPECS),
             }
         )
-    fields[vol.Required("post_dhw")] = collapsed_section(
-        {
-            vol.Required(
-                "post_dhw_bonus_enabled", default=bool(t["post_dhw_bonus_enabled"])
-            ): BooleanSelector(),
-            **_num_fields(t, _POST_DHW_NUMERIC_SPECS),
-        }
-    )
-    if has_cooling:
+    if has_cooling and profile.supports_cooling:
         fields[vol.Required("cooling_safety")] = collapsed_section(
             {
                 vol.Required(

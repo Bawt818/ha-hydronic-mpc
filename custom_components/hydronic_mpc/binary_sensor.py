@@ -84,6 +84,7 @@ class HubThermalDemandBinarySensor(
             if tel.uncontrolled_valve_open.get(u.id, False)
         ]
         return {
+            "heat_source_type": tuning.heat_source_type,
             "season_mode": dec.season_mode,
             "min_safe_flow_active": dec.min_safe_flow_active,
             "min_safe_flow_weight": tuning.min_safe_flow_weight,

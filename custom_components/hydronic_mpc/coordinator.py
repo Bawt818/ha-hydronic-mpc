@@ -24,6 +24,7 @@ from .const import (
     CONF_FLOW_OUT_ENTITY,
     CONF_GAINS,
     CONF_GRID_EXPORT_ENTITY,
+    CONF_HEAT_SOURCE_TYPE,
     CONF_HP_HEAT_OUTPUT_ENTITY,
     CONF_HP_OFFSET_ENTITY,
     CONF_HP_STATUS_ENTITY,
@@ -56,6 +57,7 @@ from .const import (
     UPDATE_INTERVAL_MINUTES,
 )
 from .engine.gain_persistence import GainPersistenceProfile
+from .engine.heat_source import is_dhw_active, is_heating_active
 from .engine.models import (
     ControlDecision,
     ForecastStep,
@@ -177,7 +179,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._gain_profiles_last_attempt_ts: float = 0.0
         self._mid_cycle_closed_ts: dict[str, float] = {}
         self._last_comp_on: bool = False
-        self._last_hp_status: str = "no_request"
+        self._last_hp_status: str = ""
         self._last_cooling_active: bool = False
         self._last_valid_outdoor_temp: float | None = None
         self._shadow_valves: dict[str, bool] | None = None
@@ -246,6 +248,9 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
 
     def _build_system_config(self) -> SystemConfig:
         tuning = dict(self._merged_section(CONF_TUNING, {}))
+        hub_source = self._hub_val(CONF_HEAT_SOURCE_TYPE)
+        if hub_source is not None:
+            tuning[CONF_HEAT_SOURCE_TYPE] = hub_source
         tuning.setdefault(
             "always_on_weight",
             self._hub_val("always_on_weight", DEFAULT_ALWAYS_ON_WEIGHT),
@@ -597,9 +602,25 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         now_ts: float,
         comp_on: bool,
         hp_status: str,
+        *,
+        has_active_entity: bool = True,
+        has_status_entity: bool = True,
+        cooling_active: bool = False,
+        flow_in_temp: float | None = None,
+        flow_out_temp: float | None = None,
     ) -> tuple[float | None, float | None, float | None, float]:
         """Track heating/compressor cycle ages, post-DHW window, and rolling fatigue."""
-        is_heating_now = comp_on and hp_status.lower() == "heating"
+        profile = self.system_config.tuning.heat_source_profile
+        is_heating_now = is_heating_active(
+            profile,
+            active_on=comp_on,
+            hp_status=hp_status,
+            has_active_entity=has_active_entity,
+            has_status_entity=has_status_entity,
+            cooling_active=cooling_active,
+            flow_in_temp=flow_in_temp,
+            flow_out_temp=flow_out_temp,
+        )
         if is_heating_now:
             if self._heating_started_ts is None:
                 self._heating_started_ts = now_ts
@@ -608,7 +629,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             self._heating_started_ts = None
             heating_cycle_age_s = None
 
-        is_dhw_now = comp_on and hp_status.lower() in _DHW_STATUSES
+        is_dhw_now = is_dhw_active(profile, active_on=comp_on, hp_status=hp_status)
         if is_dhw_now:
             self._was_dhw_active = True
             self._dhw_ended_ts = None
@@ -703,7 +724,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         elif status_ent:
             hp_status = self._last_hp_status
         else:
-            hp_status = "no_request"
+            hp_status = ""
 
         hp_heat_raw = read_float(hass, self._hub_val(CONF_HP_HEAT_OUTPUT_ENTITY))
         # Handle either kW or W sensor automatically
@@ -713,27 +734,12 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             else hp_heat_raw
         )
 
+        flow_in_c = read_float(hass, self._hub_val(CONF_FLOW_IN_ENTITY))
+        flow_out_c = read_float(hass, self._hub_val(CONF_FLOW_OUT_ENTITY))
         brine_in_c = read_float(hass, self._hub_val(CONF_BRINE_IN_ENTITY))
         hp_target_ent = self._hub_val(CONF_HP_TARGET_TEMP_ENTITY)
         hp_target_temp_c = read_float(hass, hp_target_ent)
         hp_target_temp_unavail = bool(hp_target_ent) and (hp_target_temp_c is None)
-
-        (
-            heating_cycle_age_s,
-            compressor_cycle_age_s,
-            seconds_since_dhw_end,
-            cycle_fatigue_min,
-        ) = self._update_hp_cycle_state(now_ts, comp_on, hp_status)
-
-        pv_power_w = read_power_w(hass, self._hub_val(CONF_PV_POWER_ENTITY))
-        grid_export_w = read_power_w(hass, self._hub_val(CONF_GRID_EXPORT_ENTITY))
-        pv_fc_ents = self._hub_val(CONF_PV_FORECAST_ENTITIES) or []
-        if isinstance(pv_fc_ents, str):
-            pv_fc_ents = [pv_fc_ents]
-        pv_fc_vals = [
-            v for v in (read_power_w(hass, eid) for eid in pv_fc_ents) if v is not None
-        ]
-        pv_forecast_next_hour_w = sum(pv_fc_vals) if pv_fc_vals else None
 
         cool_ent = self._hub_val(CONF_COOLING_ACTIVE_ENTITY)
         cool_raw = self._read_cooling_active_opt(cool_ent)
@@ -745,6 +751,34 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         else:
             cooling_active = False
 
+        has_active_ent = bool(comp_ent)
+        has_status_ent = bool(status_ent)
+        (
+            heating_cycle_age_s,
+            compressor_cycle_age_s,
+            seconds_since_dhw_end,
+            cycle_fatigue_min,
+        ) = self._update_hp_cycle_state(
+            now_ts,
+            comp_on,
+            hp_status,
+            has_active_entity=has_active_ent,
+            has_status_entity=has_status_ent,
+            cooling_active=cooling_active,
+            flow_in_temp=flow_in_c,
+            flow_out_temp=flow_out_c,
+        )
+
+        pv_power_w = read_power_w(hass, self._hub_val(CONF_PV_POWER_ENTITY))
+        grid_export_w = read_power_w(hass, self._hub_val(CONF_GRID_EXPORT_ENTITY))
+        pv_fc_ents = self._hub_val(CONF_PV_FORECAST_ENTITIES) or []
+        if isinstance(pv_fc_ents, str):
+            pv_fc_ents = [pv_fc_ents]
+        pv_fc_vals = [
+            v for v in (read_power_w(hass, eid) for eid in pv_fc_ents) if v is not None
+        ]
+        pv_forecast_next_hour_w = sum(pv_fc_vals) if pv_fc_vals else None
+
         telemetry = TelemetrySnapshot(
             timestamp_utc=now_utc,
             zone_temps=zone_temps,
@@ -753,8 +787,8 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             compressor_on=comp_on,
             hp_status=hp_status,
             hp_heat_output_w=hp_heat_w,
-            flow_in_temp=read_float(hass, self._hub_val(CONF_FLOW_IN_ENTITY)),
-            flow_out_temp=read_float(hass, self._hub_val(CONF_FLOW_OUT_ENTITY)),
+            flow_in_temp=flow_in_c,
+            flow_out_temp=flow_out_c,
             outdoor_temp=t_out,
             cooling_active=cooling_active,
             shutter_closures=read_shutter_closures(hass, self.system_config.windows),
@@ -772,6 +806,8 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             hp_target_temp_unavailable=hp_target_temp_unavail,
             seconds_since_dhw_end=seconds_since_dhw_end,
             uncontrolled_valve_open=uncontrolled_valve_open,
+            has_active_entity=has_active_ent,
+            has_status_entity=has_status_ent,
         )
         return telemetry
 
@@ -863,7 +899,16 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
 
         opt_valves, opt_last_change = self._prepare_optimizer_valves(telemetry.valve_open)
 
-        is_heating_now = telemetry.compressor_on and telemetry.hp_status.lower() == "heating"
+        is_heating_now = is_heating_active(
+            self.system_config.tuning.heat_source_profile,
+            active_on=telemetry.compressor_on,
+            hp_status=telemetry.hp_status,
+            has_active_entity=telemetry.has_active_entity,
+            has_status_entity=telemetry.has_status_entity,
+            cooling_active=telemetry.cooling_active,
+            flow_in_temp=telemetry.flow_in_temp,
+            flow_out_temp=telemetry.flow_out_temp,
+        )
         if not is_heating_now:
             self._mid_cycle_closed_ts.clear()
         else:
@@ -996,6 +1041,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         )
         if (
             self.hp_curve_control_enabled
+            and self.system_config.tuning.heat_source_profile.supports_curve_control
             and corr_entity
             and corr_available
             and decision.recommended_hp_offset_k is not None

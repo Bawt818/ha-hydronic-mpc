@@ -21,7 +21,10 @@ from .const import (
     CONF_COMPRESSOR_ENTITY,
     CONF_COOLING_ACTIVE_ENTITY,
     CONF_COUPLINGS,
+    CONF_FLOW_IN_ENTITY,
+    CONF_FLOW_OUT_ENTITY,
     CONF_GAINS,
+    CONF_HEAT_SOURCE_TYPE,
     CONF_HP_HEAT_OUTPUT_ENTITY,
     CONF_HP_STATUS_ENTITY,
     CONF_OUTDOOR_TEMP_ENTITY,
@@ -38,6 +41,7 @@ from .engine.calibration import (
     CalibrationResult,
     fit_thermal_model,
 )
+from .engine.heat_source import is_heating_active
 from .engine.models import SystemConfig, TuningConfig
 from .engine.solar import compute_zone_solar_watts, solar_position
 from .telemetry import UNAVAILABLE_STATES
@@ -302,6 +306,12 @@ async def async_load_calibration_dataset(
     start_dt = datetime.fromtimestamp(start_ts, tz=timezone.utc)
     end_snap_dt = datetime.fromtimestamp(end_ts, tz=timezone.utc)
 
+    comp_eid = hub_data.get(CONF_COMPRESSOR_ENTITY)
+    flow_in_eid = hub_data.get(CONF_FLOW_IN_ENTITY)
+    flow_out_eid = hub_data.get(CONF_FLOW_OUT_ENTITY)
+    profile = config.tuning.heat_source_profile
+    use_flow_delta = profile.allows_flow_delta_detection and not comp_eid
+
     entity_set: set[str] = set()
     for key in (
         CONF_COMPRESSOR_ENTITY,
@@ -316,6 +326,11 @@ async def async_load_calibration_dataset(
         eid = hub_data.get(key)
         if isinstance(eid, str) and eid:
             entity_set.add(eid)
+    if use_flow_delta:
+        if isinstance(flow_in_eid, str) and flow_in_eid:
+            entity_set.add(flow_in_eid)
+        if isinstance(flow_out_eid, str) and flow_out_eid:
+            entity_set.add(flow_out_eid)
 
     for z in config.zones:
         if z.temp_entity:
@@ -501,6 +516,16 @@ async def async_load_calibration_dataset(
         if comp_eid
         else [False] * n_steps
     )
+    flow_in_series = (
+        _resample_numeric_zoh(points_by_entity.get(flow_in_eid, []), grid)
+        if (use_flow_delta and flow_in_eid)
+        else [None] * n_steps
+    )
+    flow_out_series = (
+        _resample_numeric_zoh(points_by_entity.get(flow_out_eid, []), grid)
+        if (use_flow_delta and flow_out_eid)
+        else [None] * n_steps
+    )
     status_series = (
         _resample_str_zoh(points_by_entity.get(status_eid, []), grid)
         if status_eid
@@ -539,7 +564,16 @@ async def async_load_calibration_dataset(
             cooling_excluded_steps += 1
             continue
 
-        if comp_series[t] and hp_st == "heating":
+        if is_heating_active(
+            profile,
+            active_on=bool(comp_series[t]),
+            hp_status=hp_st,
+            has_active_entity=bool(comp_eid),
+            has_status_entity=bool(status_eid),
+            cooling_active=is_cooling,
+            flow_in_temp=flow_in_series[t],
+            flow_out_temp=flow_out_series[t],
+        ):
             hw = hp_heat_raw[t]
             if hw is not None and math.isfinite(hw) and hw > 500.0:
                 hp_heat_w[t] = float(hw)
@@ -719,6 +753,8 @@ def build_system_config_from_dict(
 ) -> SystemConfig:
     """Build a SystemConfig from an OptionsFlow draft or entry options/data dict."""
     tuning = dict(raw.get(CONF_TUNING) or {})
+    if CONF_HEAT_SOURCE_TYPE in hub_data:
+        tuning[CONF_HEAT_SOURCE_TYPE] = hub_data[CONF_HEAT_SOURCE_TYPE]
     tuning.setdefault("always_on_weight", hub_data.get("always_on_weight", 6.0))
     tuning.setdefault("nominal_hp_power_w", hub_data.get("nominal_hp_power_w", 10500.0))
     tuning.setdefault("min_safe_flow_weight", hub_data.get("min_safe_flow_weight", 0.0))
