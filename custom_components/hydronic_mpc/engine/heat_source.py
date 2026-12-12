@@ -23,6 +23,7 @@ FLOW_HEAT_MIN_DELTA_K = 1.5
 
 DHW_STATUSES = frozenset({"hot_water", "domestic_water", "dhw", "domestic_hot_water", "water_heating"})
 IDLE_STATUSES = frozenset({"off", "idle", "standby", "no_request", "disabled", "none"})
+DEFROST_STATUSES = frozenset({"defrost", "defrosting", "abtauen", "abtau", "frost_protection"})
 
 
 @dataclass(frozen=True)
@@ -50,6 +51,11 @@ class HeatSourceProfile:
     default_post_dhw_bonus_enabled: bool
     duty_bin_priors: tuple[float, float, float, float, float]
     binary_modulation_prior: float
+    supports_defrost: bool = False
+    cooling_mode: str = "passive"  # "active" | "passive" | "none"
+    default_min_power_ratio: float = 1.0
+    default_dew_point_margin_c: float = 1.5
+    carnot_eta: float = 0.0
 
     @property
     def is_modulating(self) -> bool:
@@ -68,7 +74,7 @@ HEAT_SOURCE_PROFILES: dict[str, HeatSourceProfile] = {
         requires_active_entity=True,
         requires_status_entity=True,
         allows_flow_delta_detection=False,
-        active_entity_domains=("binary_sensor",),
+        active_entity_domains=("binary_sensor", "sensor"),
         supports_brine_sensor=True,
         supports_cooling=True,
         supports_dhw_status=True,
@@ -80,6 +86,11 @@ HEAT_SOURCE_PROFILES: dict[str, HeatSourceProfile] = {
         default_post_dhw_bonus_enabled=True,
         duty_bin_priors=(0.55, 0.55, 0.55, 0.55, 0.55),
         binary_modulation_prior=1.0,
+        supports_defrost=False,
+        cooling_mode="passive",
+        default_min_power_ratio=1.0,
+        default_dew_point_margin_c=1.5,
+        carnot_eta=0.48,
     ),
     HEAT_SOURCE_GSHP_INVERTER: HeatSourceProfile(
         source_type=HEAT_SOURCE_GSHP_INVERTER,
@@ -91,7 +102,7 @@ HEAT_SOURCE_PROFILES: dict[str, HeatSourceProfile] = {
         requires_active_entity=True,
         requires_status_entity=True,
         allows_flow_delta_detection=False,
-        active_entity_domains=("binary_sensor",),
+        active_entity_domains=("binary_sensor", "sensor"),
         supports_brine_sensor=True,
         supports_cooling=True,
         supports_dhw_status=True,
@@ -103,6 +114,11 @@ HEAT_SOURCE_PROFILES: dict[str, HeatSourceProfile] = {
         default_post_dhw_bonus_enabled=True,
         duty_bin_priors=(0.82, 0.82, 0.82, 0.80, 0.78),
         binary_modulation_prior=0.85,
+        supports_defrost=False,
+        cooling_mode="passive",
+        default_min_power_ratio=0.25,
+        default_dew_point_margin_c=1.5,
+        carnot_eta=0.48,
     ),
     HEAT_SOURCE_ASHP_INVERTER: HeatSourceProfile(
         source_type=HEAT_SOURCE_ASHP_INVERTER,
@@ -114,7 +130,7 @@ HEAT_SOURCE_PROFILES: dict[str, HeatSourceProfile] = {
         requires_active_entity=True,
         requires_status_entity=True,
         allows_flow_delta_detection=False,
-        active_entity_domains=("binary_sensor",),
+        active_entity_domains=("binary_sensor", "sensor"),
         supports_brine_sensor=False,
         supports_cooling=True,
         supports_dhw_status=True,
@@ -126,6 +142,11 @@ HEAT_SOURCE_PROFILES: dict[str, HeatSourceProfile] = {
         default_post_dhw_bonus_enabled=True,
         duty_bin_priors=(0.62, 0.65, 0.68, 0.78, 0.82),
         binary_modulation_prior=0.80,
+        supports_defrost=True,
+        cooling_mode="active",
+        default_min_power_ratio=0.25,
+        default_dew_point_margin_c=2.0,
+        carnot_eta=0.45,
     ),
     HEAT_SOURCE_ASHP_FIXED: HeatSourceProfile(
         source_type=HEAT_SOURCE_ASHP_FIXED,
@@ -137,7 +158,7 @@ HEAT_SOURCE_PROFILES: dict[str, HeatSourceProfile] = {
         requires_active_entity=True,
         requires_status_entity=True,
         allows_flow_delta_detection=False,
-        active_entity_domains=("binary_sensor",),
+        active_entity_domains=("binary_sensor", "sensor"),
         supports_brine_sensor=False,
         supports_cooling=True,
         supports_dhw_status=True,
@@ -149,6 +170,11 @@ HEAT_SOURCE_PROFILES: dict[str, HeatSourceProfile] = {
         default_post_dhw_bonus_enabled=True,
         duty_bin_priors=(0.42, 0.44, 0.46, 0.52, 0.55),
         binary_modulation_prior=1.0,
+        supports_defrost=True,
+        cooling_mode="active",
+        default_min_power_ratio=1.0,
+        default_dew_point_margin_c=2.0,
+        carnot_eta=0.45,
     ),
     HEAT_SOURCE_BOILER: HeatSourceProfile(
         source_type=HEAT_SOURCE_BOILER,
@@ -172,6 +198,11 @@ HEAT_SOURCE_PROFILES: dict[str, HeatSourceProfile] = {
         default_post_dhw_bonus_enabled=False,
         duty_bin_priors=(0.75, 0.75, 0.75, 0.75, 0.75),
         binary_modulation_prior=0.80,
+        supports_defrost=False,
+        cooling_mode="none",
+        default_min_power_ratio=0.20,
+        default_dew_point_margin_c=1.5,
+        carnot_eta=0.0,
     ),
     HEAT_SOURCE_DISTRICT_SHARED: HeatSourceProfile(
         source_type=HEAT_SOURCE_DISTRICT_SHARED,
@@ -195,6 +226,11 @@ HEAT_SOURCE_PROFILES: dict[str, HeatSourceProfile] = {
         default_post_dhw_bonus_enabled=False,
         duty_bin_priors=(0.85, 0.85, 0.85, 0.85, 0.85),
         binary_modulation_prior=0.85,
+        supports_defrost=False,
+        cooling_mode="none",
+        default_min_power_ratio=0.0,
+        default_dew_point_margin_c=1.5,
+        carnot_eta=0.0,
     ),
 }
 
@@ -233,6 +269,78 @@ def is_dhw_active(
     return bool(active_on) and status in DHW_STATUSES
 
 
+def is_defrost_active(
+    profile: HeatSourceProfile,
+    *,
+    defrost_on: bool = False,
+    hp_status: str = "",
+) -> bool:
+    """Return True if an air-source heat pump is currently in a defrost cycle."""
+    if not profile.supports_defrost:
+        return False
+    if defrost_on:
+        return True
+    status = (hp_status or "").strip().lower()
+    return status in DEFROST_STATUSES or "defrost" in status
+
+
+def estimate_cop(
+    profile: HeatSourceProfile,
+    t_out_c: float,
+    t_flow_c: float = 35.0,
+    brine_in_temp: float | None = None,
+) -> float:
+    """Estimate instantaneous heating COP from Carnot efficiency and source temperature."""
+    if not profile.is_heat_pump or profile.carnot_eta <= 0.0:
+        return 1.0
+    t_src = (
+        (float(brine_in_temp) if brine_in_temp is not None else 0.0)
+        if profile.is_ground_source
+        else float(t_out_c)
+    )
+    dt = max(12.0, float(t_flow_c) - t_src)
+    cop = profile.carnot_eta * (float(t_flow_c) + 273.15) / dt
+    if profile.is_air_source and -6.0 < t_out_c < 5.0:
+        frost_pen = 0.07 * max(0.0, 1.0 - abs(t_out_c - 0.5) / 5.5)
+        cop *= 1.0 - frost_pen
+    return max(1.8, min(6.0, cop))
+
+
+def estimate_live_heat_output_w(
+    profile: HeatSourceProfile,
+    *,
+    hp_heat_output_w: float | None = None,
+    flow_in_temp: float | None = None,
+    flow_out_temp: float | None = None,
+    hp_flow_rate_l_min: float | None = None,
+    hp_elec_power_w: float | None = None,
+    hp_modulation_pct: float | None = None,
+    outdoor_temp: float = 5.0,
+    brine_in_temp: float | None = None,
+    nominal_hp_power_w: float = 10500.0,
+) -> tuple[float | None, str]:
+    """Resolve live thermal output (W) via a strict 4-tier telemetry cascade."""
+    if hp_heat_output_w is not None and hp_heat_output_w > 100.0:
+        return (float(hp_heat_output_w), "heat_output")
+    if (
+        hp_flow_rate_l_min is not None
+        and hp_flow_rate_l_min > 0.5
+        and flow_in_temp is not None
+        and flow_out_temp is not None
+        and (flow_in_temp - flow_out_temp) > 0.2
+    ):
+        q_w = 4186.0 * (float(hp_flow_rate_l_min) / 60.0) * (float(flow_in_temp) - float(flow_out_temp))
+        return (q_w, "flow_delta_rate")
+    if hp_elec_power_w is not None and hp_elec_power_w > 100.0:
+        t_flow = float(flow_in_temp) if (flow_in_temp is not None and flow_in_temp > 20.0) else 35.0
+        cop = estimate_cop(profile, outdoor_temp, t_flow, brine_in_temp)
+        return (float(hp_elec_power_w) * cop, "elec_cop")
+    if hp_modulation_pct is not None and hp_modulation_pct > 0.0:
+        frac = min(100.0, float(hp_modulation_pct)) / 100.0
+        return (frac * float(nominal_hp_power_w), "modulation")
+    return (None, "none")
+
+
 def is_heating_active(
     profile: HeatSourceProfile,
     *,
@@ -241,11 +349,14 @@ def is_heating_active(
     has_active_entity: bool = True,
     has_status_entity: bool = True,
     cooling_active: bool = False,
+    defrost_active: bool = False,
     flow_in_temp: float | None = None,
     flow_out_temp: float | None = None,
 ) -> bool:
     """Return True if the heat source is actively delivering space heating."""
     if cooling_active:
+        return False
+    if is_defrost_active(profile, defrost_on=defrost_active, hp_status=hp_status):
         return False
 
     status = (hp_status or "").strip().lower()

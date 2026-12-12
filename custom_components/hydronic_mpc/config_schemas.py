@@ -29,11 +29,16 @@ from .const import (
     CONF_FLOW_OUT_ENTITY,
     CONF_GRID_EXPORT_ENTITY,
     CONF_HEAT_SOURCE_TYPE,
+    CONF_HP_DEFROST_ENTITY,
+    CONF_HP_ELEC_POWER_ENTITY,
+    CONF_HP_FLOW_RATE_ENTITY,
     CONF_HP_HEAT_OUTPUT_ENTITY,
+    CONF_HP_MODULATION_ENTITY,
     CONF_HP_OFFSET_ENTITY,
     CONF_HP_STATUS_ENTITY,
     CONF_HP_TARGET_TEMP_ENTITY,
     CONF_HUB_NAME,
+    CONF_MIN_HP_POWER_W,
     CONF_OUTDOOR_TEMP_ENTITY,
     CONF_PV_FORECAST_ENTITIES,
     CONF_PV_POWER_ENTITY,
@@ -86,6 +91,10 @@ _HUB_SECTION_ENTITIES: tuple[tuple[str, tuple[tuple[str, str | list[str]], ...]]
         "optional_hp_sensors",
         (
             (CONF_HP_HEAT_OUTPUT_ENTITY, "sensor"),
+            (CONF_HP_DEFROST_ENTITY, "binary_sensor"),
+            (CONF_HP_ELEC_POWER_ENTITY, "sensor"),
+            (CONF_HP_FLOW_RATE_ENTITY, "sensor"),
+            (CONF_HP_MODULATION_ENTITY, "sensor"),
             (CONF_BRINE_IN_ENTITY, "sensor"),
             (CONF_HP_TARGET_TEMP_ENTITY, "sensor"),
             (CONF_COOLING_ACTIVE_ENTITY, ["binary_sensor", "sensor", "switch", "climate"]),
@@ -265,6 +274,14 @@ def _hub_section_entities(profile: HeatSourceProfile) -> tuple[tuple[str, tuple[
     opt_sensors: list[tuple[str, str | list[str]]] = [
         (CONF_HP_HEAT_OUTPUT_ENTITY, "sensor"),
     ]
+    if profile.supports_defrost:
+        opt_sensors.append((CONF_HP_DEFROST_ENTITY, "binary_sensor"))
+    if profile.is_heat_pump:
+        opt_sensors.append((CONF_HP_ELEC_POWER_ENTITY, "sensor"))
+    if profile.is_heat_pump or profile.family == "boiler":
+        opt_sensors.append((CONF_HP_FLOW_RATE_ENTITY, "sensor"))
+    if profile.is_modulating:
+        opt_sensors.append((CONF_HP_MODULATION_ENTITY, "sensor"))
     if profile.supports_brine_sensor:
         opt_sensors.append((CONF_BRINE_IN_ENTITY, "sensor"))
     if profile.supports_curve_control:
@@ -931,13 +948,26 @@ def tuning_schema(
     fields: dict[Any, Any] = {
         vol.Required("always_on_weight", default=t["always_on_weight"]): num_selector(0.0, 30.0, 0.5),
         vol.Required("nominal_hp_power_w", default=t["nominal_hp_power_w"]): num_selector(2000, 30000, 100),
-        vol.Required("min_safe_flow_weight", default=t["min_safe_flow_weight"]): num_selector(0.0, 30.0, 0.5),
-        vol.Required("min_safe_flow_mode", default=t["min_safe_flow_mode"]): select_selector(
-            MIN_SAFE_FLOW_MODES, translation_key="min_safe_flow_mode"
-        ),
-        vol.Required("min_active_flow_weight", default=t["min_active_flow_weight"]): num_selector(0.0, 20.0, 0.5),
-        vol.Required("min_dwell_minutes", default=t["min_dwell_minutes"]): num_selector(5, 120, 5),
     }
+    if profile.is_modulating:
+        min_hp_default = t.get(CONF_MIN_HP_POWER_W)
+        if min_hp_default is None:
+            min_hp_default = round(
+                float(t["nominal_hp_power_w"]) * float(profile.default_min_power_ratio), 0
+            )
+        fields[vol.Optional(CONF_MIN_HP_POWER_W, default=min_hp_default)] = num_selector(
+            0.0, 20000.0, 100.0
+        )
+    fields.update(
+        {
+            vol.Required("min_safe_flow_weight", default=t["min_safe_flow_weight"]): num_selector(0.0, 30.0, 0.5),
+            vol.Required("min_safe_flow_mode", default=t["min_safe_flow_mode"]): select_selector(
+                MIN_SAFE_FLOW_MODES, translation_key="min_safe_flow_mode"
+            ),
+            vol.Required("min_active_flow_weight", default=t["min_active_flow_weight"]): num_selector(0.0, 20.0, 0.5),
+            vol.Required("min_dwell_minutes", default=t["min_dwell_minutes"]): num_selector(5, 120, 5),
+        }
+    )
     if has_curve_ctrl and profile.supports_curve_control:
         fields[vol.Required("hp_curve_control")] = collapsed_section(
             {
@@ -967,12 +997,15 @@ def tuning_schema(
             }
         )
     if has_cooling and profile.supports_cooling:
+        dp_default = t["dew_point_margin_c"]
+        if not t.get("dew_point_margin_overridden") and abs(float(dp_default) - 1.5) < 1e-6:
+            dp_default = profile.default_dew_point_margin_c
         fields[vol.Required("cooling_safety")] = collapsed_section(
             {
                 vol.Required(
                     "dew_point_guard_enabled", default=bool(t["dew_point_guard_enabled"])
                 ): BooleanSelector(),
-                vol.Required("dew_point_margin_c", default=t["dew_point_margin_c"]): num_selector(
+                vol.Required("dew_point_margin_c", default=dp_default): num_selector(
                     0.5, 5.0, 0.1
                 ),
             }

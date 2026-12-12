@@ -89,6 +89,57 @@ def read_bool_opt(hass: HomeAssistant, entity_id: str | None) -> bool | None:
     return str(state.state).lower() == "on"
 
 
+def read_active_state_opt(hass: HomeAssistant, entity_id: str | None) -> bool | None:
+    """Read compressor/heat-source active state from binary_sensor/switch or numeric Hz/RPM sensor."""
+    if not entity_id:
+        return None
+    state = hass.states.get(entity_id)
+    if is_unavailable(state):
+        return None
+    raw = str(state.state).strip()
+    try:
+        val = float(raw)
+        if math.isfinite(val):
+            return val > 0.0
+    except (TypeError, ValueError):
+        pass
+    return raw.lower() in {"on", "true", "active", "running", "heating"}
+
+
+def read_percent_opt(hass: HomeAssistant, entity_id: str | None) -> float | None:
+    """Read a percentage sensor clamped to [0, 100]."""
+    val = read_float(hass, entity_id)
+    if val is None:
+        return None
+    return max(0.0, min(100.0, val))
+
+
+def read_flow_rate_l_min_opt(hass: HomeAssistant, entity_id: str | None) -> float | None:
+    """Read a hydronic flow-rate sensor normalized to L/min."""
+    if not entity_id:
+        return None
+    state = hass.states.get(entity_id)
+    if is_unavailable(state):
+        return None
+    try:
+        val = float(state.state)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val < 0.0:
+        return None
+    attrs = getattr(state, "attributes", None) or {}
+    unit = str(attrs.get("unit_of_measurement", "")).strip().lower().replace(" ", "")
+    if unit in ("l/h", "lph"):
+        return val / 60.0
+    if unit in ("m³/h", "m3/h", "m3h", "m³/hr", "m3/hr"):
+        return val * 1000.0 / 60.0
+    if unit in ("l/s", "lps", "kg/s"):
+        return val * 60.0
+    if unit == "gpm":
+        return val * 3.78541
+    return val
+
+
 def read_cooling_active_opt(hass: HomeAssistant, entity_id: str | None) -> bool | None:
     """Read whether active cooling is running from a binary, sensor, or climate entity."""
     if not entity_id:

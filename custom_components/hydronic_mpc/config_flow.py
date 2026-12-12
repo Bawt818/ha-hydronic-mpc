@@ -216,6 +216,7 @@ class HydronicMPCConfigFlow(ConfigFlow, domain=DOMAIN):
                 hp_modulation_type=profile.modulation_type,
                 hp_target_temp_ref=profile.default_target_temp_ref,
                 post_dhw_bonus_enabled=profile.default_post_dhw_bonus_enabled,
+                dew_point_margin_c=profile.default_dew_point_margin_c,
             ).to_dict()
             return self.async_create_entry(
                 title=self._hub_data.get(CONF_HUB_NAME, DEFAULT_HUB_NAME),
@@ -975,6 +976,8 @@ class HydronicMPCOptionsFlow(OptionsFlow):
 
         if user_input is not None:
             flat = flatten_sections(user_input, TUNING_SECTION_KEYS)
+            if "dew_point_margin_c" in flat:
+                t["dew_point_margin_overridden"] = True
             t.update(flat)
             err = validate_tuning_input(t)
             if err is not None:

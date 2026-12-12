@@ -14,7 +14,10 @@ from engine.heat_source import (  # noqa: E402
     FLOW_HEAT_MIN_DELTA_K,
     FLOW_HEAT_MIN_SUPPLY_C,
     HEAT_SOURCE_PROFILES,
+    estimate_cop,
+    estimate_live_heat_output_w,
     get_heat_source_profile,
+    is_defrost_active,
     is_dhw_active,
     is_heating_active,
     normalize_heat_source_type,
@@ -241,3 +244,59 @@ def test_optimizer_auto_season_mode_off_for_non_cooling_sources():
     warm_tel = _make_telemetry(outdoor_temp=24.0, cooling_active=False, hp_status="")
     assert opt.resolve_season_mode("auto", warm_tel, supports_cooling=True) == "cooling"
     assert opt.resolve_season_mode("auto", warm_tel, supports_cooling=False) == "off"
+
+
+def test_estimate_cop_ashp_vs_gshp_vs_boiler():
+    ashp = get_heat_source_profile("ashp_inverter")
+    gshp = get_heat_source_profile("gshp_fixed")
+    boiler = get_heat_source_profile("boiler")
+
+    assert estimate_cop(boiler, -5.0, 40.0) == 1.0
+    cop_gshp_cold = estimate_cop(gshp, -10.0, 35.0, brine_in_temp=0.0)
+    cop_gshp_warm = estimate_cop(gshp, 12.0, 35.0, brine_in_temp=0.0)
+    assert abs(cop_gshp_cold - cop_gshp_warm) < 1e-6
+
+    cop_ashp_cold = estimate_cop(ashp, -8.0, 35.0)
+    cop_ashp_warm = estimate_cop(ashp, 12.0, 35.0)
+    assert cop_ashp_warm > cop_ashp_cold * 1.25
+
+
+def test_defrost_detection_and_4tier_live_heat_output_cascade():
+    ashp = get_heat_source_profile("ashp_inverter")
+    gshp = get_heat_source_profile("gshp_fixed")
+
+    assert is_defrost_active(ashp, defrost_on=True, hp_status="heating") is True
+    assert is_defrost_active(ashp, defrost_on=False, hp_status="Defrosting") is True
+    assert is_defrost_active(gshp, defrost_on=True, hp_status="defrost") is False
+
+    assert is_heating_active(ashp, active_on=True, hp_status="heating", defrost_active=True) is False
+    assert is_heating_active(ashp, active_on=True, hp_status="defrost") is False
+
+    # Tier 1: direct hp_heat_output_w
+    w1, t1 = estimate_live_heat_output_w(
+        ashp, hp_heat_output_w=6200.0, hp_flow_rate_l_min=20.0, flow_in_temp=35.0, flow_out_temp=30.0
+    )
+    assert (w1, t1) == (6200.0, "heat_output")
+
+    # Tier 2: flow_rate + delta_T (4186 * 18/60 * 4 = 5023.2 W)
+    w2, t2 = estimate_live_heat_output_w(
+        ashp, hp_flow_rate_l_min=18.0, flow_in_temp=34.0, flow_out_temp=30.0, hp_elec_power_w=1500.0
+    )
+    assert t2 == "flow_delta_rate"
+    assert abs(w2 - 5023.2) < 1e-3
+
+    # Tier 3: elec_power * COP
+    w3, t3 = estimate_live_heat_output_w(
+        ashp, hp_elec_power_w=2000.0, outdoor_temp=7.0, flow_in_temp=35.0
+    )
+    assert t3 == "elec_cop"
+    assert 4000.0 < w3 < 12000.0
+
+    # Tier 4: modulation_pct * nominal
+    w4, t4 = estimate_live_heat_output_w(
+        ashp, hp_modulation_pct=40.0, nominal_hp_power_w=10000.0
+    )
+    assert (w4, t4) == (4000.0, "modulation")
+
+    # Tier 5: none
+    assert estimate_live_heat_output_w(ashp) == (None, "none")

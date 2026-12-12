@@ -112,9 +112,13 @@
             "name": "Optional Heat Pump Sensors",
             "data": {
               "hp_heat_output_entity": "Thermal Output Sensor",
+              "hp_defrost_entity": "Defrost Active Sensor",
+              "hp_elec_power_entity": "Electrical Power Input Sensor",
+              "hp_flow_rate_entity": "Hydronic Flow Rate Sensor",
+              "hp_modulation_entity": "Compressor Modulation Sensor (%)",
               "brine_in_entity": "Brine / Source Input Temperature",
               "hp_target_temp_entity": "Heat Pump Target Water Temperature",
-              "cooling_active_entity": "Passive Cooling Active Entity"
+              "cooling_active_entity": "Cooling Active Entity"
             },
             "data_description": {
               "cooling_active_entity": "Binary sensor, switch, sensor, or climate entity indicating active cooling (e.g., switch.hp_cooling)."
@@ -173,6 +177,8 @@
             "name": "Optional Boiler Sensors",
             "data": {
               "hp_heat_output_entity": "Thermal Output Sensor",
+              "hp_flow_rate_entity": "Hydronic Flow Rate Sensor",
+              "hp_modulation_entity": "Burner Modulation Sensor (%)",
               "hp_target_temp_entity": "Boiler Target Flow Temperature"
             }
           },
@@ -330,9 +336,13 @@
             "name": "Optional Heat Pump Sensors",
             "data": {
               "hp_heat_output_entity": "Thermal Output Sensor",
+              "hp_defrost_entity": "Defrost Active Sensor",
+              "hp_elec_power_entity": "Electrical Power Input Sensor",
+              "hp_flow_rate_entity": "Hydronic Flow Rate Sensor",
+              "hp_modulation_entity": "Compressor Modulation Sensor (%)",
               "brine_in_entity": "Brine / Source Input Temperature",
               "hp_target_temp_entity": "Heat Pump Target Water Temperature",
-              "cooling_active_entity": "Passive Cooling Active Entity"
+              "cooling_active_entity": "Cooling Active Entity"
             },
             "data_description": {
               "cooling_active_entity": "Binary sensor, switch, sensor, or climate entity indicating active cooling (e.g., switch.hp_cooling)."
@@ -374,6 +384,8 @@
             "name": "Optional Boiler Sensors",
             "data": {
               "hp_heat_output_entity": "Thermal Output Sensor",
+              "hp_flow_rate_entity": "Hydronic Flow Rate Sensor",
+              "hp_modulation_entity": "Burner Modulation Sensor (%)",
               "hp_target_temp_entity": "Boiler Target Flow Temperature"
             }
           },
@@ -866,6 +878,7 @@
         "data": {
           "always_on_weight": "Always-On Loops Hydraulic Weight",
           "nominal_hp_power_w": "Nominal Heat Pump Output (W)",
+          "min_hp_power_w": "Minimum Modulating Output (W)",
           "min_safe_flow_weight": "Hard Minimum Safe Flow Weight",
           "min_safe_flow_mode": "Minimum Safe Flow Enforcement Mode",
           "min_active_flow_weight": "Soft Minimum Active Flow Weight (Small-Zone Batching)",
@@ -873,6 +886,7 @@
         },
         "data_description": {
           "always_on_weight": "Weight of unvalved always-open loops (0 = no always-open loops; not recommended with NC actuators without physical bypass/buffer).",
+          "min_hp_power_w": "Minimum stable thermal output for modulating heat pumps/boilers. Hydraulic batching and mid-cycle penalties relax to 0 above this demand.",
           "min_safe_flow_weight": "Hard floor on guaranteed flow (AOZ + controlled). Set 0 when always-open loops or a parallel buffer guarantee pump flow.",
           "min_safe_flow_mode": "'Always' keeps flow >= floor even when idle; 'When active' allows all valves closed while idle (requires bypass/buffer/demand relay).",
           "min_active_flow_weight": "Soft batching threshold on active non-AOZ flow (controlled + open uncontrolled) to discourage solo small-zone heating unless significantly cold."

@@ -91,12 +91,14 @@ class DutyCycleLearner:
         has_active_entity: bool,
         has_status_entity: bool,
         update_dt_ref: bool = True,
+        live_heat_output_w: float | None = None,
     ) -> tuple[float | None, str]:
         """Observe instantaneous heating delivery fraction via 4-tier telemetry hierarchy."""
-        if hp_heat_output_w is not None:
+        eff_heat_w = hp_heat_output_w if hp_heat_output_w is not None else live_heat_output_w
+        if eff_heat_w is not None:
             if is_heating_now and not is_dhw_now:
                 denom = max(500.0, float(nominal_hp_power_w))
-                val = clamp(max(0.0, float(hp_heat_output_w)) / denom, 0.0, 1.0)
+                val = clamp(max(0.0, float(eff_heat_w)) / denom, 0.0, 1.0)
                 return (val, "heat_output")
             return (0.0, "heat_output")
 
@@ -149,6 +151,7 @@ class DutyCycleLearner:
         flow_out_temp: float | None,
         has_active_entity: bool,
         has_status_entity: bool,
+        live_heat_output_w: float | None = None,
     ) -> bool:
         """Update outdoor-temperature bins when inside a genuine heating demand window."""
         if self.source_type != profile.source_type:
@@ -164,6 +167,7 @@ class DutyCycleLearner:
             flow_out_temp=flow_out_temp,
             has_active_entity=has_active_entity,
             has_status_entity=has_status_entity,
+            live_heat_output_w=live_heat_output_w,
         )
         self.last_tier = tier
 

@@ -44,6 +44,22 @@ class WindowConfig:
         """Return the resolved HeatSourceProfile for this configuration."""
         return get_heat_source_profile(self.heat_source_type, self.hp_modulation_type)
 
+    def effective_min_hp_power_w(self, profile: HeatSourceProfile | None = None) -> float:
+        """Return minimum modulating thermal output (W), falling back to profile ratio."""
+        if self.min_hp_power_w is not None and self.min_hp_power_w >= 0.0:
+            return float(self.min_hp_power_w)
+        prof = profile or self.heat_source_profile
+        return float(self.nominal_hp_power_w) * float(prof.default_min_power_ratio)
+
+    def effective_dew_point_margin_c(self, profile: HeatSourceProfile | None = None) -> float:
+        """Return dew-point safety margin (°C), defaulting to profile value unless overridden."""
+        if self.dew_point_margin_overridden:
+            return float(self.dew_point_margin_c)
+        prof = profile or self.heat_source_profile
+        if abs(float(self.dew_point_margin_c) - 1.5) < 1e-6:
+            return float(prof.default_dew_point_margin_c)
+        return float(self.dew_point_margin_c)
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> WindowConfig:
         return cls(
@@ -91,6 +107,22 @@ class GainConfig:
         """Return the resolved HeatSourceProfile for this configuration."""
         return get_heat_source_profile(self.heat_source_type, self.hp_modulation_type)
 
+    def effective_min_hp_power_w(self, profile: HeatSourceProfile | None = None) -> float:
+        """Return minimum modulating thermal output (W), falling back to profile ratio."""
+        if self.min_hp_power_w is not None and self.min_hp_power_w >= 0.0:
+            return float(self.min_hp_power_w)
+        prof = profile or self.heat_source_profile
+        return float(self.nominal_hp_power_w) * float(prof.default_min_power_ratio)
+
+    def effective_dew_point_margin_c(self, profile: HeatSourceProfile | None = None) -> float:
+        """Return dew-point safety margin (°C), defaulting to profile value unless overridden."""
+        if self.dew_point_margin_overridden:
+            return float(self.dew_point_margin_c)
+        prof = profile or self.heat_source_profile
+        if abs(float(self.dew_point_margin_c) - 1.5) < 1e-6:
+            return float(prof.default_dew_point_margin_c)
+        return float(self.dew_point_margin_c)
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> GainConfig:
         raw_states = data.get("active_states", ["on", "run", "running", "preheating", "heating"])
@@ -130,6 +162,22 @@ class CouplingConfig:
         """Return the resolved HeatSourceProfile for this configuration."""
         return get_heat_source_profile(self.heat_source_type, self.hp_modulation_type)
 
+    def effective_min_hp_power_w(self, profile: HeatSourceProfile | None = None) -> float:
+        """Return minimum modulating thermal output (W), falling back to profile ratio."""
+        if self.min_hp_power_w is not None and self.min_hp_power_w >= 0.0:
+            return float(self.min_hp_power_w)
+        prof = profile or self.heat_source_profile
+        return float(self.nominal_hp_power_w) * float(prof.default_min_power_ratio)
+
+    def effective_dew_point_margin_c(self, profile: HeatSourceProfile | None = None) -> float:
+        """Return dew-point safety margin (°C), defaulting to profile value unless overridden."""
+        if self.dew_point_margin_overridden:
+            return float(self.dew_point_margin_c)
+        prof = profile or self.heat_source_profile
+        if abs(float(self.dew_point_margin_c) - 1.5) < 1e-6:
+            return float(prof.default_dew_point_margin_c)
+        return float(self.dew_point_margin_c)
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CouplingConfig:
         return cls(
@@ -154,6 +202,22 @@ class PassThroughLink:
     def heat_source_profile(self) -> HeatSourceProfile:
         """Return the resolved HeatSourceProfile for this configuration."""
         return get_heat_source_profile(self.heat_source_type, self.hp_modulation_type)
+
+    def effective_min_hp_power_w(self, profile: HeatSourceProfile | None = None) -> float:
+        """Return minimum modulating thermal output (W), falling back to profile ratio."""
+        if self.min_hp_power_w is not None and self.min_hp_power_w >= 0.0:
+            return float(self.min_hp_power_w)
+        prof = profile or self.heat_source_profile
+        return float(self.nominal_hp_power_w) * float(prof.default_min_power_ratio)
+
+    def effective_dew_point_margin_c(self, profile: HeatSourceProfile | None = None) -> float:
+        """Return dew-point safety margin (°C), defaulting to profile value unless overridden."""
+        if self.dew_point_margin_overridden:
+            return float(self.dew_point_margin_c)
+        prof = profile or self.heat_source_profile
+        if abs(float(self.dew_point_margin_c) - 1.5) < 1e-6:
+            return float(prof.default_dew_point_margin_c)
+        return float(self.dew_point_margin_c)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PassThroughLink:
@@ -202,6 +266,22 @@ class ZoneConfig:
     def heat_source_profile(self) -> HeatSourceProfile:
         """Return the resolved HeatSourceProfile for this configuration."""
         return get_heat_source_profile(self.heat_source_type, self.hp_modulation_type)
+
+    def effective_min_hp_power_w(self, profile: HeatSourceProfile | None = None) -> float:
+        """Return minimum modulating thermal output (W), falling back to profile ratio."""
+        if self.min_hp_power_w is not None and self.min_hp_power_w >= 0.0:
+            return float(self.min_hp_power_w)
+        prof = profile or self.heat_source_profile
+        return float(self.nominal_hp_power_w) * float(prof.default_min_power_ratio)
+
+    def effective_dew_point_margin_c(self, profile: HeatSourceProfile | None = None) -> float:
+        """Return dew-point safety margin (°C), defaulting to profile value unless overridden."""
+        if self.dew_point_margin_overridden:
+            return float(self.dew_point_margin_c)
+        prof = profile or self.heat_source_profile
+        if abs(float(self.dew_point_margin_c) - 1.5) < 1e-6:
+            return float(prof.default_dew_point_margin_c)
+        return float(self.dew_point_margin_c)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ZoneConfig:
@@ -267,6 +347,22 @@ class UncontrolledZoneConfig:
         """Return the resolved HeatSourceProfile for this configuration."""
         return get_heat_source_profile(self.heat_source_type, self.hp_modulation_type)
 
+    def effective_min_hp_power_w(self, profile: HeatSourceProfile | None = None) -> float:
+        """Return minimum modulating thermal output (W), falling back to profile ratio."""
+        if self.min_hp_power_w is not None and self.min_hp_power_w >= 0.0:
+            return float(self.min_hp_power_w)
+        prof = profile or self.heat_source_profile
+        return float(self.nominal_hp_power_w) * float(prof.default_min_power_ratio)
+
+    def effective_dew_point_margin_c(self, profile: HeatSourceProfile | None = None) -> float:
+        """Return dew-point safety margin (°C), defaulting to profile value unless overridden."""
+        if self.dew_point_margin_overridden:
+            return float(self.dew_point_margin_c)
+        prof = profile or self.heat_source_profile
+        if abs(float(self.dew_point_margin_c) - 1.5) < 1e-6:
+            return float(prof.default_dew_point_margin_c)
+        return float(self.dew_point_margin_c)
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> UncontrolledZoneConfig:
         entities = data.get("state_entities", [])
@@ -306,10 +402,12 @@ class TuningConfig:
     hard_overheat_c: float = 0.8
     dew_point_guard_enabled: bool = False
     dew_point_margin_c: float = 1.5
+    dew_point_margin_overridden: bool = False
     cool_solar_lead_c_per_kw: float = 0.4
     heat_source_type: str = "gshp_fixed"
     hp_modulation_type: str = "fixed_speed"  # "fixed_speed" | "inverter" (derived from heat_source_type)
     hp_target_temp_ref: str = "return"  # "return" | "flow"
+    min_hp_power_w: float | None = None
     hp_max_writes_per_day: int = 6
     hp_write_cooldown_hours: float = 3.0
     hp_suppress_offset_k: float = -2.0
@@ -355,6 +453,22 @@ class TuningConfig:
         """Return the resolved HeatSourceProfile for this configuration."""
         return get_heat_source_profile(self.heat_source_type, self.hp_modulation_type)
 
+    def effective_min_hp_power_w(self, profile: HeatSourceProfile | None = None) -> float:
+        """Return minimum modulating thermal output (W), falling back to profile ratio."""
+        if self.min_hp_power_w is not None and self.min_hp_power_w >= 0.0:
+            return float(self.min_hp_power_w)
+        prof = profile or self.heat_source_profile
+        return float(self.nominal_hp_power_w) * float(prof.default_min_power_ratio)
+
+    def effective_dew_point_margin_c(self, profile: HeatSourceProfile | None = None) -> float:
+        """Return dew-point safety margin (°C), defaulting to profile value unless overridden."""
+        if self.dew_point_margin_overridden:
+            return float(self.dew_point_margin_c)
+        prof = profile or self.heat_source_profile
+        if abs(float(self.dew_point_margin_c) - 1.5) < 1e-6:
+            return float(prof.default_dew_point_margin_c)
+        return float(self.dew_point_margin_c)
+
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> TuningConfig:
         if not data:
@@ -384,6 +498,8 @@ class TuningConfig:
                 kwargs[field_name] = int(raw)
             elif isinstance(default_val, str):
                 kwargs[field_name] = str(raw) if raw is not None else default_val
+            elif raw is None:
+                kwargs[field_name] = None
             else:
                 kwargs[field_name] = float(raw)
         kwargs["always_on_weight"] = max(0.0, float(kwargs["always_on_weight"]))
@@ -495,6 +611,11 @@ class TelemetrySnapshot:
     solar_override_wm2: float | None = None
     has_active_entity: bool = True
     has_status_entity: bool = True
+    hp_defrost_on: bool = False
+    hp_elec_power_w: float | None = None
+    hp_flow_rate_l_min: float | None = None
+    hp_modulation_pct: float | None = None
+    has_defrost_entity: bool = False
 
 
 @dataclass

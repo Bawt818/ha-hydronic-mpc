@@ -4225,5 +4225,38 @@ def test_duty_cycle_coordinator_persistence_reset_and_sensor():
     asyncio.run(_run())
 
 
+def test_ashp_inverter_telemetry_units_and_profile_schemas():
+    states_map = {
+        "sensor.flow_lh": ("900", {"unit_of_measurement": "L/h"}),
+        "sensor.flow_m3h": ("1.2", {"unit_of_measurement": "m³/h"}),
+        "sensor.comp_hz": ("45.0", {"unit_of_measurement": "Hz"}),
+        "sensor.comp_hz_zero": ("0", {"unit_of_measurement": "Hz"}),
+    }
+
+    async def _run():
+        HomeAssistant, _ = _install_ha_mocks(states_map)
+        tel_mod = importlib.import_module("custom_components.hydronic_mpc.telemetry")
+        cs_mod = importlib.import_module("custom_components.hydronic_mpc.config_schemas")
+        hs_mod = importlib.import_module("custom_components.hydronic_mpc.engine.heat_source")
+
+        hass = HomeAssistant(states_map)
+        assert abs(tel_mod.read_flow_rate_l_min_opt(hass, "sensor.flow_lh") - 15.0) < 1e-4
+        assert abs(tel_mod.read_flow_rate_l_min_opt(hass, "sensor.flow_m3h") - 20.0) < 1e-4
+        assert tel_mod.read_active_state_opt(hass, "sensor.comp_hz") is True
+        assert tel_mod.read_active_state_opt(hass, "sensor.comp_hz_zero") is False
+
+        ashp_keys = cs_mod.visible_optional_hub_keys(hs_mod.get_heat_source_profile("ashp_inverter"))
+        gshp_keys = cs_mod.visible_optional_hub_keys(hs_mod.get_heat_source_profile("gshp_fixed"))
+        assert "hp_defrost_entity" in ashp_keys
+        assert "hp_modulation_entity" in ashp_keys
+        assert "hp_elec_power_entity" in ashp_keys
+        assert "hp_flow_rate_entity" in ashp_keys
+        assert "brine_in_entity" not in ashp_keys
+        assert "hp_defrost_entity" not in gshp_keys
+        assert "hp_modulation_entity" not in gshp_keys
+
+    asyncio.run(_run())
+
+
 
 

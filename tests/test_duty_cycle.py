@@ -274,3 +274,30 @@ def test_serialization_and_auto_reset_on_source_type_change():
     assert summary["observation_tier"] == "heat_output"
     assert "2C" in summary["bins"]
     assert summary["bins"]["2C"]["hours"] == 16.0
+
+
+def test_duty_cycle_accepts_cascade_live_heat_output():
+    ashp = get_heat_source_profile("ashp_inverter")
+    learner = DutyCycleLearner(ashp.source_type)
+    updated = learner.update(
+        t_out_c=2.0,
+        dt_s=300.0,
+        profile=ashp,
+        nominal_hp_power_w=10000.0,
+        is_heating_now=True,
+        is_dhw_now=False,
+        cooling_active=False,
+        open_ctrl_weight=8.0,
+        total_ctrl_heat_weight=10.0,
+        mean_op_deficit_c=0.8,
+        in_setback_ramp=True,
+        hp_heat_output_w=None,
+        flow_in_temp=34.0,
+        flow_out_temp=30.0,
+        has_active_entity=True,
+        has_status_entity=True,
+        live_heat_output_w=6000.0,
+    )
+    assert updated is True
+    assert learner.last_tier == "heat_output"
+    assert learner.bin_means[2] == pytest.approx(0.60)
