@@ -12,6 +12,7 @@ from .comfort import (
     operative_temperature,
     zone_window_u_pair,
 )
+from .heat_source import is_heating_active
 from .linalg import eye, mat_add, mat_inv, mat_mul, mat_sub, transpose, zeros
 from .models import SystemConfig, TelemetrySnapshot, ZoneEstimate
 from .solar import clear_sky_irradiance, cloud_transmittance, solar_position
@@ -233,7 +234,16 @@ class CoupledThermalObserver:
         valves = [bool(telemetry.valve_open.get(z.id, False)) for z in self.config.zones]
 
         # Strictly zero UFH heat during DHW or idle!
-        is_heating = telemetry.compressor_on and telemetry.hp_status.lower() == "heating"
+        is_heating = is_heating_active(
+            self.config.tuning.heat_source_profile,
+            active_on=telemetry.compressor_on,
+            hp_status=telemetry.hp_status,
+            has_active_entity=telemetry.has_active_entity,
+            has_status_entity=telemetry.has_status_entity,
+            cooling_active=telemetry.cooling_active,
+            flow_in_temp=telemetry.flow_in_temp,
+            flow_out_temp=telemetry.flow_out_temp,
+        )
         if is_heating:
             if (
                 telemetry.hp_heat_output_w is not None
@@ -354,12 +364,13 @@ class CoupledThermalObserver:
                 self._last_q_int_burst_ts[z.id] = now_ts
             self._last_q_int[z.id] = q_int_list[i]
 
-        comp_stable = telemetry.compressor_on == self._last_comp_on
-        self._last_comp_on = telemetry.compressor_on
-        if telemetry.compressor_on:
+        source_active = telemetry.compressor_on or is_heating
+        comp_stable = source_active == self._last_comp_on
+        self._last_comp_on = source_active
+        if source_active:
             self._last_comp_on_ts = now_ts
 
-        if telemetry.compressor_on or not comp_stable:
+        if source_active or not comp_stable:
             global_reason: str | None = "compressor_active"
         elif (now_ts - self._last_comp_on_ts) < ADAPT_COMP_COOLDOWN_S:
             global_reason = "compressor_cooldown"

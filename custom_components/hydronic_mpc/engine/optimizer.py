@@ -43,7 +43,13 @@ from .schedule import ZoneScheduleStep
 class HydronicMPCOptimizer:
     """Evaluates valve schedules over an 8h coupled horizon + passive cooling safety."""
 
-    def resolve_season_mode(self, season_mode: str, telemetry: TelemetrySnapshot) -> str:
+    def resolve_season_mode(
+        self,
+        season_mode: str,
+        telemetry: TelemetrySnapshot,
+        *,
+        supports_cooling: bool = True,
+    ) -> str:
         mode = (season_mode or "auto").lower()
         if mode in ("heating", "cooling", "off"):
             return mode
@@ -52,6 +58,8 @@ class HydronicMPCOptimizer:
             return "cooling"
         if status == "heating" or telemetry.outdoor_temp < 16.0:
             return "heating"
+        if not supports_cooling:
+            return "heating" if telemetry.outdoor_temp < 18.0 else "off"
         return "heating" if telemetry.outdoor_temp < 18.0 else "cooling"
 
     def _build_horizon_inputs(
@@ -134,7 +142,11 @@ class HydronicMPCOptimizer:
     ) -> ControlDecision:
         t_start = time.perf_counter()
         n = len(config.zones)
-        resolved = self.resolve_season_mode(season_mode, telemetry)
+        resolved = self.resolve_season_mode(
+            season_mode,
+            telemetry,
+            supports_cooling=config.tuning.heat_source_profile.supports_cooling,
+        )
         q_int_map = q_int_now or {}
 
         if n == 0 or resolved == "off":

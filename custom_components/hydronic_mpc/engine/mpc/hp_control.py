@@ -317,7 +317,10 @@ def _is_pv_boost_eligible(
     open_uncontrolled_w: float,
 ) -> bool:
     """Return True when PV surplus and open precharge headroom justify a curve boost."""
-    is_inverter = config.tuning.hp_modulation_type == "inverter"
+    profile = config.tuning.heat_source_profile
+    if not profile.supports_pv_boost:
+        return False
+    is_inverter = profile.is_modulating
     if not (
         pv_cov_0 >= 0.70
         and (is_inverter or not telemetry.compressor_on)
@@ -371,7 +374,7 @@ def _compute_base_offset(
     """Layer 1: Compute steady-state / horizon base curve offset (K)."""
     tuning = config.tuning
     no_aoz = max(0.0, tuning.always_on_weight) <= 1e-6
-    is_inverter = tuning.hp_modulation_type == "inverter"
+    is_inverter = tuning.heat_source_profile.is_modulating
     suppress_min = min(0.0, tuning.hp_suppress_offset_k)
     boost_max = max(0.0, tuning.hp_boost_offset_k)
     upper_bound = boost_max if (no_aoz or is_inverter) else 0.0
@@ -494,7 +497,9 @@ def _evaluate_cycle_trim(
     Returns (early_result, bypass_cooldown, bypass_budget).
     """
     tuning = config.tuning
-    shaper_enabled = tuning.cycle_trim_enabled and tuning.hp_modulation_type == "fixed_speed"
+    shaper_enabled = (
+        tuning.cycle_trim_enabled and tuning.heat_source_profile.supports_cycle_trim
+    )
     if not shaper_enabled:
         if cycle_trim_active:
             return None, True, True
@@ -665,6 +670,13 @@ def compute_hp_offset_control(
 ) -> HpControlResult:
     """Compute two-layer bounded HP curve offset recommendation and cycle-trim state."""
     tuning = config.tuning
+    if not tuning.heat_source_profile.supports_curve_control:
+        return HpControlResult(
+            recommended_offset_k=None,
+            cycle_trim_active=False,
+            cycle_trim_offset_k=None,
+            reason="unsupported_heat_source",
+        )
     if telemetry.hp_offset_k is None:
         return HpControlResult(
             recommended_offset_k=None,

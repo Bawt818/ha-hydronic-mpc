@@ -5,6 +5,12 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any
 
+from .heat_source import (
+    HeatSourceProfile,
+    get_heat_source_profile,
+    normalize_heat_source_type,
+)
+
 
 @dataclass
 class WindowConfig:
@@ -32,6 +38,11 @@ class WindowConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    @property
+    def heat_source_profile(self) -> HeatSourceProfile:
+        """Return the resolved HeatSourceProfile for this configuration."""
+        return get_heat_source_profile(self.heat_source_type, self.hp_modulation_type)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> WindowConfig:
@@ -75,6 +86,11 @@ class GainConfig:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+    @property
+    def heat_source_profile(self) -> HeatSourceProfile:
+        """Return the resolved HeatSourceProfile for this configuration."""
+        return get_heat_source_profile(self.heat_source_type, self.hp_modulation_type)
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> GainConfig:
         raw_states = data.get("active_states", ["on", "run", "running", "preheating", "heating"])
@@ -109,6 +125,11 @@ class CouplingConfig:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+    @property
+    def heat_source_profile(self) -> HeatSourceProfile:
+        """Return the resolved HeatSourceProfile for this configuration."""
+        return get_heat_source_profile(self.heat_source_type, self.hp_modulation_type)
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> CouplingConfig:
         return cls(
@@ -128,6 +149,11 @@ class PassThroughLink:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    @property
+    def heat_source_profile(self) -> HeatSourceProfile:
+        """Return the resolved HeatSourceProfile for this configuration."""
+        return get_heat_source_profile(self.heat_source_type, self.hp_modulation_type)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PassThroughLink:
@@ -171,6 +197,11 @@ class ZoneConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    @property
+    def heat_source_profile(self) -> HeatSourceProfile:
+        """Return the resolved HeatSourceProfile for this configuration."""
+        return get_heat_source_profile(self.heat_source_type, self.hp_modulation_type)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ZoneConfig:
@@ -231,6 +262,11 @@ class UncontrolledZoneConfig:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+    @property
+    def heat_source_profile(self) -> HeatSourceProfile:
+        """Return the resolved HeatSourceProfile for this configuration."""
+        return get_heat_source_profile(self.heat_source_type, self.hp_modulation_type)
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> UncontrolledZoneConfig:
         entities = data.get("state_entities", [])
@@ -271,7 +307,8 @@ class TuningConfig:
     dew_point_guard_enabled: bool = False
     dew_point_margin_c: float = 1.5
     cool_solar_lead_c_per_kw: float = 0.4
-    hp_modulation_type: str = "fixed_speed"  # "fixed_speed" | "inverter"
+    heat_source_type: str = "gshp_fixed"
+    hp_modulation_type: str = "fixed_speed"  # "fixed_speed" | "inverter" (derived from heat_source_type)
     hp_target_temp_ref: str = "return"  # "return" | "flow"
     hp_max_writes_per_day: int = 6
     hp_write_cooldown_hours: float = 3.0
@@ -300,8 +337,23 @@ class TuningConfig:
     post_dhw_window_end_minutes: int = 40
     post_dhw_bonus: float = 0.06
 
+    def __post_init__(self) -> None:
+        if (
+            self.heat_source_type == "gshp_fixed"
+            and self.hp_modulation_type == "inverter"
+        ):
+            self.heat_source_type = "gshp_inverter"
+        profile = get_heat_source_profile(self.heat_source_type, self.hp_modulation_type)
+        self.heat_source_type = profile.source_type
+        self.hp_modulation_type = profile.modulation_type
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    @property
+    def heat_source_profile(self) -> HeatSourceProfile:
+        """Return the resolved HeatSourceProfile for this configuration."""
+        return get_heat_source_profile(self.heat_source_type, self.hp_modulation_type)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> TuningConfig:
@@ -338,8 +390,12 @@ class TuningConfig:
         kwargs["min_safe_flow_weight"] = max(0.0, float(kwargs["min_safe_flow_weight"]))
         if kwargs["min_safe_flow_mode"] not in ("always", "when_active"):
             kwargs["min_safe_flow_mode"] = "always"
-        if kwargs["hp_modulation_type"] not in ("fixed_speed", "inverter"):
-            kwargs["hp_modulation_type"] = "fixed_speed"
+        resolved_source = normalize_heat_source_type(
+            migrated.get("heat_source_type"),
+            migrated.get("hp_modulation_type"),
+        )
+        kwargs["heat_source_type"] = resolved_source
+        kwargs["hp_modulation_type"] = get_heat_source_profile(resolved_source).modulation_type
         if kwargs["hp_target_temp_ref"] not in ("return", "flow"):
             kwargs["hp_target_temp_ref"] = "return"
         kwargs["hp_max_writes_per_day"] = max(0, int(kwargs["hp_max_writes_per_day"]))
@@ -437,6 +493,8 @@ class TelemetrySnapshot:
     seconds_since_dhw_end: float | None = None
     uncontrolled_valve_open: dict[str, bool] = field(default_factory=dict)
     solar_override_wm2: float | None = None
+    has_active_entity: bool = True
+    has_status_entity: bool = True
 
 
 @dataclass

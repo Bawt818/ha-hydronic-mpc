@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 import math
 
 from ..comfort import OperativeTempCoeffs, clamp, prepare_operative_temp_coeffs, zone_window_u_pair
+from ..heat_source import is_dhw_active, is_heating_active
 from ..models import SystemConfig, TelemetrySnapshot
 from ..observer import CoupledThermalObserver
 from ..schedule import ZoneScheduleStep
@@ -206,12 +207,27 @@ def build_heating_context(
         telemetry.outdoor_temp < tuning.cold_outdoor_thresh_c
         and mean_ghi < tuning.low_solar_thresh_wm2
     )
-    is_heating_now = telemetry.compressor_on and telemetry.hp_status.lower() == "heating"
-    is_dhw_now = telemetry.compressor_on and telemetry.hp_status.lower() in DHW_STATUSES
+    profile = tuning.heat_source_profile
+    is_heating_now = is_heating_active(
+        profile,
+        active_on=telemetry.compressor_on,
+        hp_status=telemetry.hp_status,
+        has_active_entity=telemetry.has_active_entity,
+        has_status_entity=telemetry.has_status_entity,
+        cooling_active=telemetry.cooling_active,
+        flow_in_temp=telemetry.flow_in_temp,
+        flow_out_temp=telemetry.flow_out_temp,
+    )
+    is_dhw_now = is_dhw_active(
+        profile,
+        active_on=telemetry.compressor_on,
+        hp_status=telemetry.hp_status,
+    )
 
     post_dhw_frac = 0.0
     if (
-        tuning.post_dhw_bonus_enabled
+        profile.supports_dhw_status
+        and tuning.post_dhw_bonus_enabled
         and tuning.post_dhw_bonus > 0.0
         and not is_heating_now
         and not is_dhw_now
@@ -384,8 +400,10 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
         phase_h = ["off"] * n_steps
 
     t_out_mean = sum(ctx.t_out_h) / max(1, len(ctx.t_out_h))
+    # Smooth 6h historical outdoor EMA with a 25% forecast horizon nudge
+    t_out_setback_ref = 0.75 * ctx.t_out_wall_0 + 0.25 * t_out_mean
     cold_setback_scale = (
-        clamp(0.25 + 0.75 * ((t_out_mean + 5.0) / 10.0), 0.25, 1.0)
+        clamp(0.35 + 0.65 * ((t_out_setback_ref + 7.0) / 10.0), 0.35, 1.0)
         if ctx.adaptive_cold_setback
         else 1.0
     )
