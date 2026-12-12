@@ -977,7 +977,10 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         if user_input is not None:
             flat = flatten_sections(user_input, TUNING_SECTION_KEYS)
             if "dew_point_margin_c" in flat:
-                t["dew_point_margin_overridden"] = True
+                profile = get_heat_source_profile(cur_source, t.get("hp_modulation_type"))
+                t["dew_point_margin_overridden"] = (
+                    abs(float(flat["dew_point_margin_c"]) - float(profile.default_dew_point_margin_c)) > 1e-6
+                )
             t.update(flat)
             err = validate_tuning_input(t)
             if err is not None:

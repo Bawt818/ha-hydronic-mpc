@@ -190,7 +190,11 @@ class HydronicMPCOptimizer:
         )
 
         if resolved == "cooling":
-            pv_surplus_0 = pv_surplus_h[0] if pv_surplus_h else _compute_pv_surplus_now(telemetry)
+            pv_surplus_0 = (
+                pv_surplus_h[0]
+                if pv_surplus_h
+                else _compute_pv_surplus_now(telemetry, config.tuning)
+            )
             return self._decide_cooling(
                 config,
                 observer,

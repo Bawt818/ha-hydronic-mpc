@@ -831,10 +831,7 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
                         continue
                     cop_bump = min(0.45, tuning.hard_overheat_c, 1.5 * (cop_ratio - 1.08))
                     if cop_bump > 0.0:
-                        cap_hi = comfort_h[k][i] + max(tuning.hard_overheat_c, 0.45)
-                        high_h[k][i] = min(
-                            cap_hi, max(high_h[k][i], comfort_h[k][i] + cop_bump)
-                        )
+                        high_h[k][i] = max(high_h[k][i], comfort_h[k][i] + cop_bump)
 
     return ComfortBounds(
         pv_cov_h=pv_cov_h,

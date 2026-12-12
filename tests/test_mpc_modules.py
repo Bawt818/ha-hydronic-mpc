@@ -2145,6 +2145,46 @@ def test_ashp_active_cooling_margin_pv_precool_and_no_flow_reason():
     assert dec2.dew_point_locked["living"] is True
     assert dec2.recommended_valves["living"] is False
 
+    # 3) Empty-forecast cooling fallback calls _compute_pv_surplus_now(telemetry, config.tuning) without TypeError
+    dec_empty = HydronicMPCOptimizer().decide(
+        cfg, obs, tel_no_flow, [], {"living": False}, {"living": 0.0}, t0.timestamp(), season_mode="cooling"
+    )
+    assert dec_empty.reason == "active_cooling_no_flow_temp"
+
+    # 4) Non-Tuning dataclasses must not expose TuningConfig helper methods
+    from engine.models import WindowConfig, GainConfig, CouplingConfig, PassThroughLink, UncontrolledZoneConfig
+    for cls_obj in (WindowConfig, GainConfig, CouplingConfig, PassThroughLink, ZoneConfig, UncontrolledZoneConfig):
+        assert not hasattr(cls_obj, "effective_min_hp_power_w")
+        assert not hasattr(cls_obj, "heat_source_profile")
+
+    # 5) High-COP ceiling bump must never clamp down higher PV precharge bounds
+    from engine.mpc.bounds import build_comfort_bounds, build_heating_context
+    z_pv = ZoneConfig(
+        id="living",
+        name="Living",
+        temp_entity="sensor.t_liv",
+        valve_entities=["switch.v_liv"],
+        hydraulic_weight=4.0,
+        target_heat_c=21.0,
+        pv_precharge_max_c=1.5,  # > hard_overheat_c (0.8)
+    )
+    cfg_pv = SystemConfig(
+        latitude=52.23,
+        longitude=21.01,
+        zones=[z_pv],
+        tuning=TuningConfig(heat_source_type="ashp_inverter", pv_installed_kwp=8.0, hard_overheat_c=0.8),
+    )
+    obs_pv = CoupledThermalObserver(cfg_pv, {"living": 21.0})
+    t_out_h = [-2.0] * 4 + [11.0] * 12
+    hours = [(t0 + timedelta(minutes=30 * k)).hour + (t0 + timedelta(minutes=30 * k)).minute / 60.0 for k in range(16)]
+    pv_h = [4000.0] * 16
+    ctx_pv = build_heating_context(
+        cfg_pv, obs_pv, tel_no_flow, t_out_h, [[0.0]] * 16, [[0.0]] * 16, 0.0, hours, pv_h,
+        True, {"living": True}, {"living": 0.0}, t0.timestamp(),
+    )
+    b_pv = build_comfort_bounds(ctx_pv)
+    assert b_pv.high_h[12][0] > 21.0 + 1.0
+
 
 
 

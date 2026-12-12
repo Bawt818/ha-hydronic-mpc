@@ -761,9 +761,11 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         defrost_ent = self._hub_val(CONF_HP_DEFROST_ENTITY)
         hp_defrost_raw = read_bool_opt(hass, defrost_ent)
         hp_defrost_on = bool(hp_defrost_raw) if hp_defrost_raw is not None else False
-        hp_elec_power_w = read_power_w(hass, self._hub_val(CONF_HP_ELEC_POWER_ENTITY))
+        elec_ent = self._hub_val(CONF_HP_ELEC_POWER_ENTITY)
+        hp_elec_power_w = read_power_w(hass, elec_ent)
         hp_flow_rate_l_min = read_flow_rate_l_min_opt(hass, self._hub_val(CONF_HP_FLOW_RATE_ENTITY))
-        hp_modulation_pct = read_percent_opt(hass, self._hub_val(CONF_HP_MODULATION_ENTITY))
+        mod_ent = self._hub_val(CONF_HP_MODULATION_ENTITY)
+        hp_modulation_pct = read_percent_opt(hass, mod_ent)
 
         comp_ent = self._hub_val(CONF_COMPRESSOR_ENTITY)
         comp_raw = read_active_state_opt(hass, comp_ent)
@@ -779,6 +781,8 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             elec_thresh = max(150.0, 0.03 * float(self.system_config.tuning.nominal_hp_power_w))
             comp_on = hp_elec_power_w > elec_thresh
             self._last_comp_on = comp_on
+        elif mod_ent or elec_ent:
+            comp_on = self._last_comp_on
         else:
             comp_on = False
 
@@ -1044,7 +1048,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             has_status_entity=telemetry.has_status_entity,
             live_heat_output_w=live_heat_w,
         )
-        if not is_heating_now:
+        if not is_heating_now and not defrost_now:
             self._mid_cycle_closed_ts.clear()
         else:
             for z in self.system_config.zones:

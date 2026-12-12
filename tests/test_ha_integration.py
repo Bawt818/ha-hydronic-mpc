@@ -4308,6 +4308,40 @@ def test_coordinator_preserves_cycle_timers_across_defrost():
         assert abs(h_age_2 - 1500.0) < 1e-4
         assert abs(c_age_2 - 1500.0) < 1e-4
 
+        # Derived comp_on from hp_modulation_entity holds _last_comp_on when sensor goes unavailable
+        entry_mod = ConfigEntry(
+            "entry_mod_unavail",
+            {
+                "hub_name": "Test",
+                "heat_source_type": "ashp_inverter",
+                "hp_status_entity": "sensor.hp_status",
+                "hp_modulation_entity": "sensor.hp_mod",
+                "outdoor_temp_entity": "sensor.t_out",
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.t_liv",
+                        "valve_entities": ["switch.liv_1"],
+                        "hydraulic_weight": 3.0,
+                    }
+                ],
+                "tuning": {"heat_source_type": "ashp_inverter"},
+            },
+        )
+        from datetime import datetime, timezone
+        states_map["sensor.hp_mod"] = ("45", {"unit_of_measurement": "%"})
+        coord_mod_inst = coord_mod.HydronicMPCCoordinator(hass, entry_mod)
+        snap1 = coord_mod_inst._build_telemetry_snapshot(
+            datetime.fromtimestamp(t0, tz=timezone.utc), t0, 1.0, 50.0, "cloudy"
+        )
+        assert snap1.compressor_on is True
+        states_map["sensor.hp_mod"] = ("unavailable", {})
+        snap2 = coord_mod_inst._build_telemetry_snapshot(
+            datetime.fromtimestamp(t0 + 300.0, tz=timezone.utc), t0 + 300.0, 1.0, 50.0, "cloudy"
+        )
+        assert snap2.compressor_on is True
+
     asyncio.run(_run())
 
 
