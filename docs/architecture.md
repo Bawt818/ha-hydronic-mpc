@@ -10,6 +10,7 @@ Hydronic Coupled MPC is implemented in **pure Python with zero external runtime 
 
 The `HydronicMPCCoordinator` (`coordinator.py`) runs every **5 minutes** (`UPDATE_INTERVAL_MINUTES = 5`) and also subscribes to state-change listeners on `compressor_entity`, `hp_status_entity`, and `cooling_active_entity` for prompt cycle-edge reactions. Home Assistant I/O bridges are split cleanly from the pure-Python `engine/` package:
 - `telemetry.py` — live HA state readers (temperatures, valves, shutters, internal gains, solar pyranometer scaling)
+- `engine/heat_source.py` — `HeatSourceProfile` capability registry (`gshp_fixed`, `gshp_inverter`, `ashp_inverter`, `ashp_fixed`, `boiler`, `district_shared`), legacy migration (`normalize_heat_source_type`), and centralized `is_heating_active()` / `is_dhw_active()` detection (including supply/return $\Delta T \ge 1.5\text{ K}$ fallback at supply $\ge 25.0\text{ °C}$ for `boiler` and `district_shared`)
 - `weather.py` — `WeatherForecastFetcher` caching `weather.get_forecasts` for 15 minutes (with preferred forecast-type memory, 60-second failure retry backoff, and 1-hour stale-grace fallback) while still reading live outdoor temperature, cloud cover, and weather condition every tick
 - `schedule_bridge.py` — Scheduler Card switch auto-discovery and native HA `schedule.*` horizon resolution
 - `gain_history.py` — daily non-blocking Recorder loader (`get_significant_states` + `statistics_during_period`) refreshing per-source internal heat gain persistence profiles

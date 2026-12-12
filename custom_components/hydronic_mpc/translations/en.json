@@ -1,5 +1,15 @@
 {
   "selector": {
+    "heat_source_type": {
+      "options": {
+        "gshp_fixed": "Fixed-Speed Ground-Source Heat Pump (GSHP)",
+        "gshp_inverter": "Inverter Ground-Source Heat Pump (GSHP)",
+        "ashp_inverter": "Inverter Air-Source Heat Pump (ASHP)",
+        "ashp_fixed": "Fixed-Speed Air-Source Heat Pump (ASHP)",
+        "boiler": "Conventional Boiler (Gas / Oil / Pellet / Electric)",
+        "district_shared": "District Heating / Shared Central Plant (Manifold Pump)"
+      }
+    },
     "hp_modulation_type": {
       "options": {
         "fixed_speed": "Fixed-Speed (On/Off)",
@@ -57,9 +67,19 @@
     }
   },
   "config": {
+    "error": {
+      "missing_heating_telemetry": "Provide either an active heating entity (burner/pump binary sensor or switch) OR both Supply and Return temperature sensors."
+    },
     "step": {
       "user": {
-        "title": "Hydronic Coupled MPC Hub",
+        "title": "Select Heat Source",
+        "description": "Choose the primary heat source supplying your underfloor heating manifold. This tailors the required sensors, defaults, and control options.",
+        "data": {
+          "heat_source_type": "Heat Source Type"
+        }
+      },
+      "hub_hp": {
+        "title": "Hydronic Coupled MPC Hub (Heat Pump)",
         "description": "Configure your core heat pump telemetry, outdoor sensor, and hydraulics.",
         "data": {
           "hub_name": "Hub Name",
@@ -93,7 +113,7 @@
             "data": {
               "hp_heat_output_entity": "Thermal Output Sensor",
               "brine_in_entity": "Brine / Source Input Temperature",
-              "hp_target_temp_entity": "Heat Pump Target Return Temperature",
+              "hp_target_temp_entity": "Heat Pump Target Water Temperature",
               "cooling_active_entity": "Passive Cooling Active Entity"
             },
             "data_description": {
@@ -114,6 +134,107 @@
             },
             "data_description": {
               "hp_offset_entity": "Writable number entity for parallel curve shift in K (e.g., number.hp_curve_offset)."
+            }
+          }
+        }
+      },
+      "hub_boiler": {
+        "title": "Hydronic Coupled MPC Hub (Boiler)",
+        "description": "Configure your boiler telemetry, outdoor sensor, and hydraulics. Provide either a burner/heating active entity OR both Supply and Return temperature sensors.",
+        "data": {
+          "hub_name": "Hub Name",
+          "compressor_entity": "Burner / Heating Active Entity (Optional)",
+          "hp_status_entity": "Boiler Status / Operating Mode Sensor (Optional)",
+          "outdoor_temp_entity": "Outdoor Temperature Sensor",
+          "weather_entity": "Weather Forecast Entity",
+          "flow_in_entity": "Supply Temperature Sensor",
+          "flow_out_entity": "Return Temperature Sensor",
+          "always_on_weight": "Always-On Loops Hydraulic Weight",
+          "nominal_hp_power_w": "Nominal Boiler Output (W)"
+        },
+        "data_description": {
+          "compressor_entity": "Binary sensor or switch indicating active space heating. If omitted, active heating is detected from Supply >= 25 °C and Supply - Return >= 1.5 K.",
+          "always_on_weight": "Total hydraulic weight of unvalved always-open loops (e.g., bathrooms, hallways). Leave the default if unsure and refine later via Auto-Calibrate, or set to 0 if your manifold has a bypass or buffer."
+        },
+        "sections": {
+          "min_flow_safety": {
+            "name": "Minimum Flow Safety (For Systems Without Enough Always-Open Loops)",
+            "description": "Software floor on total guaranteed open flow (AOZ + controlled zones). Does not replace physical safeguards.",
+            "data": {
+              "min_safe_flow_weight": "Hard Minimum Safe Flow Weight",
+              "min_safe_flow_mode": "Minimum Safe Flow Enforcement Mode"
+            },
+            "data_description": {
+              "min_safe_flow_weight": "Total guaranteed flow weight (AOZ + controlled) below which the controller will not drop.",
+              "min_safe_flow_mode": "'When active' allows closing all valves while idle; use 'Always' if the pump runs continuously."
+            }
+          },
+          "optional_hp_sensors": {
+            "name": "Optional Boiler Sensors",
+            "data": {
+              "hp_heat_output_entity": "Thermal Output Sensor",
+              "hp_target_temp_entity": "Boiler Target Flow Temperature"
+            }
+          },
+          "weather_overrides": {
+            "name": "Weather & Solar Overrides",
+            "data": {
+              "cloud_coverage_entity": "Cloud Coverage Sensor (%)",
+              "solar_irradiance_entity": "Solar Irradiance Sensor (W/m²)"
+            }
+          },
+          "hp_curve_control": {
+            "name": "Boiler Flow Curve / Offset Control",
+            "data": {
+              "hp_offset_entity": "Boiler Curve / Target Offset Entity"
+            },
+            "data_description": {
+              "hp_offset_entity": "Writable number entity for parallel curve shift in K (if supported by your boiler integration)."
+            }
+          }
+        }
+      },
+      "hub_shared": {
+        "title": "Hydronic Coupled MPC Hub (District / Shared Plant)",
+        "description": "Configure your manifold telemetry, outdoor sensor, and hydraulics. Provide either a UFH circulation pump entity OR both Supply and Return temperature sensors.",
+        "data": {
+          "hub_name": "Hub Name",
+          "compressor_entity": "UFH Circulation Pump Entity (Optional)",
+          "outdoor_temp_entity": "Outdoor Temperature Sensor",
+          "weather_entity": "Weather Forecast Entity",
+          "flow_in_entity": "Supply Temperature Sensor",
+          "flow_out_entity": "Return Temperature Sensor",
+          "always_on_weight": "Always-On Loops Hydraulic Weight",
+          "nominal_hp_power_w": "Nominal Manifold Thermal Capacity (W)"
+        },
+        "data_description": {
+          "compressor_entity": "Binary sensor or switch indicating when your manifold circulation pump is running. If omitted, active heating is detected from Supply >= 25 °C and Supply - Return >= 1.5 K.",
+          "always_on_weight": "Total hydraulic weight of unvalved always-open loops (e.g., bathrooms, hallways)."
+        },
+        "sections": {
+          "min_flow_safety": {
+            "name": "Minimum Flow Safety (For Systems Without Enough Always-Open Loops)",
+            "description": "Software floor on total guaranteed open flow (AOZ + controlled zones). Does not replace physical safeguards.",
+            "data": {
+              "min_safe_flow_weight": "Hard Minimum Safe Flow Weight",
+              "min_safe_flow_mode": "Minimum Safe Flow Enforcement Mode"
+            },
+            "data_description": {
+              "min_safe_flow_weight": "Total guaranteed flow weight (AOZ + controlled) below which the controller will not drop.",
+              "min_safe_flow_mode": "'When active' allows closing all valves while idle; use 'Always' if the manifold pump runs continuously."
+            }
+          },
+          "optional_hp_sensors": {
+            "name": "Optional Manifold Sensors",
+            "data": {
+              "hp_heat_output_entity": "Thermal Output / Heat Meter Sensor"
+            }
+          },
+          "weather_overrides": {
+            "name": "Weather & Solar Overrides",
+            "data": {
+              "cloud_coverage_entity": "Cloud Coverage Sensor (%)",
+              "solar_irradiance_entity": "Solar Irradiance Sensor (W/m²)"
             }
           }
         }
@@ -156,7 +277,7 @@
             },
             "data_description": {
               "schedule_entity": "Optional HA Schedule helper (e.g., schedule.office). Leave empty to follow Scheduler Card or hub default.",
-              "adaptive_cold_setback": "Shrinks Eco drop in cold weather (below 5 °C) for faster recovery. Turn off for bedrooms that should always cool fully to Eco."
+              "adaptive_cold_setback": "Shrinks Eco drop in cold weather (below 3 °C) for faster recovery. Turn off for bedrooms that should always cool fully to Eco."
             }
           }
         }
@@ -172,7 +293,8 @@
       "same_pass_through_zone": "Receiving zone and active flow source must be different.",
       "missing_state_entities": "Select at least one switch, binary sensor, or climate entity that indicates when this zone is open.",
       "calibration_failed": "Calibration could not complete — see details above.",
-      "calibration_no_backup": "No pre-calibration backup snapshot is available to revert."
+      "calibration_no_backup": "No pre-calibration backup snapshot is available to revert.",
+      "missing_heating_telemetry": "Provide either an active heating entity (burner/pump binary sensor or switch) OR both Supply and Return temperature sensors."
     },
     "step": {
       "init": {
@@ -183,7 +305,7 @@
           "manage_windows": "Manage Windows & Shutters",
           "manage_gains": "Manage Internal Heat Gains",
           "manage_couplings": "Manage Inter-Room Couplings",
-          "hub_settings": "Hub & Heat Pump Entities",
+          "hub_settings": "Hub & Heat Source Entities",
           "schedule_pv": "Schedule & PV Self-Consumption",
           "tuning": "Optimizer & Safety Tuning",
           "calibrate_model": "Auto-Calibrate Model from History",
@@ -191,8 +313,10 @@
         }
       },
       "hub_settings": {
-        "title": "Hub & Heat Pump Entities",
+        "title": "Hub & Heat Source Entities (Heat Pump)",
+        "description": "Changing the heat source type immediately reloads this form with the matching entity fields.",
         "data": {
+          "heat_source_type": "Heat Source Type",
           "hub_name": "Hub Name",
           "compressor_entity": "Compressor Binary Sensor",
           "hp_status_entity": "Heat Pump Status Sensor",
@@ -207,7 +331,7 @@
             "data": {
               "hp_heat_output_entity": "Thermal Output Sensor",
               "brine_in_entity": "Brine / Source Input Temperature",
-              "hp_target_temp_entity": "Heat Pump Target Return Temperature",
+              "hp_target_temp_entity": "Heat Pump Target Water Temperature",
               "cooling_active_entity": "Passive Cooling Active Entity"
             },
             "data_description": {
@@ -228,6 +352,73 @@
             },
             "data_description": {
               "hp_offset_entity": "Writable number entity for parallel curve shift in K (e.g., number.hp_curve_offset)."
+            }
+          }
+        }
+      },
+      "hub_settings_boiler": {
+        "title": "Hub & Heat Source Entities (Boiler)",
+        "description": "Provide either a burner/heating active entity OR both Supply and Return temperature sensors. Changing the heat source type reloads this form.",
+        "data": {
+          "heat_source_type": "Heat Source Type",
+          "hub_name": "Hub Name",
+          "compressor_entity": "Burner / Heating Active Entity (Optional)",
+          "hp_status_entity": "Boiler Status / Operating Mode Sensor (Optional)",
+          "outdoor_temp_entity": "Outdoor Temperature Sensor",
+          "weather_entity": "Weather Forecast Entity",
+          "flow_in_entity": "Supply Temperature Sensor",
+          "flow_out_entity": "Return Temperature Sensor"
+        },
+        "sections": {
+          "optional_hp_sensors": {
+            "name": "Optional Boiler Sensors",
+            "data": {
+              "hp_heat_output_entity": "Thermal Output Sensor",
+              "hp_target_temp_entity": "Boiler Target Flow Temperature"
+            }
+          },
+          "weather_overrides": {
+            "name": "Weather & Solar Overrides",
+            "data": {
+              "cloud_coverage_entity": "Cloud Coverage Sensor (%)",
+              "solar_irradiance_entity": "Solar Irradiance Sensor (W/m²)"
+            }
+          },
+          "hp_curve_control": {
+            "name": "Boiler Flow Curve / Offset Control",
+            "data": {
+              "hp_offset_entity": "Boiler Curve / Target Offset Entity"
+            },
+            "data_description": {
+              "hp_offset_entity": "Writable number entity for parallel curve shift in K (if supported by your boiler integration)."
+            }
+          }
+        }
+      },
+      "hub_settings_shared": {
+        "title": "Hub & Heat Source Entities (District / Shared Plant)",
+        "description": "Provide either a UFH circulation pump entity OR both Supply and Return temperature sensors. Changing the heat source type reloads this form.",
+        "data": {
+          "heat_source_type": "Heat Source Type",
+          "hub_name": "Hub Name",
+          "compressor_entity": "UFH Circulation Pump Entity (Optional)",
+          "outdoor_temp_entity": "Outdoor Temperature Sensor",
+          "weather_entity": "Weather Forecast Entity",
+          "flow_in_entity": "Supply Temperature Sensor",
+          "flow_out_entity": "Return Temperature Sensor"
+        },
+        "sections": {
+          "optional_hp_sensors": {
+            "name": "Optional Manifold Sensors",
+            "data": {
+              "hp_heat_output_entity": "Thermal Output / Heat Meter Sensor"
+            }
+          },
+          "weather_overrides": {
+            "name": "Weather & Solar Overrides",
+            "data": {
+              "cloud_coverage_entity": "Cloud Coverage Sensor (%)",
+              "solar_irradiance_entity": "Solar Irradiance Sensor (W/m²)"
             }
           }
         }
@@ -279,7 +470,7 @@
             },
             "data_description": {
               "schedule_entity": "Optional HA Schedule helper (e.g., schedule.office). Leave empty to follow Scheduler Card or hub default.",
-              "adaptive_cold_setback": "Shrinks Eco drop in cold weather (below 5 °C) for faster recovery. Turn off for bedrooms that should always cool fully to Eco."
+              "adaptive_cold_setback": "Shrinks Eco drop in cold weather (below 3 °C) for faster recovery. Turn off for bedrooms that should always cool fully to Eco."
             }
           }
         }
@@ -326,7 +517,7 @@
             },
             "data_description": {
               "schedule_entity": "Optional HA Schedule helper (e.g., schedule.office). Leave empty to follow Scheduler Card or hub default.",
-              "adaptive_cold_setback": "Shrinks Eco drop in cold weather (below 5 °C) for faster recovery. Turn off for bedrooms that should always cool fully to Eco."
+              "adaptive_cold_setback": "Shrinks Eco drop in cold weather (below 3 °C) for faster recovery. Turn off for bedrooms that should always cool fully to Eco."
             }
           }
         }
@@ -690,7 +881,6 @@
           "hp_curve_control": {
             "name": "Heat Pump Curve / Target Offset",
             "data": {
-              "hp_modulation_type": "Heat Pump Modulation Type",
               "hp_target_temp_ref": "Target Water Temperature Reference",
               "hp_max_writes_per_day": "Max Curve Writes per 24h (0 = unlimited)",
               "hp_write_cooldown_hours": "Curve Write Cooldown (hours, 0 = none)",

@@ -9,20 +9,21 @@ After initial setup, open **Settings → Devices & Services → Hydronic Coupled
 
 ---
 
-## 1. Hub & Heat Pump Entities
+## 1. Hub & Heat Source Entities
 
-Core telemetry for the heat pump, outdoor weather, and optional curve control.
+Core telemetry for the heat source, outdoor weather, and optional curve control. You can switch **Heat Source Type** (`heat_source_type`) at any time here; saving a new type immediately reloads the form with matching fields and capabilities (`gshp_fixed`, `gshp_inverter`, `ashp_inverter`, `ashp_fixed`, `boiler`, `district_shared`).
 
-### Core Fields (Required)
+### Core Fields
 
 | Field | Key | Description |
 | :--- | :--- | :--- |
+| **Heat Source Type** | `heat_source_type` | Primary heat source (`gshp_fixed`, `gshp_inverter`, `ashp_inverter`, `ashp_fixed`, `boiler`, `district_shared`). Shown at top of Hub Settings in Options Flow. |
 | **Hub Name** | `hub_name` | Friendly name for the central hub device. |
-| **Compressor Binary Sensor** | `compressor_entity` | `binary_sensor.*` indicating whether the compressor is running. |
-| **Heat Pump Status Sensor** | `hp_status_entity` | `sensor.*` reporting mode (`heating`, `hot_water`, `cooling`, `no_request`, etc.). Ensures DHW cycles never count as UFH heat. |
+| **Active Heating Entity** | `compressor_entity` | `binary_sensor.*` (required for HPs) or `binary_sensor.*`/`switch.*` (optional for `boiler` and `district_shared` if Supply + Return sensors are configured). |
+| **Status Sensor** | `hp_status_entity` | `sensor.*` reporting mode (`heating`, `hot_water`, `cooling`, `no_request`, etc.). Required for HPs, optional for `boiler`, omitted for `district_shared`. |
 | **Outdoor Temperature Sensor** | `outdoor_temp_entity` | `sensor.*` for live outdoor temperature (°C). |
 | **Weather Forecast Entity** | `weather_entity` | `weather.*` providing hourly forecasts for the 8-hour MPC horizon. |
-| **Supply Temperature Sensor** | `flow_in_entity` | `sensor.*` for UFH supply water temperature (°C). Used for dew-point guard and diagnostics. |
+| **Supply Temperature Sensor** | `flow_in_entity` | `sensor.*` for UFH supply water temperature (°C). Required (with `flow_out_entity`) for `boiler`/`district_shared` if no active entity is set; also used for dew-point guard. |
 | **Return Temperature Sensor** | `flow_out_entity` | `sensor.*` for UFH return water temperature (°C). |
 
 ### Optional Heat Pump Sensors
@@ -84,7 +85,7 @@ Add, edit, or remove controlled UFH zones, or open **Manage Uncontrolled Zones**
 | **Zone Schedule Override** | `schedule_entity` | *(none)* | Optional HA `schedule.*` helper for this room. Leave empty to use auto-discovered HACS Scheduler Card or the hub default schedule. |
 | **Cooling Priority Offset (°C)** | `cooling_priority_offset_c` | `0.0` | Biases passive cooling priority toward or away from this zone. |
 | **Max PV Pre-Charge Overheat (°C)** | `pv_precharge_max_c` | `0.35` | Maximum °C above Comfort target allowed when storing daytime PV surplus in this room's slab (`0.0` disables PV pre-charging for this room). |
-| **Reduce Eco Setback in Cold Weather** | `adaptive_cold_setback` | `true` | Shrinks Eco setback linearly from `+5 °C` to `-5 °C` (down to `max(25% × setback, 0.1 °C)`) for faster recovery. Turn **off** for bedrooms that should always cool fully to Eco. |
+| **Reduce Eco Setback in Cold Weather** | `adaptive_cold_setback` | `true` | Shrinks Eco setback linearly from `+3 °C` to `-7 °C` (down to `max(35% × setback, 0.1 °C)`) using a 6 h smoothed outdoor temperature with a 25% forecast nudge. Turn **off** for bedrooms that should always cool fully to Eco. |
 
 ### Manage Uncontrolled Zones *(Optional)*
 
@@ -191,8 +192,7 @@ See [Scheduling & PV Pre-Charging](scheduling-and-pv.md) for full behavioral det
 | **Core Hydraulics** | Minimum Safe Flow Enforcement Mode | `min_safe_flow_mode` | `always` |
 | **Core Hydraulics** | Soft Minimum Active Flow Weight (Small-Zone Batching) | `min_active_flow_weight` | `2.5` |
 | **Core Hydraulics** | Minimum Valve Dwell Time (minutes) | `min_dwell_minutes` | `25` |
-| **HP Curve Control** | Heat Pump Modulation Type | `hp_modulation_type` | `fixed_speed` |
-| **HP Curve Control** | Target Water Temperature Reference | `hp_target_temp_ref` | `return` |
+| **HP Curve Control** | Target Water Temperature Reference | `hp_target_temp_ref` | `return` (`gshp_fixed`) / `flow` (others) |
 | **HP Curve Control** | Max Curve Writes per 24h (0 = unlimited) | `hp_max_writes_per_day` | `6` |
 | **HP Curve Control** | Curve Write Cooldown (hours, 0 = none) | `hp_write_cooldown_hours` | `3.0` |
 | **HP Curve Control** | Overheat Suppress Offset (K) | `hp_suppress_offset_k` | `-2.0` |

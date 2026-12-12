@@ -24,12 +24,17 @@ This guide walks you through hardware compatibility, required vs. optional senso
   - Heat pump curve / target offset (`number.*`) → bounded overheat suppression & PV/underheat boost.
   - HACS Scheduler Card / Home Assistant `schedule.*` helpers → per-zone Comfort/Eco schedules.
 
-### 1. Heat Source: Ground-Source (GSHP) vs. Air-to-Water (ASHP)
+### 1. Heat Source Types
 
-| Heat Source | Status | Required (beyond baseline) | Optional / Bonus Features |
-| :--- | :--- | :--- | :--- |
-| **Ground-Source (GSHP)** | **Supported** *(primary test platform)* | *(None)* | • **Brine inlet temp** → brine-drop long-cycle curve trim<br>• **`cooling_active` + `flow_in_temp`** → passive brine cooling + dew-point guard |
-| **Air-to-Water (ASHP)** | **Basic Support** *(ASHP-specific features planned)* | *(None — outdoor temp & forecast are already in baseline)* | • **Defrost indicator** (`hp_status == "defrost"` or binary sensor) → *(planned)* so the observer treats defrost as `0 W` without resetting cycle timers<br>• **Hourly outdoor temp forecast** → *(planned)* ASHP COP shifting (preferring warmer afternoon hours where COP is 20–35% higher)<br>• **Active cooling status + `flow_in_temp`** → active cooling + dew-point guard (when a cooling status entity is provided) |
+During Step 1 of the setup wizard, you choose your primary heat source (`heat_source_type`), which tailors the required sensors, default settings, and available tuning sections:
+
+| Heat Source | Key | Status | Required Telemetry | Optional / Planned Features |
+| :--- | :--- | :--- | :--- | :--- |
+| **Fixed-Speed GSHP** | `gshp_fixed` | **Supported** *(primary test platform)* | `compressor_entity` (`binary_sensor`), `hp_status_entity`, `outdoor_temp_entity` | • Brine inlet temp → rolling-fatigue cycle shaper<br>• `cooling_active_entity` + `flow_in_temp` → passive cooling + dew-point guard |
+| **Inverter GSHP** | `gshp_inverter` | **Supported** *(groundwork)* | `compressor_entity` (`binary_sensor`), `hp_status_entity`, `outdoor_temp_entity` | • Flow-referenced target temp default (`flow`), modulating curve control |
+| **Inverter / Fixed-Speed ASHP** | `ashp_inverter`, `ashp_fixed` | **Groundwork** *(ASHP-specific physics planned)* | `compressor_entity` (`binary_sensor`), `hp_status_entity`, `outdoor_temp_entity` | • Defrost indicator & hourly outdoor COP shifting *(planned)* |
+| **Conventional Boiler** | `boiler` | **Groundwork** | Burner/heating active entity (`binary_sensor`/`switch`) **OR** `flow_in_entity` + `flow_out_entity` ($\Delta T \ge 1.5\text{ K}$ at $\ge 25\text{ °C}$), plus `outdoor_temp_entity` | • Optional status sensor (excludes DHW), boiler curve offset |
+| **District / Shared Central Plant** | `district_shared` | **Groundwork** | Manifold circulation pump entity (`binary_sensor`/`switch`) **OR** `flow_in_entity` + `flow_out_entity` ($\Delta T \ge 1.5\text{ K}$ at $\ge 25\text{ °C}$), plus `outdoor_temp_entity` | • No curve control or cooling; defaults `min_safe_flow_mode` to `when_active` |
 
 ### 2. Compressor: Fixed-Speed (On/Off) vs. Inverter (Modulating)
 
@@ -82,23 +87,29 @@ This guide walks you through hardware compatibility, required vs. optional senso
 
 Go to **Settings → Devices & Services → Add Integration** and search for **Hydronic Coupled MPC**.
 
-### Step 1: Hydronic Coupled MPC Hub
+### Step 1: Select Heat Source
 
-Fill in the core hub fields:
+Choose your primary heat source type (`gshp_fixed`, `gshp_inverter`, `ashp_inverter`, `ashp_fixed`, `boiler`, or `district_shared`).
+
+### Step 2: Hydronic Coupled MPC Hub
+
+Fill in the core hub fields (the form adapts labels and required fields to your selected heat source):
 
 - **Hub Name:** Any friendly name (default: `Hydronic Coupled MPC`).
-- **Compressor Binary Sensor:** `binary_sensor.*` that is `on` when the heat pump compressor is running.
-- **Heat Pump Status Sensor:** `sensor.*` reporting operating mode (the observer treats the heat pump as delivering UFH heat only when the compressor is `on` and status normalizes to `heating`—never during domestic hot water).
+- **Active Heating Entity (`compressor_entity`):**
+  - *Heat Pumps:* Required `binary_sensor.*` that is `on` when the compressor is running.
+  - *Boilers / Shared Plants:* Optional `binary_sensor.*` or `switch.*` for burner/pump activity; if omitted, you must provide both **Supply** and **Return** temperature sensors (active heating is inferred when supply $\ge 25.0\text{ °C}$ and $\text{supply} - \text{return} \ge 1.5\text{ K}$).
+- **Status Sensor (`hp_status_entity`):** Required `sensor.*` for heat pumps (excludes DHW), optional for boilers, and hidden for district/shared manifolds.
 - **Outdoor Temperature Sensor:** `sensor.*` for live outdoor temperature (°C).
 - **Weather Forecast Entity:** `weather.*` providing hourly forecasts (used for 8-hour outdoor temp & cloud-cover lookahead).
 - **Supply / Return Temperature Sensors:** `sensor.*` for UFH supply (`flow_in`) and return (`flow_out`) temperatures.
 - **Always-On Loops Hydraulic Weight:** Relative flow weight of all unvalved always-open loops combined. Only the **relative proportions** between this value and each zone's `Hydraulic Loop Weight` matter—if you know your manifold rotameters (L/min), enter their sum; otherwise leave the default if unsure and refine zone weights later with **Auto-Calibrate Model from History**. Set to `0` only if your installation has no always-open loops (see the caution above and expand **Minimum Flow Safety** if needed).
-- **Nominal Heat Pump Output (W):** Rated thermal output in watts (e.g., `8000` or `10500`). Used whenever no live thermal output sensor is configured.
+- **Nominal Heat Source Output (W):** Rated thermal output in watts (e.g., `8000` or `10500`). Used whenever no live thermal output sensor is configured.
 
 > [!NOTE]
-> The collapsible sections (**Minimum Flow Safety**, **Optional Heat Pump Sensors**, **Weather & Solar Overrides**, **Heat Pump Curve / Target Offset Control**) can all be left at defaults or blank during initial setup and adjusted later via **Configure**.
+> The collapsible sections (**Minimum Flow Safety**, **Optional Sensors**, **Weather & Solar Overrides**, **Curve / Target Offset Control**) are tailored to your heat source capabilities and can be left at defaults or blank during initial setup and adjusted later via **Configure**.
 
-### Step 2: Add Controlled Zones
+### Step 3: Add Controlled Zones
 
 Add each controlled room one by one (check **Add another zone after saving** until your last room):
 
@@ -115,7 +126,7 @@ Expand **Thermal & Hydraulic Fine-Tuning** only if:
 
 Once you finish adding your zones, click **Submit**. Your Hub device and one Device per Zone will appear immediately, with **Shadow Mode (Log Only)** turned **ON** by default.
 
-### Step 3: Auto-Calibrate Model from History *(Recommended)*
+### Step 4: Auto-Calibrate Model from History *(Recommended)*
 
 Before relying on live control, open **Configure → Auto-Calibrate Model from History** (or call `hydronic_mpc.calibrate_model` in **Developer Tools → Actions**) to fit your hydraulic loop weights, outdoor heat loss (`u_out_wk`), baseline internal gains, solar gain (even before adding Windows), configured couplings, and pass-through links directly from Home Assistant Recorder history.
 
