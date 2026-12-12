@@ -78,6 +78,7 @@ Hydronic Coupled MPC creates **one central Hub device** and **one Device per con
 | `ramp_co_open` | Open | Synchronized pre-heat ramp-up ahead of an upcoming Eco → Comfort transition. |
 | `flow_buddy` | Open | Opened alongside another demanding room to satisfy soft `min_active_flow_weight` without overheating. |
 | `min_safe_flow_hold` | Open | Held open purely as a lowest-cost hydraulic fallback to satisfy the hard `min_safe_flow_weight` floor when `always_on_weight` alone is insufficient (does not turn Hub `Thermal Demand` on). |
+| `defrost_flow_hold` | Open | Held open during an active ASHP defrost cycle (`hp_defrost_entity` or `hp_status == "defrost"`) to maintain safe heat-exchanger water flow. |
 | `cold_keep_open` | Open | Held open during cold/cloudy conditions (`cold_keep_open_bonus`) to maintain steady hydraulic flow and avoid cycling. |
 | `post_dhw_align` | Open | Gently biased open shortly after a domestic hot water cycle finished (`post_dhw_bonus_enabled`). |
 | `mid_cycle_hold` | Open | Kept open while the heat pump is mid-cycle (`mid_cycle_close_penalty`) to avoid sudden hydraulic pressure jumps before reaching the upper deadband. |

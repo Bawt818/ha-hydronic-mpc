@@ -2065,5 +2065,86 @@ def test_ashp_cop_shifting_and_inverter_hydraulic_relaxation():
     assert q_mod[0] > 0.0
 
 
+def test_ashp_active_cooling_margin_pv_precool_and_no_flow_reason():
+    from datetime import timedelta
+    from engine.optimizer import HydronicMPCOptimizer
+    from engine.models import ForecastStep
+
+    z = ZoneConfig(
+        id="living",
+        name="Living",
+        temp_entity="sensor.t_liv",
+        humidity_entity="sensor.rh_liv",
+        valve_entities=["switch.v_liv"],
+        hydraulic_weight=4.0,
+        target_cool_c=24.0,
+        hvac_mode="cool",
+        c_air_mj_k=2.0,
+        c_slab_mj_k=10.0,
+        g_sa_wk=220.0,
+        u_out_wk=60.0,
+    )
+    cfg = SystemConfig(
+        latitude=52.23,
+        longitude=21.01,
+        zones=[z],
+        tuning=TuningConfig(
+            heat_source_type="ashp_inverter",
+            dew_point_guard_enabled=True,
+            pv_installed_kwp=6.0,
+            pv_hp_elec_power_w=2000.0,
+        ),
+    )
+    obs = CoupledThermalObserver(cfg, {"living": 23.8})
+    t0 = datetime(2026, 7, 15, 13, 0, tzinfo=timezone.utc)
+    fc = [
+        ForecastStep(timestamp_utc=t0 + timedelta(minutes=30 * k), outdoor_temp=29.0, cloud_coverage_pct=10.0)
+        for k in range(16)
+    ]
+
+    # 1) Missing flow_in_temp emits active_cooling_no_flow_temp & PV pre-cool triggers at 23.8C (< 24.0, >= 23.65)
+    tel_no_flow = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 23.8},
+        zone_humidities={"living": 50.0},
+        valve_open={"living": False},
+        compressor_on=False,
+        hp_status="cooling",
+        hp_heat_output_w=0.0,
+        flow_in_temp=None,
+        flow_out_temp=None,
+        outdoor_temp=29.0,
+        cooling_active=True,
+        pv_power_w=3500.0,  # surplus > 0.5 * 2000W
+    )
+    dec1 = HydronicMPCOptimizer().decide(
+        cfg, obs, tel_no_flow, fc, {"living": False}, {"living": 0.0}, t0.timestamp(), season_mode="cooling"
+    )
+    assert dec1.reason == "active_cooling_no_flow_temp"
+    assert dec1.recommended_valves["living"] is True
+
+    # 2) Active cooling uses 2.0C default dew-point margin (at 24C, 55% RH -> DP ~14.4C; flow_in=16.2C < 16.4C -> locked!)
+    tel_dp = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 24.0},
+        zone_humidities={"living": 55.0},
+        valve_open={"living": False},
+        compressor_on=True,
+        hp_status="cooling",
+        hp_heat_output_w=0.0,
+        flow_in_temp=16.2,
+        flow_out_temp=18.0,
+        outdoor_temp=29.0,
+        cooling_active=True,
+    )
+    obs_hot = CoupledThermalObserver(cfg, {"living": 24.0})
+    dec2 = HydronicMPCOptimizer().decide(
+        cfg, obs_hot, tel_dp, fc, {"living": False}, {"living": 0.0}, t0.timestamp(), season_mode="cooling"
+    )
+    assert dec2.reason == "active_cooling"
+    assert dec2.dew_point_locked["living"] is True
+    assert dec2.recommended_valves["living"] is False
+
+
 
 

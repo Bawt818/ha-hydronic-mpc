@@ -30,10 +30,14 @@ Core telemetry for the heat source, outdoor weather, and optional curve control.
 
 | Field | Key | When to Configure |
 | :--- | :--- | :--- |
-| **Thermal Output Sensor** | `hp_heat_output_entity` | Live thermal power (W or kW). Improves observer accuracy over static `nominal_hp_power_w`. |
+| **Thermal Output Sensor** | `hp_heat_output_entity` | Live thermal power (W or kW). Highest-priority live heat-output source in the 4-tier cascade (`hp_heat_output` → `flow_rate × ΔT` → `elec_power × COP` → `modulation% × nominal`). |
+| **Defrost Active Sensor** | `hp_defrost_entity` | `binary_sensor.*` for ASHPs indicating active reverse-cycle defrost (also detected automatically from `hp_status`). Holds open valves for flow safety, injects `0 W` in the observer, and preserves cycle timers. |
+| **Electrical Power Input Sensor** | `hp_elec_power_entity` | Live heat-pump electrical draw (W or kW). Used for Tier-3 thermal output estimation (`elec_power × Carnot COP`) and auto-deriving compressor running state when `compressor_entity` is unset. |
+| **Hydronic Flow Rate Sensor** | `hp_flow_rate_entity` | Heating-loop flow rate (`L/min`, `L/h`, `m³/h`, `L/s`, or `GPM`). Used with `flow_in` / `flow_out` for Tier-2 thermal output calculation. |
+| **Compressor / Burner Modulation Sensor (%)** | `hp_modulation_entity` | Modulating capacity percentage (`0–100%`) for inverter heat pumps and modulating boilers. Used for Tier-4 thermal output estimation and running-state fallback. |
 | **Brine / Source Input Temperature** | `brine_in_entity` | Required only if you want **Brine-Drop Long-Cycle Curve Trim** (GSHP). |
 | **Heat Pump Target Return Temperature** | `hp_target_temp_entity` | Current heat pump target return temp (°C) for diagnostics and curve-nudge context. |
-| **Passive Cooling Active Entity** | `cooling_active_entity` | `binary_sensor.*`, `switch.*`, `sensor.*`, or `climate.*` indicating active cooling. Enables cooling mode & per-zone `Comfort Cooling` / `Eco Cooling` number entities. |
+| **Cooling Active Entity** | `cooling_active_entity` | `binary_sensor.*`, `switch.*`, `sensor.*`, or `climate.*` indicating active cooling (passive brine or active ASHP). Enables cooling mode & per-zone `Comfort Cooling` / `Eco Cooling` number entities. |
 
 ### Weather & Solar Overrides (Optional)
 
@@ -188,6 +192,7 @@ See [Scheduling & PV Pre-Charging](scheduling-and-pv.md) for full behavioral det
 | :--- | :--- | :--- | :---: |
 | **Core Hydraulics** | Always-On Loops Hydraulic Weight | `always_on_weight` | `6.0` |
 | **Core Hydraulics** | Nominal Heat Pump Output (W) | `nominal_hp_power_w` | `10500.0` |
+| **Core Hydraulics** | Minimum Modulating Output (W) | `min_hp_power_w` | `25%` of nominal (inverters) / `20%` (boilers) |
 | **Core Hydraulics** | Hard Minimum Safe Flow Weight | `min_safe_flow_weight` | `0.0` |
 | **Core Hydraulics** | Minimum Safe Flow Enforcement Mode | `min_safe_flow_mode` | `always` |
 | **Core Hydraulics** | Soft Minimum Active Flow Weight (Small-Zone Batching) | `min_active_flow_weight` | `2.5` |
@@ -210,7 +215,7 @@ See [Scheduling & PV Pre-Charging](scheduling-and-pv.md) for full behavioral det
 | **Post-DHW Alignment** | Alignment Window End (minutes) | `post_dhw_window_end_minutes` | `40` |
 | **Post-DHW Alignment** | Alignment Bonus Weight | `post_dhw_bonus` | `0.06` |
 | **Cooling Safety** | Enable Emergency Dew-Point Valve Shutoff | `dew_point_guard_enabled` | `false` |
-| **Cooling Safety** | Cooling Dew-Point Safety Margin (°C) | `dew_point_margin_c` | `1.5` |
+| **Cooling Safety** | Cooling Dew-Point Safety Margin (°C) | `dew_point_margin_c` | `1.5` (passive GSHP) / `2.0` (active ASHP) |
 | **Expert Weights** | Cold/Cloudy Keep-Open Bonus | `cold_keep_open_bonus` | `0.22` |
 | **Expert Weights** | Minimum Active Flow Penalty | `min_flow_penalty` | `0.02` |
 | **Expert Weights** | Valve Switch Penalty | `switch_penalty` | `0.015` |

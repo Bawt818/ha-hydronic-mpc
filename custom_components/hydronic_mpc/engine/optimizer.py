@@ -190,6 +190,7 @@ class HydronicMPCOptimizer:
         )
 
         if resolved == "cooling":
+            pv_surplus_0 = pv_surplus_h[0] if pv_surplus_h else _compute_pv_surplus_now(telemetry)
             return self._decide_cooling(
                 config,
                 observer,
@@ -201,6 +202,7 @@ class HydronicMPCOptimizer:
                 t_start,
                 zone_eco_cool=zone_eco_cool,
                 zone_presets=zone_presets,
+                pv_surplus_w=pv_surplus_0,
             )
 
         return self._decide_heating(
@@ -243,6 +245,7 @@ class HydronicMPCOptimizer:
         zone_eco_cool: dict[str, float] | None = None,
         zone_presets: dict[str, str] | None = None,
         mid_cycle_closed_ts: dict[str, float] | None = None,
+        pv_surplus_w: float = 0.0,
     ) -> ControlDecision:
         return decide_cooling(
             config,
@@ -255,6 +258,7 @@ class HydronicMPCOptimizer:
             t_start,
             zone_eco_cool=zone_eco_cool,
             zone_presets=zone_presets,
+            pv_surplus_w=pv_surplus_w,
         )
 
     def _decide_heating(

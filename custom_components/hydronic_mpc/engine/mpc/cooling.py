@@ -20,9 +20,21 @@ def decide_cooling(
     t_start: float,
     zone_eco_cool: dict[str, float] | None = None,
     zone_presets: dict[str, str] | None = None,
+    pv_surplus_w: float = 0.0,
 ) -> ControlDecision:
-    """Compute passive cooling valve decisions with dew-point lock and hard safe-flow padding."""
+    """Compute passive or active cooling valve decisions with dew-point lock and safe-flow padding."""
     tuning = config.tuning
+    profile = tuning.heat_source_profile
+    is_active_cooling = profile.cooling_mode == "active"
+    eff_dp_margin = tuning.effective_dew_point_margin_c(profile)
+    pv_precool_bias = (
+        0.35
+        if (
+            is_active_cooling
+            and pv_surplus_w >= 0.5 * max(100.0, tuning.pv_hp_elec_power_w)
+        )
+        else 0.0
+    )
     dwell_s = tuning.min_dwell_minutes * 60.0
     rec: dict[str, bool] = {}
     dp_locked: dict[str, bool] = {}
@@ -42,7 +54,7 @@ def decide_cooling(
         rh = telemetry.zone_humidities.get(z.id)
         if tuning.dew_point_guard_enabled:
             safe, _ = is_dew_point_safe(
-                t_air, rh, telemetry.flow_in_temp, margin_c=tuning.dew_point_margin_c
+                t_air, rh, telemetry.flow_in_temp, margin_c=eff_dp_margin
             )
         else:
             safe = True
@@ -88,7 +100,7 @@ def decide_cooling(
         cool_target = (
             (zone_eco_cool or {}).get(z.id, z.target_cool_c)
             if is_eco_cool
-            else z.target_cool_c
+            else z.target_cool_c - pv_precool_bias
         )
         cool_deficit_map[z.id] = t_eff - cool_target
         has_cool_demand[z.id] = t_eff >= cool_target
@@ -153,13 +165,20 @@ def decide_cooling(
         rec.get(z.id, False) and cool_reasons.get(z.id) != "min_safe_flow_hold"
         for z in config.zones
     ) or (open_unctrl_w > 1e-6)
+    if not is_active_cooling:
+        cool_reason = "passive_cooling"
+    elif telemetry.flow_in_temp is None:
+        cool_reason = "active_cooling_no_flow_temp"
+    else:
+        cool_reason = "active_cooling"
+
     return ControlDecision(
         season_mode="cooling",
         recommended_valves=rec,
         dew_point_locked=dp_locked,
         predicted_6h_peak_c=peak_6h,
         active_flow_fraction=(ao_w + open_w + open_unctrl_w) / max(0.1, total_w),
-        reason="passive_cooling",
+        reason=cool_reason,
         solve_time_ms=(time.perf_counter() - t_start) * 1000.0,
         coast_6h_peak_c=peak_6h,
         zone_reasons=cool_reasons,
