@@ -1,0 +1,85 @@
+name: Bug Report
+description: Report a bug or unexpected controller behavior in Hydronic Coupled MPC
+labels: ["bug"]
+body:
+  - type: input
+    id: ha_version
+    attributes:
+      label: Home Assistant & Hydronic MPC Version
+      description: Please include both your Home Assistant Core version and Hydronic Coupled MPC version.
+      placeholder: "HA 2026.x.x / Hydronic MPC v0.1.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: heat_source
+    attributes:
+      label: Heat Source Type
+      options:
+        - Fixed-speed GSHP
+        - Inverter GSHP
+        - Fixed-speed ASHP
+        - Inverter ASHP
+        - Boiler / Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: topology
+    attributes:
+      label: Hydraulic Topology
+      options:
+        - Direct / No buffer
+        - Series return buffer
+        - Parallel buffer / Low-loss header
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: aoz_setup
+    attributes:
+      label: Always-Open / Zone Setup
+      options:
+        - Always-Open Zones (AOZ)
+        - 0-AOZ (min_safe_flow_weight)
+        - Mixed / Uncontrolled zones
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Control Mode
+      options:
+        - Shadow Mode (ON)
+        - Live Control (Shadow Mode OFF)
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened vs. what you expected
+      description: Describe the issue, affected zone(s), and steps to reproduce if known.
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics JSON (Recommended)
+      description: >
+        In Home Assistant, go to **Settings → Devices & Services → Hydronic Coupled MPC → ⋮ → Download diagnostics**,
+        then drag-and-drop the downloaded `.json` file into this box (or paste relevant sections). Latitude/longitude are automatically redacted.
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Home Assistant Logs
+      description: Paste any warnings or errors mentioning `hydronic_mpc` from **Settings → System → Logs**.
+      render: text
+    validations:
+      required: false

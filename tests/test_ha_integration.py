@@ -4424,5 +4424,89 @@ def test_radiant_state_step_ema_and_zone_aggregation():
     asyncio.run(_run())
 
 
+def test_config_entry_diagnostics_json_serializable_and_redacted():
+    states_map = {
+        "binary_sensor.comp": ("off", {}),
+        "sensor.hp_status": ("no_request", {}),
+        "sensor.hp_out": ("0.0", {}),
+        "sensor.flow_in": ("22.0", {}),
+        "sensor.flow_out": ("22.0", {}),
+        "sensor.t_out": ("3.5", {}),
+        "weather.home": ("cloudy", {"cloud_coverage": 80}),
+        "sensor.t_liv": ("21.2", {}),
+        "switch.liv_1": ("off", {}),
+    }
+
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        diag_mod = importlib.import_module("custom_components.hydronic_mpc.diagnostics")
+
+        hass = HomeAssistant(states_map)
+        entry = ConfigEntry(
+            "diag_entry_1",
+            {
+                "hub_name": "Diag Hub",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "hp_heat_output_entity": "sensor.hp_out",
+                "flow_in_entity": "sensor.flow_in",
+                "flow_out_entity": "sensor.flow_out",
+                "outdoor_temp_entity": "sensor.t_out",
+                "weather_entity": "weather.home",
+                "latitude": 52.1234,
+                "longitude": 21.5678,
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.t_liv",
+                        "valve_entities": ["switch.liv_1"],
+                        "hydraulic_weight": 5.0,
+                        "target_heat_c": 21.5,
+                    }
+                ],
+            },
+            options={
+                "hub": {"latitude": 52.1234, "longitude": 21.5678},
+            },
+        )
+
+        # Before coordinator is attached
+        unready = await diag_mod.async_get_config_entry_diagnostics(hass, entry)
+        assert unready["coordinator_ready"] is False
+        assert unready["entry"]["data"]["latitude"] == "**REDACTED**"
+        assert unready["entry"]["options"]["hub"]["longitude"] == "**REDACTED**"
+
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        entry.runtime_data = coord
+
+        # Before first refresh (coordinator.data is None)
+        pre_refresh = await diag_mod.async_get_config_entry_diagnostics(hass, entry)
+        assert pre_refresh["coordinator_ready"] is True
+        assert pre_refresh["latest_snapshot"] is None
+        json.dumps(pre_refresh)
+
+        # After first refresh
+        await coord.async_config_entry_first_refresh()
+        payload = await diag_mod.async_get_config_entry_diagnostics(hass, entry)
+        dumped = json.dumps(payload)
+        assert len(dumped) > 100
+        assert payload["coordinator_ready"] is True
+        assert payload["entry"]["data"]["latitude"] == "**REDACTED**"
+        assert payload["entry"]["data"]["longitude"] == "**REDACTED**"
+        assert payload["entry"]["options"]["hub"]["latitude"] == "**REDACTED**"
+        assert payload["runtime_state"]["shadow_mode"] is True
+        assert "heat_source_profile" in payload
+        assert "observer" in payload
+        assert "duty_cycle_learner" in payload
+        assert payload["latest_snapshot"] is not None
+        assert "living" in payload["latest_snapshot"]["estimates"]
+        assert "decision" in payload["latest_snapshot"]
+
+    asyncio.run(_run())
+
+
+
 
 
