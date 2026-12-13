@@ -12,7 +12,7 @@ Centralized **Model Predictive Control (MPC)** custom integration for Home Assis
 Instead of letting each room thermostat toggle manifold actuators blindly, **Hydronic Coupled MPC** models the coupled thermal physics of all zones together, looks ahead over an 8-hour weather, solar, and PV horizon, and coordinates manifold valves—and optionally your heat pump's target curve offset—every 5 minutes.
 
 > [!TIP]
-> **Start Minimal, Auto-Calibrate Later:** The configuration menu has many options, which can look intimidating at first—but **most of them are completely optional**. To get started, you only need your core heat pump sensors, an outdoor temperature & weather forecast entity, and each room's temperature sensor, valve switch, floor area, and floor finish (loop weights auto-estimate from area or can be entered from rotameters). After a few days of Recorder history—or immediately if history already exists—run **Configure → Auto-Calibrate Model from History** to fit hydraulic weights, heat loss, solar gain, and baseline gains automatically.
+> **Start Minimal, Auto-Calibrate Later:** The configuration menu has many options, which can look intimidating at first—but **most of them are completely optional**. To get started, you only need your core heat source sensors, an outdoor temperature & weather forecast entity, and each room's temperature sensor, valve switch, floor area, and floor finish (loop weights auto-estimate from area or can be entered from rotameters). After a few days of Recorder history—or immediately if history already exists—run **Configure → Auto-Calibrate Model from History** to fit hydraulic weights, heat loss, solar gain, and baseline gains automatically.
 
 ---
 
@@ -48,7 +48,6 @@ flowchart LR
 - **Daytime PV Pre-Charging:** Stores surplus PV energy in the concrete slab within configurable per-zone temperature caps.
 - **Optional Heat-Pump Curve Nudging:** Bounded adjustment of the heat pump's target curve offset for mild-weather overheat suppression, PV pre-charge boost, and brine-drop long-cycle trimming—protected by daily write budgets, cooldowns, and hysteresis.
 - **Passive Cooling & Dew-Point Guard:** Supports passive cooling prioritization with optional per-zone dew-point condensation lockout.
-- **Post-DHW Alignment (Opt-In):** Gentle optional opening bias right after a domestic hot water cycle finishes—when another DHW cycle is least likely to start soon—to reduce the chance of DHW interrupting an active heating cycle.
 
 ---
 
@@ -56,7 +55,7 @@ flowchart LR
 
 ### What Works Today (`v0.1.0`)
 
-- **Fixed-speed (On/Off) heat pumps** (GSHP and ASHP) in **no-buffer (direct)** or **series return-buffer** hydraulic layouts.
+- **Fixed-speed (On/Off) and inverter (modulating) heat pumps** (GSHP and ASHP—including inverter modulation-floor hydraulic relaxation, 4-tier live thermal-output estimation, ASHP defrost handling, hourly outdoor COP shifting, and active/passive cooling with dew-point guard) in **no-buffer (direct)** or **series return-buffer** hydraulic layouts.
 - **Systems with Always-Open Zones (AOZ)** (recommended) as well as **0-AOZ installations** using software minimum-flow protection (`min_safe_flow_weight`, `always` / `when_active` modes), a Hub **`Thermal Demand`** binary sensor, and bounded bidirectional curve-offset tracking when `always_on_weight = 0`.
 - **Mixed-control installations** via **Uncontrolled Zones**—externally managed rooms (wall thermostat / TRV with a `switch`, `binary_sensor`, or `climate` entity) whose live open/closed hydraulic weights are tracked for accurate EKF power sharing and soft small-zone batching without MPC actuating them.
 - Initial thermal parameter estimation from floor area and finish, combined with **built-in historical Auto-Calibration** (`Configure → Auto-Calibrate Model from History` / `hydronic_mpc.calibrate_model`) and bounded online EKF adaptation (`u_out_scale`, `solar_mult`).
@@ -71,7 +70,7 @@ flowchart LR
 > Please review these remaining roadmap items before deploying live control:
 
 - **Unmonitored Externally Controlled Loops:** Uncontrolled Zones require at least one HA state entity (`switch`, `binary_sensor`, or `climate`) so Hydronic MPC knows when those loops are open. Loops driven by completely unmonitored dumb wall thermostats should be approximated inside `always_on_weight`.
-- **Additional Heat Pump & Buffer Topologies (Planned):** Native support for **inverter (modulating) compressors** (modulation floor & indirect heat-output estimation), **ASHP defrost exclusion & afternoon COP shifting**, **joint supply-temp-first MPC**, and **parallel buffers / low-loss headers** (decoupled secondary-loop heat estimation) is planned—see [System Compatibility & Requirements](docs/getting-started.md#system-compatibility--requirements) for the full breakdown.
+- **Additional Heat Pump & Buffer Topologies (Planned):** Native support for **joint supply-temp-first MPC** and **parallel buffers / low-loss headers** (decoupled secondary-loop heat estimation) is planned—see [System Compatibility & Requirements](docs/getting-started.md#system-compatibility--requirements) for the full breakdown.
 
 ---
 
