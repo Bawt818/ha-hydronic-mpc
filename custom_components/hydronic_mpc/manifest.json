@@ -1,6 +1,7 @@
 {
   "domain": "hydronic_mpc",
   "name": "Hydronic Coupled MPC",
+  "after_dependencies": ["recorder"],
   "codeowners": ["@Bawt818"],
   "config_flow": true,
   "dependencies": [],

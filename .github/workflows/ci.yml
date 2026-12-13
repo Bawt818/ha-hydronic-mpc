@@ -21,7 +21,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install test dependencies
-        run: python -m pip install --upgrade pip pytest
+        run: python -m pip install --upgrade pip pytest numpy
 
       - name: Check translations sync
         run: python3 tools/sync_translations.py --check
