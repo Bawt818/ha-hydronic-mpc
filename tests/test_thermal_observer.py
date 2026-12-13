@@ -1118,3 +1118,36 @@ def test_observer_defrost_zero_heat_and_pauses_adaptation():
     assert obs.u_out_adapt_status["living"] == "compressor_active"
     assert obs.solar_adapt_status["living"] == "compressor_active"
 
+
+def test_observer_radiant_gain_warms_slab_and_operative_temp():
+    cfg = _two_zone_cfg()
+    t0 = datetime(2026, 1, 15, 20, 0, tzinfo=timezone.utc)
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.0, "bedroom": 20.0},
+        zone_humidities={"living": 50.0, "bedroom": 50.0},
+        valve_open={"living": False, "bedroom": False},
+        compressor_on=False,
+        hp_status="idle",
+        hp_heat_output_w=0.0,
+        flow_in_temp=22.0,
+        flow_out_temp=22.0,
+        outdoor_temp=2.0,
+    )
+    obs_conv = CoupledThermalObserver(cfg, {"living": 21.0, "bedroom": 20.0})
+    obs_rad = CoupledThermalObserver(cfg, {"living": 21.0, "bedroom": 20.0})
+
+    est_conv = obs_conv.predict_and_update(
+        300.0, tel, {"living": 0.0, "bedroom": 0.0}, {"living": 3000.0, "bedroom": 0.0}
+    )
+    est_rad = obs_rad.predict_and_update(
+        300.0,
+        tel,
+        {"living": 0.0, "bedroom": 0.0},
+        {"living": 3000.0, "bedroom": 0.0},
+        q_int_rad={"living": 3000.0, "bedroom": 0.0},
+    )
+
+    assert obs_rad.t_slab[0] > obs_conv.t_slab[0]
+    assert est_rad[0].t_operative > est_conv[0].t_operative
+

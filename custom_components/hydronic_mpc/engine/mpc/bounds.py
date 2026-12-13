@@ -105,6 +105,7 @@ class HeatingContext:
     has_cop_variation: bool = False
     is_modulating: bool = False
     min_hp_power_w: float = 0.0
+    q_int_rad_h: list[list[float]] | None = None
 
     def zone_t_op(
         self, i: int, ta_i: float, ts_i: float, t_win: float, t_wall: float
@@ -153,6 +154,7 @@ def build_heating_context(
     adaptive_cold_setback: bool = True,
     mid_cycle_closed_ts: dict[str, float] | None = None,
     duty_learner: DutyCycleLearner | None = None,
+    q_int_rad_h: list[list[float]] | None = None,
 ) -> HeatingContext:
     """Build per-tick heating MPC context from telemetry, observer state, and horizon inputs."""
     n = len(config.zones)
@@ -445,6 +447,7 @@ def build_heating_context(
         has_cop_variation=has_cop_variation,
         is_modulating=is_modulating,
         min_hp_power_w=min_hp_power_w,
+        q_int_rad_h=q_int_rad_h,
     )
 
 

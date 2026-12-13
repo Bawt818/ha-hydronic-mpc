@@ -152,6 +152,7 @@ Model known non-UFH heat sources (gaming PCs, server racks, ovens, dryers, wood 
 | **Heat Output When Active (W)** | `fixed_watts` | `0.0` | Used for `state_step` (e.g., `1500` W for an active oven or `2500` W for a fireplace). |
 | **Active States** | `active_states` | `on, run, running, preheating, heating` | Comma-separated states considered active for `state_step`. |
 | **Predict Habitual Gains** | `predict_habitual` | `false` | Optional. When enabled and at least 7 days of Recorder history exist, anticipates predictable recurring weekday/weekend schedules (e.g., an evening PC) before the device is turned on. |
+| **Radiant Heat Source (Fireplace / Stove)** | `is_radiant` | `false` | Optional. Enable for wood stoves, fireplaces, or radiant heaters. Routes `25%` of heat into thermal mass (`t_slab`), applies a 45-minute EMA for warm-up and ember cooldown, and adds a bounded radiant comfort boost to operative temperature. |
 | **Secondary Bleed Zone / Fraction** | `secondary_zone_id`, `secondary_fraction` | *(none)* / `0.0` | Optional fraction (`0–1`) of heat that spills directly into an adjacent zone (e.g., kitchen oven bleeding `0.3` into an open living room). |
 
 ---

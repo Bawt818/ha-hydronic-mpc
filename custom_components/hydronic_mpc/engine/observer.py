@@ -10,6 +10,7 @@ from .comfort import (
     envelope_radiant_offset_c,
     is_dew_point_safe,
     operative_temperature,
+    radiant_gain_offset_c,
     zone_window_u_pair,
 )
 from .heat_source import (
@@ -217,6 +218,7 @@ class CoupledThermalObserver:
         telemetry: TelemetrySnapshot,
         q_sol: dict[str, float],
         q_int: dict[str, float],
+        q_int_rad: dict[str, float] | None = None,
     ) -> list[ZoneEstimate]:
         """Run one EKF predict + measurement update step and return zone estimates."""
         n = self.n
@@ -295,6 +297,11 @@ class CoupledThermalObserver:
         )
         q_sol_list = [float(q_sol.get(z.id, 0.0)) for z in self.config.zones]
         q_int_list = [float(q_int.get(z.id, 0.0)) for z in self.config.zones]
+        q_int_rad_list = (
+            [float(q_int_rad.get(z.id, 0.0)) for z in self.config.zones]
+            if q_int_rad is not None
+            else None
+        )
         u_scales = [self.u_out_scale.get(z.id, 1.0) for z in self.config.zones]
 
         # 1. State prediction
@@ -309,6 +316,7 @@ class CoupledThermalObserver:
             q_int_list,
             telemetry.outdoor_temp,
             u_out_scales=u_scales,
+            q_int_rad=q_int_rad_list,
         )
 
         # Covariance prediction: P = F P F^T + Q
@@ -536,6 +544,7 @@ class CoupledThermalObserver:
             q_sol_list,
             q_int_list,
             telemetry.outdoor_temp,
+            q_int_rad=q_int_rad_list,
         )
 
         # 5. Update 6h outdoor wall lag and build diagnostic zone estimates
@@ -569,6 +578,15 @@ class CoupledThermalObserver:
                 coeff=self.config.tuning.envelope_radiant_coeff,
                 window_base_u_wk=win_base_u,
             )
+            rad_off = (
+                radiant_gain_offset_c(
+                    q_int_rad_list[i],
+                    z.c_slab_mj_k,
+                    coeff=self.config.tuning.envelope_radiant_coeff,
+                )
+                if q_int_rad_list is not None
+                else 0.0
+            )
             t_op = operative_temperature(
                 self.t_air[i],
                 self.t_slab[i],
@@ -576,6 +594,7 @@ class CoupledThermalObserver:
                 rh_pct=rh,
                 rh_coeff=self.config.tuning.rh_comfort_coeff,
                 env_offset_c=env_off,
+                rad_offset_c=rad_off,
             )
             _, dp = is_dew_point_safe(
                 self.t_air[i],
@@ -719,6 +738,7 @@ class CoupledThermalObserver:
         q_sol: list[float],
         q_int: list[float],
         t_out: float,
+        q_int_rad: list[float] | None = None,
     ) -> None:
         """Roll forward stored past states open-loop (no EKF updates) to measure multi-horizon MAE."""
         if self.n == 0:
@@ -734,6 +754,7 @@ class CoupledThermalObserver:
                     "q_ufh": list(q_ufh),
                     "q_sol": list(q_sol),
                     "q_int": list(q_int),
+                    "q_int_rad": list(q_int_rad) if q_int_rad is not None else None,
                     "t_out": float(t_out),
                 }
             )
@@ -786,6 +807,7 @@ class CoupledThermalObserver:
                     hist[j]["q_int"],
                     hist[j]["t_out"],
                     u_out_scales=u_scales,
+                    q_int_rad=hist[j].get("q_int_rad"),
                 )
 
             errs: list[float] = []

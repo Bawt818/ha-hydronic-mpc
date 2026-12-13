@@ -8,6 +8,7 @@ from .models import SystemConfig
 
 SOLAR_SLAB_FRACTION = 0.35
 _SOLAR_AIR_FRACTION = 1.0 - SOLAR_SLAB_FRACTION
+RADIANT_GAIN_SLAB_FRACTION = 0.25
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,6 +263,7 @@ def step_thermal_model_prepared(
     q_sol: list[float],
     q_int: list[float],
     t_out: float,
+    q_int_rad: list[float] | None = None,
 ) -> tuple[list[float], list[float], list[float]]:
     """Advance coupled 2-node thermal network using precomputed ThermalStepParams."""
     n = params.n
@@ -285,8 +287,18 @@ def step_thermal_model_prepared(
     decay_neg = params.decay_neg
     has_edges = bool(edge_pairs)
 
-    q_slab_in = [q_ufh[i] + SOLAR_SLAB_FRACTION * q_sol[i] for i in range(n)]
-    q_air_const = [_SOLAR_AIR_FRACTION * q_sol[i] + q_int[i] + base_gain[i] for i in range(n)]
+    if q_int_rad is not None:
+        q_rad_slab = [
+            RADIANT_GAIN_SLAB_FRACTION * min(max(0.0, q_int_rad[i]), max(0.0, q_int[i]))
+            for i in range(n)
+        ]
+    else:
+        q_rad_slab = [0.0] * n
+    q_slab_in = [q_ufh[i] + SOLAR_SLAB_FRACTION * q_sol[i] + q_rad_slab[i] for i in range(n)]
+    q_air_const = [
+        _SOLAR_AIR_FRACTION * q_sol[i] + (q_int[i] - q_rad_slab[i]) + base_gain[i]
+        for i in range(n)
+    ]
 
     if has_edges:
         q_cpl = [0.0] * n
@@ -379,6 +391,7 @@ def step_thermal_model(
     tau_d_neg_s: float = 43200.0,
     *,
     params: ThermalStepParams | None = None,
+    q_int_rad: list[float] | None = None,
 ) -> tuple[list[float], list[float], list[float]]:
     """Advance coupled 2-node thermal network by dt_s seconds using sub-stepped Euler."""
     if params is None:
@@ -386,5 +399,5 @@ def step_thermal_model(
             config, dt_s, u_out_scales=u_out_scales, tau_d_s=tau_d_s, tau_d_neg_s=tau_d_neg_s
         )
     return step_thermal_model_prepared(
-        params, t_air, t_slab, d_bias, q_ufh, q_sol, q_int, t_out
+        params, t_air, t_slab, d_bias, q_ufh, q_sol, q_int, t_out, q_int_rad=q_int_rad
     )

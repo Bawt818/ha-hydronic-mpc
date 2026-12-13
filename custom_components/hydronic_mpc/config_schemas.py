@@ -819,6 +819,9 @@ def gain_details_schema(
     fields[vol.Optional("predict_habitual", default=bool(d.get("predict_habitual", False)))] = (
         BooleanSelector()
     )
+    fields[vol.Optional("is_radiant", default=bool(d.get("is_radiant", False)))] = (
+        BooleanSelector()
+    )
 
     fields[vol.Required("secondary_bleed")] = collapsed_section(
         {
@@ -847,6 +850,7 @@ def gain_payload_from_input(
         "gain_type": gain_type,
         "efficiency": float(flat.get("efficiency", 1.0)),
         "predict_habitual": bool(flat.get("predict_habitual", False)),
+        "is_radiant": bool(flat.get("is_radiant", False)),
         "secondary_zone_id": flat.get("secondary_zone_id") or None,
         "secondary_fraction": float(flat.get("secondary_fraction", 0.0)),
     }

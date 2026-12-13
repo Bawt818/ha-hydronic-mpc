@@ -199,6 +199,9 @@ def read_shutter_closures(
     return closures
 
 
+RADIANT_GAIN_EMA_TAU_S = 2700.0
+
+
 def read_internal_gains_split(
     hass: HomeAssistant,
     zones: Sequence[ZoneConfig],
@@ -207,23 +210,29 @@ def read_internal_gains_split(
     dt_s: float = 300.0,
     ema_tau_s: float = 1200.0,
     burst_thresh_w: float = 300.0,
+    radiant_ema_tau_s: float = RADIANT_GAIN_EMA_TAU_S,
 ) -> tuple[dict[str, float], dict[str, float]]:
     """Return (total_watts, fast_burst_watts) per zone for observer vs. horizon decay.
 
     Power sensors are low-pass filtered with a 20-minute EMA (when ``ema_state`` is
     provided) to reflect appliance cavity thermal lag while preserving total Wh, and
     excess above ``burst_thresh_w`` (300 W) decays quickly (10-min tau) in the MPC horizon.
+    Radiant gains (e.g. fireplaces/stoves) use a 45-minute EMA for warm-up and ember cooldown.
     """
     q_int: dict[str, float] = {z.id: 0.0 for z in zones}
     q_burst: dict[str, float] = {z.id: 0.0 for z in zones}
     if ema_state is not None:
-        active_power_ids = {g.id for g in gains if g.gain_type == "power_sensor"}
+        active_ema_ids = {
+            g.id for g in gains if g.gain_type == "power_sensor" or g.is_radiant
+        }
         for stale_id in list(ema_state):
-            if stale_id not in active_power_ids:
+            if stale_id not in active_ema_ids:
                 del ema_state[stale_id]
-        alpha = 1.0 - math.exp(-max(1.0, dt_s) / max(60.0, ema_tau_s))
+        alpha_pow = 1.0 - math.exp(-max(1.0, dt_s) / max(60.0, ema_tau_s))
+        alpha_rad = 1.0 - math.exp(-max(1.0, dt_s) / max(60.0, radiant_ema_tau_s))
     else:
-        alpha = 1.0
+        alpha_pow = 1.0
+        alpha_rad = 1.0
 
     for gain in gains:
         w = 0.0
@@ -236,15 +245,28 @@ def read_internal_gains_split(
                     w = min(raw_w, burst_thresh_w)
                 else:
                     prev_w = ema_state[gain.id]
-                    w = prev_w + alpha * (raw_w - prev_w)
+                    alpha_g = alpha_rad if gain.is_radiant else alpha_pow
+                    w = prev_w + alpha_g * (raw_w - prev_w)
                 ema_state[gain.id] = w
             else:
                 w = raw_w
             w_burst = max(0.0, w - burst_thresh_w)
         else:
             st = read_str(hass, gain.entity_id).lower()
-            if st in [s.lower() for s in gain.active_states]:
-                w = gain.fixed_watts * gain.efficiency
+            raw_w = (
+                max(0.0, gain.fixed_watts * gain.efficiency)
+                if st in [s.lower() for s in gain.active_states]
+                else 0.0
+            )
+            if gain.is_radiant and ema_state is not None:
+                if gain.id not in ema_state:
+                    w = raw_w
+                else:
+                    prev_w = ema_state[gain.id]
+                    w = prev_w + alpha_rad * (raw_w - prev_w)
+                ema_state[gain.id] = w
+            else:
+                w = raw_w
 
         if w <= 1e-6:
             continue
@@ -268,18 +290,23 @@ def read_internal_gains_per_source(
     ema_state: dict[str, float] | None = None,
     dt_s: float = 300.0,
     ema_tau_s: float = 1200.0,
+    radiant_ema_tau_s: float = RADIANT_GAIN_EMA_TAU_S,
 ) -> tuple[dict[str, float], dict[str, float]]:
-    """Return (q_int_per_zone, per_gain_watts) using 20-min EMA on power sensors."""
+    """Return (q_int_per_zone, per_gain_watts) using 20-min EMA on power sensors and 45-min EMA on radiant gains."""
     q_int: dict[str, float] = {z.id: 0.0 for z in zones}
     per_gain: dict[str, float] = {}
     if ema_state is not None:
-        active_power_ids = {g.id for g in gains if g.gain_type == "power_sensor"}
+        active_ema_ids = {
+            g.id for g in gains if g.gain_type == "power_sensor" or g.is_radiant
+        }
         for stale_id in list(ema_state):
-            if stale_id not in active_power_ids:
+            if stale_id not in active_ema_ids:
                 del ema_state[stale_id]
-        alpha = 1.0 - math.exp(-max(1.0, dt_s) / max(60.0, ema_tau_s))
+        alpha_pow = 1.0 - math.exp(-max(1.0, dt_s) / max(60.0, ema_tau_s))
+        alpha_rad = 1.0 - math.exp(-max(1.0, dt_s) / max(60.0, radiant_ema_tau_s))
     else:
-        alpha = 1.0
+        alpha_pow = 1.0
+        alpha_rad = 1.0
 
     for gain in gains:
         w = 0.0
@@ -291,14 +318,27 @@ def read_internal_gains_per_source(
                     w = raw_w
                 else:
                     prev_w = ema_state[gain.id]
-                    w = prev_w + alpha * (raw_w - prev_w)
+                    alpha_g = alpha_rad if gain.is_radiant else alpha_pow
+                    w = prev_w + alpha_g * (raw_w - prev_w)
                 ema_state[gain.id] = w
             else:
                 w = raw_w
         else:
             st = read_str(hass, gain.entity_id).lower()
-            if st in [s.lower() for s in gain.active_states]:
-                w = max(0.0, gain.fixed_watts * gain.efficiency)
+            raw_w = (
+                max(0.0, gain.fixed_watts * gain.efficiency)
+                if st in [s.lower() for s in gain.active_states]
+                else 0.0
+            )
+            if gain.is_radiant and ema_state is not None:
+                if gain.id not in ema_state:
+                    w = raw_w
+                else:
+                    prev_w = ema_state[gain.id]
+                    w = prev_w + alpha_rad * (raw_w - prev_w)
+                ema_state[gain.id] = w
+            else:
+                w = raw_w
 
         per_gain[gain.id] = max(0.0, w)
         if w <= 1e-6:
@@ -311,6 +351,29 @@ def read_internal_gains_per_source(
         elif gain.zone_id in q_int:
             q_int[gain.zone_id] += w
     return q_int, per_gain
+
+
+def compute_radiant_zone_gains(
+    zones: Sequence[ZoneConfig],
+    gains: Sequence[GainConfig],
+    per_gain_watts: dict[str, float],
+) -> dict[str, float]:
+    """Aggregate radiant-flagged internal gains (W) per zone including secondary bleed."""
+    q_rad: dict[str, float] = {z.id: 0.0 for z in zones}
+    for gain in gains:
+        if not gain.is_radiant:
+            continue
+        w = max(0.0, float(per_gain_watts.get(gain.id, 0.0)))
+        if w <= 1e-6:
+            continue
+        if gain.secondary_zone_id and gain.secondary_zone_id in q_rad:
+            frac = max(0.0, min(1.0, gain.secondary_fraction))
+            q_rad[gain.secondary_zone_id] += w * frac
+            if gain.zone_id in q_rad:
+                q_rad[gain.zone_id] += w * (1.0 - frac)
+        elif gain.zone_id in q_rad:
+            q_rad[gain.zone_id] += w
+    return q_rad
 
 
 def read_controlled_valves(

@@ -14,7 +14,7 @@ from .models import (
     ZoneConfig,
 )
 from .observer import SOLAR_MULT_MAX, SOLAR_MULT_MIN
-from .thermal import SOLAR_SLAB_FRACTION
+from .thermal import RADIANT_GAIN_SLAB_FRACTION, SOLAR_SLAB_FRACTION
 
 _AIR_SOLAR_FRACTION = 1.0 - SOLAR_SLAB_FRACTION
 _TEMP_MIN_C = 5.0
@@ -47,6 +47,7 @@ class CalibrationDataset:
     gain_excluded_names: list[str] = field(default_factory=list)
     loss_mask: list[bool] | None = None  # [T] False to exclude from loss while keeping rollout continuous
     air_track_zones: list[list[bool]] | None = None  # [T][N] gentle T_air tracking during active high-watt burns
+    q_int_rad: list[list[float]] | None = None  # [T][N] radiant subset of explicit internal gains (W)
 
 
 @dataclass
@@ -828,12 +829,18 @@ def _loss_and_adjoint(
         qsb_t = q_sol_base[t]
         ghi_t = ghi_eff[t]
         qi_t = q_int[t]
+        qir_t = dataset.q_int_rad[t] if dataset.q_int_rad is not None else None
         qs_in = [0.0] * n
         qa_c = [0.0] * n
         for i in range(n):
             q_s_i = (qsb_t[i] if windowed_zones[i] else ghi_t) * sol_p[i]
-            qs_in[i] = q_ufh_t[i] + SOLAR_SLAB_FRACTION * q_s_i
-            qa_c[i] = _AIR_SOLAR_FRACTION * q_s_i + qi_t[i] + b_int[i]
+            q_rad_slab_i = (
+                RADIANT_GAIN_SLAB_FRACTION * min(max(0.0, qir_t[i]), max(0.0, qi_t[i]))
+                if qir_t is not None
+                else 0.0
+            )
+            qs_in[i] = q_ufh_t[i] + SOLAR_SLAB_FRACTION * q_s_i + q_rad_slab_i
+            qa_c[i] = _AIR_SOLAR_FRACTION * q_s_i + (qi_t[i] - q_rad_slab_i) + b_int[i]
         q_slab_in[t] = qs_in
         q_air_const[t] = qa_c
 
@@ -1396,6 +1403,7 @@ def _rollout_eval_states(
         qsb_t = dataset.q_sol_base[t]
         ghi_t = dataset.ghi_eff[t]
         qi_t = dataset.q_int[t]
+        qir_t = dataset.q_int_rad[t] if dataset.q_int_rad is not None else None
 
         ta_next = [0.0] * n
         ts_next = [0.0] * n
@@ -1405,10 +1413,22 @@ def _rollout_eval_states(
                 if windowed[i]
                 else ghi_t * fallback_area[i] * sol_mult[i]
             )
+            q_rad_slab_i = (
+                RADIANT_GAIN_SLAB_FRACTION * min(max(0.0, qir_t[i]), max(0.0, qi_t[i]))
+                if qir_t is not None
+                else 0.0
+            )
             q_sa_i = g_sa[i] * (ts[i] - ta[i])
-            ts_v = ts[i] + dt_c_slab[i] * (q_ufh[i] + SOLAR_SLAB_FRACTION * q_s_i - q_sa_i)
+            ts_v = ts[i] + dt_c_slab[i] * (
+                q_ufh[i] + SOLAR_SLAB_FRACTION * q_s_i + q_rad_slab_i - q_sa_i
+            )
             ta_v = ta[i] + dt_c_air[i] * (
-                q_sa_i - u_out[i] * (ta[i] - tout_t) + q_cpl[i] + _AIR_SOLAR_FRACTION * q_s_i + qi_t[i] + b_int[i]
+                q_sa_i
+                - u_out[i] * (ta[i] - tout_t)
+                + q_cpl[i]
+                + _AIR_SOLAR_FRACTION * q_s_i
+                + (qi_t[i] - q_rad_slab_i)
+                + b_int[i]
             )
             ts_next[i] = max(_SLAB_MIN_C, min(_SLAB_MAX_C, ts_v))
             ta_next[i] = max(_TEMP_MIN_C, min(_TEMP_MAX_C, ta_v))

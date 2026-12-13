@@ -163,6 +163,8 @@ def build_horizon_inputs(
     local_tz_name: str | None = None,
     gain_watts_now: dict[str, float] | None = None,
     gain_profiles: dict[str, GainPersistenceProfile] | None = None,
+    q_int_rad_now: dict[str, float] | None = None,
+    out_q_int_rad_h: list[list[float]] | None = None,
 ) -> tuple[
     list[float],
     list[list[float]],
@@ -193,6 +195,8 @@ def build_horizon_inputs(
         for i, z in enumerate(config.zones)
     ]
     q_sust_vec = [q_int_vec[i] - q_burst_vec[i] for i in range(len(config.zones))]
+    q_rad_map = q_int_rad_now or {}
+    q_rad_vec = [max(0.0, float(q_rad_map.get(z.id, 0.0))) for z in config.zones]
     zone_idx_map = config.zone_index()
     profiles_map = gain_profiles or {}
     base_tz = telemetry.timestamp_utc.tzinfo or timezone.utc
@@ -250,6 +254,7 @@ def build_horizon_inputs(
         if gain_watts_now is not None:
             lag_h = t_mid_s / 3600.0
             step_q_int = [0.0] * len(config.zones)
+            step_q_int_rad = [0.0] * len(config.zones) if out_q_int_rad_h is not None else None
             for gain in config.gains:
                 w_pred = forecast_gain_watts(
                     gain,
@@ -271,9 +276,17 @@ def build_horizon_inputs(
                     step_q_int[sec_idx] += w_pred * frac
                     if pri_idx is not None:
                         step_q_int[pri_idx] += w_pred * (1.0 - frac)
+                    if step_q_int_rad is not None and gain.is_radiant:
+                        step_q_int_rad[sec_idx] += w_pred * frac
+                        if pri_idx is not None:
+                            step_q_int_rad[pri_idx] += w_pred * (1.0 - frac)
                 elif pri_idx is not None:
                     step_q_int[pri_idx] += w_pred
+                    if step_q_int_rad is not None and gain.is_radiant:
+                        step_q_int_rad[pri_idx] += w_pred
             q_int_h.append(step_q_int)
+            if out_q_int_rad_h is not None and step_q_int_rad is not None:
+                out_q_int_rad_h.append(step_q_int_rad)
         else:
             # Legacy fallback when per-source gains are not supplied
             sust_decay = math.exp(-t_mid_s / 7200.0)
@@ -284,6 +297,10 @@ def build_horizon_inputs(
                     for i in range(len(config.zones))
                 ]
             )
+            if out_q_int_rad_h is not None:
+                out_q_int_rad_h.append(
+                    [q_rad_vec[i] * sust_decay for i in range(len(config.zones))]
+                )
 
     pv_surplus_h: list[float] = []
     has_live_pv = (telemetry.grid_export_w is not None) or (telemetry.pv_power_w is not None)

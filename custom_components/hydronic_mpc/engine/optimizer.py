@@ -73,6 +73,8 @@ class HydronicMPCOptimizer:
         local_tz_name: str | None = None,
         gain_watts_now: dict[str, float] | None = None,
         gain_profiles: dict[str, GainPersistenceProfile] | None = None,
+        q_int_rad_now: dict[str, float] | None = None,
+        out_q_int_rad_h: list[list[float]] | None = None,
     ) -> tuple[
         list[float],
         list[list[float]],
@@ -92,6 +94,8 @@ class HydronicMPCOptimizer:
             local_tz_name=local_tz_name,
             gain_watts_now=gain_watts_now,
             gain_profiles=gain_profiles,
+            q_int_rad_now=q_int_rad_now,
+            out_q_int_rad_h=out_q_int_rad_h,
         )
 
     def _candidate_vectors(
@@ -140,6 +144,7 @@ class HydronicMPCOptimizer:
         gain_watts_now: dict[str, float] | None = None,
         gain_profiles: dict[str, GainPersistenceProfile] | None = None,
         duty_learner: DutyCycleLearner | None = None,
+        q_int_rad_now: dict[str, float] | None = None,
     ) -> ControlDecision:
         t_start = time.perf_counter()
         n = len(config.zones)
@@ -175,6 +180,7 @@ class HydronicMPCOptimizer:
                 open_uncontrolled_weight=round(open_unctrl_w, 3),
             )
 
+        q_int_rad_h: list[list[float]] = []
         t_out_h, q_sol_h, q_int_h, mean_ghi, step_local_hours, pv_surplus_h = (
             self._build_horizon_inputs(
                 config,
@@ -186,6 +192,8 @@ class HydronicMPCOptimizer:
                 local_tz_name=local_tz_name,
                 gain_watts_now=gain_watts_now,
                 gain_profiles=gain_profiles,
+                q_int_rad_now=q_int_rad_now,
+                out_q_int_rad_h=q_int_rad_h,
             )
         )
 
@@ -234,6 +242,7 @@ class HydronicMPCOptimizer:
             prev_required_water_temp_c=prev_required_water_temp_c,
             tick_dt_s=tick_dt_s,
             duty_learner=duty_learner,
+            q_int_rad_h=q_int_rad_h,
         )
 
     def _decide_cooling(
@@ -293,6 +302,7 @@ class HydronicMPCOptimizer:
         gain_watts_now: dict[str, float] | None = None,
         gain_profiles: dict[str, GainPersistenceProfile] | None = None,
         duty_learner: DutyCycleLearner | None = None,
+        q_int_rad_h: list[list[float]] | None = None,
     ) -> ControlDecision:
         ctx = build_heating_context(
             config,
@@ -312,6 +322,7 @@ class HydronicMPCOptimizer:
             adaptive_cold_setback=adaptive_cold_setback,
             mid_cycle_closed_ts=mid_cycle_closed_ts,
             duty_learner=duty_learner,
+            q_int_rad_h=q_int_rad_h,
         )
         bounds = build_comfort_bounds(ctx)
 

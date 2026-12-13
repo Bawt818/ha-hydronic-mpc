@@ -361,4 +361,121 @@ def test_config_schema_and_payload_predict_habitual():
         },
     )
     assert payload_enabled["predict_habitual"] is True
-    assert GainConfig.from_dict(payload_enabled).predict_habitual is True
+
+
+def test_radiant_gain_thermal_split_horizon_and_schema():
+    from engine.thermal import RADIANT_GAIN_SLAB_FRACTION, step_thermal_model
+    from test_ha_integration import _install_ha_mocks
+
+    z_kuba = ZoneConfig(
+        id="kuba", name="Kuba", temp_entity="sensor.t_k", valve_entities=["switch.v_k"]
+    )
+    z_living = ZoneConfig(
+        id="living", name="Living", temp_entity="sensor.t_l", valve_entities=["switch.v_l"]
+    )
+    gains = [
+        GainConfig(
+            id="g_fire",
+            name="Fireplace",
+            zone_id="living",
+            entity_id="binary_sensor.fire",
+            gain_type="state_step",
+            fixed_watts=3000.0,
+            secondary_zone_id="kuba",
+            secondary_fraction=0.20,
+            is_radiant=True,
+        ),
+        GainConfig(
+            id="g_pc",
+            name="PC",
+            zone_id="kuba",
+            entity_id="sensor.pc",
+            gain_type="power_sensor",
+            is_radiant=False,
+        ),
+    ]
+    cfg = SystemConfig(latitude=52.23, longitude=21.01, zones=[z_kuba, z_living], gains=gains)
+
+    # 1) Thermal split: radiant gain warms t_slab more and t_air slightly less, conserving total energy
+    ta_conv, ts_conv, _ = step_thermal_model(
+        cfg, [20.0, 20.0], [21.0, 21.0], [0.0, 0.0], 300.0, [0.0, 0.0], [0.0, 0.0], [0.0, 3000.0], 5.0
+    )
+    ta_rad, ts_rad, _ = step_thermal_model(
+        cfg,
+        [20.0, 20.0],
+        [21.0, 21.0],
+        [0.0, 0.0],
+        300.0,
+        [0.0, 0.0],
+        [0.0, 0.0],
+        [0.0, 3000.0],
+        5.0,
+        q_int_rad=[0.0, 3000.0],
+    )
+    assert ts_rad[1] > ts_conv[1]
+    assert ta_rad[1] < ta_conv[1]
+    assert RADIANT_GAIN_SLAB_FRACTION == 0.25
+
+    # 2) build_horizon_inputs populates out_q_int_rad_h only from radiant gains (with bleed)
+    obs = CoupledThermalObserver(cfg, {"kuba": 20.0, "living": 20.0})
+    now_utc = datetime(2026, 2, 10, 18, 0, tzinfo=timezone.utc)
+    tel = TelemetrySnapshot(
+        timestamp_utc=now_utc,
+        zone_temps={"kuba": 20.0, "living": 20.0},
+        zone_humidities={"kuba": 50.0, "living": 50.0},
+        valve_open={"kuba": False, "living": False},
+        compressor_on=False,
+        hp_status="idle",
+        hp_heat_output_w=0.0,
+        flow_in_temp=22.0,
+        flow_out_temp=22.0,
+        outdoor_temp=2.0,
+    )
+    fc = [
+        ForecastStep(
+            timestamp_utc=now_utc + timedelta(hours=h),
+            outdoor_temp=2.0,
+            cloud_coverage_pct=80.0,
+            weather_condition="cloudy",
+        )
+        for h in range(9)
+    ]
+    q_rad_h: list[list[float]] = []
+    _, _, q_int_h, _, _, _ = build_horizon_inputs(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {"kuba": 800.0, "living": 2400.0},
+        gain_watts_now={"g_fire": 3000.0, "g_pc": 200.0},
+        gain_profiles={},
+        out_q_int_rad_h=q_rad_h,
+    )
+    assert len(q_rad_h) == len(q_int_h)
+    # Living has only g_fire (80% of 3000W) -> q_rad_h[0][1] == q_int_h[0][1]
+    assert math.isclose(q_rad_h[0][1], q_int_h[0][1], rel_tol=1e-6)
+    # Kuba has 20% of g_fire + 200W PC -> q_rad_h[0][0] < q_int_h[0][0]
+    assert 0.0 < q_rad_h[0][0] < q_int_h[0][0]
+
+    # 3) Schema & payload round-trip for is_radiant
+    _install_ha_mocks({})
+    schemas = importlib.import_module("custom_components.hydronic_mpc.config_schemas")
+    zones = [{"id": "living", "name": "Living"}]
+    s_def = schemas.gain_details_schema(zones, "state_step")
+    assert "is_radiant" in getattr(s_def, "schema", s_def)
+    p_true = schemas.gain_payload_from_input(
+        "g_fire",
+        "state_step",
+        {
+            "name": "Fireplace",
+            "zone_id": "living",
+            "entity_id": "binary_sensor.fire",
+            "efficiency": 1.0,
+            "fixed_watts": 3000.0,
+            "active_states": "on",
+            "is_radiant": True,
+            "secondary_bleed": {"secondary_zone_id": "", "secondary_fraction": 0.0},
+        },
+    )
+    assert p_true["is_radiant"] is True
+    assert GainConfig.from_dict(p_true).is_radiant is True

@@ -571,6 +571,7 @@ def evaluate_candidates(
             q_ufh = compute_step_ufh_power(ctx, u_k, ts, k, include_active_floor=True)
             t_out_k = t_out_h[k]
             t_wall_k = t_out_wall_h[k]
+            q_rad_k = ctx.q_int_rad_h[k] if ctx.q_int_rad_h is not None else None
             ta, ts, db = step_thermal_model_prepared(
                 thermal_params,
                 ta,
@@ -580,6 +581,7 @@ def evaluate_candidates(
                 q_sol_h[k],
                 q_int_h[k],
                 t_out_k,
+                q_int_rad=q_rad_k,
             )
 
             disc = disc_h[k]
@@ -597,7 +599,13 @@ def evaluate_candidates(
             for i in range(n):
                 if not is_heat[i]:
                     continue
-                t_op = op_coeffs[i].compute(ta[i], ts[i], t_out_k, t_wall_k)
+                t_op = op_coeffs[i].compute(
+                    ta[i],
+                    ts[i],
+                    t_out_k,
+                    t_wall_k,
+                    q_rad_w=(q_rad_k[i] if q_rad_k is not None else 0.0),
+                )
                 step_ops[i] = t_op
                 hi_i = high_k[i]
                 if in_6h:
@@ -709,6 +717,7 @@ def run_coast_rollout(
         q_ufh_c = compute_step_ufh_power(ctx, coast_u, ts_c, k, include_active_floor=False)
         t_out_k = ctx.t_out_h[k]
         t_wall_k = ctx.t_out_wall_h[k]
+        q_rad_k = ctx.q_int_rad_h[k] if ctx.q_int_rad_h is not None else None
         ta_c, ts_c, db_c = step_thermal_model_prepared(
             thermal_params,
             ta_c,
@@ -718,12 +727,19 @@ def run_coast_rollout(
             ctx.q_sol_h[k],
             ctx.q_int_h[k],
             t_out_k,
+            q_int_rad=q_rad_k,
         )
         high_k = bounds.high_h[k]
         for i in range(n):
             if not is_heat[i]:
                 continue
-            t_op_c = op_coeffs[i].compute(ta_c[i], ts_c[i], t_out_k, t_wall_k)
+            t_op_c = op_coeffs[i].compute(
+                ta_c[i],
+                ts_c[i],
+                t_out_k,
+                t_wall_k,
+                q_rad_w=(q_rad_k[i] if q_rad_k is not None else 0.0),
+            )
             if t_op_c > coast_peaks[i]:
                 coast_peaks[i] = t_op_c
             if t_op_c > high_k[i]:

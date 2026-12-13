@@ -9,10 +9,13 @@ if str(ENGINE_PARENT) not in sys.path:
     sys.path.insert(0, str(ENGINE_PARENT))
 
 from engine.comfort import (  # noqa: E402
+    RADIANT_GAIN_MAX_OFFSET_C,
     dew_point_c,
     envelope_radiant_offset_c,
     is_dew_point_safe,
     operative_temperature,
+    prepare_operative_temp_coeffs,
+    radiant_gain_offset_c,
     zone_window_u_pair,
     zone_window_u_wk,
 )
@@ -125,3 +128,32 @@ def test_envelope_radiant_offset_and_window_shutters():
     op_base = operative_temperature(22.0, 23.0, alpha=0.72, rh_pct=45.0)
     op_shifted = operative_temperature(22.0, 23.0, alpha=0.72, rh_pct=45.0, env_offset_c=-0.3)
     assert abs(op_shifted - (op_base - 0.3)) < 1e-6
+
+
+def test_radiant_gain_offset_and_operative_temp():
+    assert radiant_gain_offset_c(0.0, 12.6) == 0.0
+    assert radiant_gain_offset_c(-500.0, 12.6) == 0.0
+    assert radiant_gain_offset_c(2000.0, 12.6, coeff=0.0) == 0.0
+
+    off_2kw = radiant_gain_offset_c(2000.0, 12.6, coeff=1.0)
+    assert 0.0 < off_2kw <= RADIANT_GAIN_MAX_OFFSET_C
+    # Clamped at RADIANT_GAIN_MAX_OFFSET_C for huge sources
+    assert radiant_gain_offset_c(50000.0, 6.0, coeff=1.0) == RADIANT_GAIN_MAX_OFFSET_C
+
+    op_no_rad = operative_temperature(21.0, 22.0, alpha=0.72, rh_pct=45.0)
+    op_with_rad = operative_temperature(
+        21.0, 22.0, alpha=0.72, rh_pct=45.0, rad_offset_c=off_2kw
+    )
+    assert abs((op_with_rad - op_no_rad) - off_2kw) < 1e-6
+
+    coeffs = prepare_operative_temp_coeffs(
+        alpha=0.72,
+        rh_pct=45.0,
+        rh_coeff=0.01,
+        u_out_eff_wk=15.0,
+        c_slab_mj_k=12.6,
+        coeff=1.0,
+    )
+    t_op_0 = coeffs.compute(21.0, 22.0, 5.0, 5.0, q_rad_w=0.0)
+    t_op_rad = coeffs.compute(21.0, 22.0, 5.0, 5.0, q_rad_w=2000.0)
+    assert abs((t_op_rad - t_op_0) - off_2kw) < 1e-6

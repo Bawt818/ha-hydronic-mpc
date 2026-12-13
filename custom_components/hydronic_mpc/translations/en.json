@@ -752,10 +752,12 @@
           "efficiency": "Room Heat Fraction",
           "fixed_watts": "Heat Output When Active (W)",
           "active_states": "Active States (comma-separated)",
-          "predict_habitual": "Predict Habitual Gains"
+          "predict_habitual": "Predict Habitual Gains",
+          "is_radiant": "Radiant Heat Source (Fireplace / Stove)"
         },
         "data_description": {
-          "predict_habitual": "When enabled and at least 7 days of Recorder history exist, anticipate predictable daily routines (e.g., an evening PC) before the device turns on."
+          "predict_habitual": "When enabled and at least 7 days of Recorder history exist, anticipate predictable daily routines (e.g., an evening PC) before the device turns on.",
+          "is_radiant": "Enable for fireplaces, wood stoves, or radiant heaters. Routes 25% of heat into thermal mass, applies a 45-minute warm-up/ember cooldown lag, and models radiant warmth in operative temperature."
         },
         "sections": {
           "secondary_bleed": {
@@ -782,10 +784,12 @@
           "efficiency": "Room Heat Fraction",
           "fixed_watts": "Heat Output When Active (W)",
           "active_states": "Active States (comma-separated)",
-          "predict_habitual": "Predict Habitual Gains"
+          "predict_habitual": "Predict Habitual Gains",
+          "is_radiant": "Radiant Heat Source (Fireplace / Stove)"
         },
         "data_description": {
-          "predict_habitual": "When enabled and at least 7 days of Recorder history exist, anticipate predictable daily routines (e.g., an evening PC) before the device turns on."
+          "predict_habitual": "When enabled and at least 7 days of Recorder history exist, anticipate predictable daily routines (e.g., an evening PC) before the device turns on.",
+          "is_radiant": "Enable for fireplaces, wood stoves, or radiant heaters. Routes 25% of heat into thermal mass, applies a 45-minute warm-up/ember cooldown lag, and models radiant warmth in operative temperature."
         },
         "sections": {
           "secondary_bleed": {

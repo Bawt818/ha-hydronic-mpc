@@ -77,6 +77,7 @@ class GainConfig:
     secondary_zone_id: str | None = None
     secondary_fraction: float = 0.0
     predict_habitual: bool = False
+    is_radiant: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -100,6 +101,7 @@ class GainConfig:
             secondary_zone_id=data.get("secondary_zone_id") or None,
             secondary_fraction=float(data.get("secondary_fraction", 0.0)),
             predict_habitual=bool(data.get("predict_habitual", False)),
+            is_radiant=bool(data.get("is_radiant", False)),
         )
 
 

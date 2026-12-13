@@ -4345,5 +4345,84 @@ def test_coordinator_preserves_cycle_timers_across_defrost():
     asyncio.run(_run())
 
 
+def test_radiant_state_step_ema_and_zone_aggregation():
+    states_map = {
+        "binary_sensor.fireplace": ("off", {}),
+        "sensor.pc_power": ("200.0", {}),
+    }
+
+    async def _run():
+        HomeAssistant, _ = _install_ha_mocks(states_map)
+        models_mod = importlib.import_module("custom_components.hydronic_mpc.engine.models")
+        tel_mod = importlib.import_module("custom_components.hydronic_mpc.telemetry")
+
+        hass = HomeAssistant(states_map)
+        zones = [
+            models_mod.ZoneConfig(
+                id="living",
+                name="Living",
+                temp_entity="sensor.t_liv",
+                valve_entities=["switch.v_liv"],
+            ),
+            models_mod.ZoneConfig(
+                id="hall",
+                name="Hall",
+                temp_entity="sensor.t_hall",
+                valve_entities=["switch.v_hall"],
+            ),
+        ]
+        gains = [
+            models_mod.GainConfig(
+                id="g_fire",
+                name="Fireplace",
+                zone_id="living",
+                entity_id="binary_sensor.fireplace",
+                gain_type="state_step",
+                fixed_watts=3000.0,
+                active_states=["on"],
+                secondary_zone_id="hall",
+                secondary_fraction=0.2,
+                is_radiant=True,
+            ),
+            models_mod.GainConfig(
+                id="g_pc",
+                name="PC",
+                zone_id="hall",
+                entity_id="sensor.pc_power",
+                gain_type="power_sensor",
+                is_radiant=False,
+            ),
+        ]
+        ema_state = {}
+        # Step 1: cold start with fireplace off -> 0 W
+        q1, per1 = tel_mod.read_internal_gains_per_source(
+            hass, zones, gains, ema_state=ema_state, dt_s=300.0
+        )
+        assert per1["g_fire"] == 0.0
+        assert q1["living"] == 0.0
+
+        # Step 2: fireplace turns on -> 45-min EMA ramps smoothly (not instant 3000 W)
+        states_map["binary_sensor.fireplace"] = ("on", {})
+        q2, per2 = tel_mod.read_internal_gains_per_source(
+            hass, zones, gains, ema_state=ema_state, dt_s=300.0
+        )
+        assert 200.0 < per2["g_fire"] < 500.0
+
+        # Step 3: fireplace turns off -> ember tail decays gradually instead of dropping to 0
+        states_map["binary_sensor.fireplace"] = ("off", {})
+        q3, per3 = tel_mod.read_internal_gains_per_source(
+            hass, zones, gains, ema_state=ema_state, dt_s=300.0
+        )
+        assert 150.0 < per3["g_fire"] < per2["g_fire"]
+
+        # Radiant aggregation includes only g_fire with secondary bleed, excluding g_pc
+        q_rad = tel_mod.compute_radiant_zone_gains(zones, gains, per3)
+        assert abs(q_rad["living"] - per3["g_fire"] * 0.8) < 1e-6
+        assert abs(q_rad["hall"] - per3["g_fire"] * 0.2) < 1e-6
+        assert q3["hall"] > q_rad["hall"] + 150.0
+
+    asyncio.run(_run())
+
+
 
 

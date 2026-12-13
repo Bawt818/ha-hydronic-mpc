@@ -86,6 +86,7 @@ from .schedule_bridge import async_build_zone_schedule_horizon
 from .telemetry import (
     UNAVAILABLE_STATES as _UNAVAILABLE,
     compute_live_solar_gains,
+    compute_radiant_zone_gains,
     read_active_state_opt,
     read_bool_opt,
     read_controlled_valves,
@@ -961,11 +962,14 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         )
         telemetry.solar_override_wm2 = solar_override_wm2
         q_int_now, gain_watts_now = self._read_internal_gains_per_source(dt_s)
+        q_int_rad_now = compute_radiant_zone_gains(
+            self.system_config.zones, self.system_config.gains, gain_watts_now
+        )
         self._last_gain_watts = gain_watts_now
         self._maybe_schedule_gain_profile_refresh(now_ts)
 
         estimates_list = self.observer.predict_and_update(
-            dt_s, telemetry, q_sol_now, q_int_now
+            dt_s, telemetry, q_sol_now, q_int_now, q_int_rad=q_int_rad_now
         )
         estimates = {e.zone_id: e for e in estimates_list}
 
@@ -1082,6 +1086,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             gain_watts_now=gain_watts_now,
             gain_profiles=self.gain_profiles,
             duty_learner=self.duty_learner,
+            q_int_rad_now=q_int_rad_now,
         )
         self._last_in_setback_ramp = (
             decision.season_mode == "heating"

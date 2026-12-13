@@ -10,6 +10,10 @@ def clamp(val: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, val))
 
 
+RADIANT_GAIN_MRT_FRACTION = 0.35
+RADIANT_GAIN_MAX_OFFSET_C = 1.0
+
+
 def zone_window_u_pair(
     windows: Any,
     zone_id: str,
@@ -124,6 +128,30 @@ def envelope_radiant_offset_c(
     return clamp(raw_shift, -1.0, 0.5)
 
 
+def _radiant_gain_coeff(c_slab_mj_k: float, coeff: float = 1.0) -> float:
+    """Return radiant operative-temperature shift coeff (°C/W) for radiant internal gains."""
+    if not (math.isfinite(c_slab_mj_k) and math.isfinite(coeff) and coeff > 0.0 and c_slab_mj_k > 0.0):
+        return 0.0
+    area_m2 = max(6.0, float(c_slab_mj_k) / 0.42)
+    a_tot = 2.0 * area_m2 + 4.0 * math.sqrt(area_m2) * 2.7
+    val = 0.50 * RADIANT_GAIN_MRT_FRACTION * float(coeff) / (7.7 * a_tot)
+    return val if math.isfinite(val) else 0.0
+
+
+def radiant_gain_offset_c(
+    q_rad_w: float,
+    c_slab_mj_k: float,
+    coeff: float = 1.0,
+) -> float:
+    """Mean-radiant operative-temperature boost (°C) from a radiant heat source (fireplace/stove)."""
+    if not (math.isfinite(q_rad_w) and q_rad_w > 0.0):
+        return 0.0
+    c = _radiant_gain_coeff(c_slab_mj_k, coeff=coeff)
+    if c <= 0.0:
+        return 0.0
+    return clamp(c * float(q_rad_w), 0.0, RADIANT_GAIN_MAX_OFFSET_C)
+
+
 def operative_temperature(
     t_air: float,
     t_slab: float,
@@ -131,11 +159,14 @@ def operative_temperature(
     rh_pct: float | None = None,
     rh_coeff: float = 0.01,
     env_offset_c: float = 0.0,
+    rad_offset_c: float = 0.0,
 ) -> float:
     """Compute feels-like operative temperature combining air, slab radiant, envelope radiant, and RH."""
     t_op = alpha * t_air + (1.0 - alpha) * t_slab
     if math.isfinite(env_offset_c):
         t_op += env_offset_c
+    if math.isfinite(rad_offset_c):
+        t_op += rad_offset_c
     if rh_pct is not None and math.isfinite(rh_pct):
         t_op += rh_coeff * clamp(rh_pct - 45.0, -20.0, 25.0)
     return t_op
@@ -151,6 +182,7 @@ class OperativeTempCoeffs:
     env_win_coeff: float
     env_wall_coeff: float
     has_env: bool
+    rad_gain_coeff: float = 0.0
 
     def compute(
         self,
@@ -158,6 +190,7 @@ class OperativeTempCoeffs:
         t_slab: float,
         t_out_win: float,
         t_out_wall: float,
+        q_rad_w: float = 0.0,
     ) -> float:
         """Compute operative temperature using precomputed envelope and humidity terms."""
         t_op = self.alpha * t_air + self.one_minus_alpha * t_slab + self.rh_offset_c
@@ -176,6 +209,11 @@ class OperativeTempCoeffs:
                 elif raw_shift > 0.5:
                     raw_shift = 0.5
                 t_op += raw_shift
+        if self.rad_gain_coeff > 0.0 and -1e308 < q_rad_w < 1e308 and q_rad_w > 0.0:
+            rad_shift = self.rad_gain_coeff * q_rad_w
+            if rad_shift > RADIANT_GAIN_MAX_OFFSET_C:
+                rad_shift = RADIANT_GAIN_MAX_OFFSET_C
+            t_op += rad_shift
         return t_op
 
 
@@ -210,6 +248,7 @@ def prepare_operative_temp_coeffs(
         env_win_coeff=env_win_coeff,
         env_wall_coeff=env_wall_coeff,
         has_env=(env_win_coeff != 0.0 or env_wall_coeff != 0.0),
+        rad_gain_coeff=_radiant_gain_coeff(c_slab_mj_k, coeff=coeff),
     )
 
 

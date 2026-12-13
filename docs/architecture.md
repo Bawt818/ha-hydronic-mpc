@@ -65,14 +65,14 @@ where $u_i \in \{0, 1\}$ is zone $i$'s valve state, $w_i$ is `hydraulic_weight`,
 Integrated with sub-stepped Euler ($\Delta t_{\text{sub}} \le 300\text{ s}$):
 
 $$
-C_{\text{slab}, i} \frac{dT_{\text{slab}, i}}{dt} = Q_{\text{ufh}, i} + 0.35 \cdot Q_{\text{sol}, i} - G_{sa, i}(T_{\text{slab}, i} - T_{\text{air}, i})
+C_{\text{slab}, i} \frac{dT_{\text{slab}, i}}{dt} = Q_{\text{ufh}, i} + 0.35 \cdot Q_{\text{sol}, i} + 0.25 \cdot Q_{\text{int,rad}, i} - G_{sa, i}(T_{\text{slab}, i} - T_{\text{air}, i})
 $$
 
 $$
-C_{\text{air}, i} \frac{dT_{\text{air}, i}}{dt} = G_{sa, i}(T_{\text{slab}, i} - T_{\text{air}, i}) - U_{\text{out}, i}^{\text{eff}}(T_{\text{air}, i} - T_{\text{out}}) + \sum_{j} G_{ij}(T_{\text{air}, j} - T_{\text{air}, i}) + 0.65 \cdot Q_{\text{sol}, i} + Q_{\text{int}, i} + Q_{\text{base}, i} + d_{\text{bias}, i}
+C_{\text{air}, i} \frac{dT_{\text{air}, i}}{dt} = G_{sa, i}(T_{\text{slab}, i} - T_{\text{air}, i}) - U_{\text{out}, i}^{\text{eff}}(T_{\text{air}, i} - T_{\text{out}}) + \sum_{j} G_{ij}(T_{\text{air}, j} - T_{\text{air}, i}) + 0.65 \cdot Q_{\text{sol}, i} + (Q_{\text{int}, i} - 0.25 \cdot Q_{\text{int,rad}, i}) + Q_{\text{base}, i} + d_{\text{bias}, i}
 $$
 
-where $35\%$ of window solar gain heats the slab directly (`SOLAR_SLAB_FRACTION = 0.35`) and $65\%$ heats the room air, $G_{ij}$ is the inter-room conductance from **Manage Inter-Room Couplings**, and $U_{\text{out}, i}^{\text{eff}} = U_{\text{out}, i} \cdot s_{u, i}$ (where $s_{u, i}$ is the learned `u_out_scale`).
+where $35\%$ of window solar gain heats the slab directly (`SOLAR_SLAB_FRACTION = 0.35`) and $65\%$ heats the room air, $25\%$ of radiant internal gains (`is_radiant = true`, e.g. fireplaces/wood stoves, smoothed with a 45-minute EMA) heats the slab directly (`RADIANT_GAIN_SLAB_FRACTION = 0.25`), $G_{ij}$ is the inter-room conductance from **Manage Inter-Room Couplings**, and $U_{\text{out}, i}^{\text{eff}} = U_{\text{out}, i} \cdot s_{u, i}$ (where $s_{u, i}$ is the learned `u_out_scale`).
 
 ### Initial Thermal Priors from Floor Area & Finish
 
@@ -92,11 +92,12 @@ When a zone is configured, `compute_zone_thermal_params()` in `const.py` estimat
 Rather than controlling raw air temperature alone, the optimizer regulates **operative (feels-like) temperature**:
 
 $$
-T_{\text{op}, i} = \alpha_i T_{\text{air}, i} + (1 - \alpha_i) T_{\text{slab}, i} + \Delta T_{\text{env}, i} + c_{\text{rh}} \cdot \text{clamp}(\text{RH}_i - 45,\ -20,\ 25)
+T_{\text{op}, i} = \alpha_i T_{\text{air}, i} + (1 - \alpha_i) T_{\text{slab}, i} + \Delta T_{\text{env}, i} + \Delta T_{\text{rad}, i} + c_{\text{rh}} \cdot \text{clamp}(\text{RH}_i - 45,\ -20,\ 25)
 $$
 
 - **Slab Radiant Weight ($1 - \alpha_i$):** Derived from floor finish (`tile` = `0.30`, `mixed` = `0.28`, `hardwood` = `0.26`, `carpet` = `0.20`, adjusted for `covered_floor_pct`).
 - **Cold Exterior Wall & Window Radiant Offset ($\Delta T_{\text{env}, i}$):** Controlled by `envelope_radiant_coeff` (default `1.0`). Estimates radiant chill from cold exterior walls (tracked with a slow outdoor temperature filter) and glazing (tracked with live outdoor temperature), accounting for a `30%` window-conductance reduction when motorized shutters are closed. Clamped to `[-1.0, +0.5] °C`.
+- **Radiant Internal Gain Boost ($\Delta T_{\text{rad}, i}$):** For gains flagged `is_radiant = true`, estimates mean-radiant warmth (`RADIANT_GAIN_MRT_FRACTION = 0.35`, scaled by `envelope_radiant_coeff`, clamped to `[0.0, +1.0] °C`).
 - **Humidity Adjustment ($c_{\text{rh}} = 0.01\text{ °C}/\%$):** Mild comfort shift when a zone humidity sensor is configured.
 
 ---

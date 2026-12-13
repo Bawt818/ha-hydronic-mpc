@@ -657,6 +657,7 @@ async def async_load_calibration_dataset(
     # without breaking multi-day slab continuity)
     n_z = len(config.zones)
     q_int = [[0.0] * n_z for _ in range(n_steps)]
+    q_int_rad = [[0.0] * n_z for _ in range(n_steps)]
     z_idx = config.zone_index()
     gain_excluded_mask = [False] * n_steps
     air_track_zones = [[False] * n_z for _ in range(n_steps)]
@@ -706,6 +707,15 @@ async def async_load_calibration_dataset(
                     elif cooldown_rem > 0:
                         gain_excluded_mask[t] = True
                         cooldown_rem -= 1
+        if gain.is_radiant and w_series:
+            alpha_rad = 1.0 - math.exp(-_DT_S / 2700.0)
+            ema_w = w_series[0]
+            smoothed: list[float] = []
+            for wt in w_series:
+                ema_w = ema_w + alpha_rad * (wt - ema_w)
+                smoothed.append(ema_w)
+            w_series = smoothed
+
         frac = max(0.0, min(1.0, gain.secondary_fraction))
         for t in range(n_steps):
             wt = w_series[t]
@@ -715,8 +725,14 @@ async def async_load_calibration_dataset(
                 q_int[t][si] += wt * frac
                 if zi is not None:
                     q_int[t][zi] += wt * (1.0 - frac)
+                if gain.is_radiant:
+                    q_int_rad[t][si] += wt * frac
+                    if zi is not None:
+                        q_int_rad[t][zi] += wt * (1.0 - frac)
             elif zi is not None:
                 q_int[t][zi] += wt
+                if gain.is_radiant:
+                    q_int_rad[t][zi] += wt
 
     loss_mask: list[bool] | None = None
     gain_excluded_steps = 0
@@ -738,6 +754,7 @@ async def async_load_calibration_dataset(
         q_sol_base=q_sol_base,
         ghi_eff=ghi_eff,
         q_int=q_int,
+        q_int_rad=q_int_rad,
         valid_step=valid_step,
         has_heat_output_sensor=bool(heat_out_eid and any(v is not None for v in hp_heat_raw)),
         cooling_excluded_steps=cooling_excluded_steps,
