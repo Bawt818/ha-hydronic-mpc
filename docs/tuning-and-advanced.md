@@ -126,6 +126,9 @@ Hydronic Coupled MPC combines two complementary layers of model learning:
 
 ## Troubleshooting & FAQ
 
+> [!TIP]
+> **Need to report a bug?** Export a diagnostics snapshot from **Settings → Devices & Services → Hydronic Coupled MPC → ⋮ → Download diagnostics** and attach the `.json` file to your GitHub issue (latitude/longitude are automatically redacted).
+
 ### Valves are not moving at all
 - Check `switch.<hub>_shadow_mode_log_only`. It defaults to **ON** on every new installation. Turn it **OFF** only after completing the [Shadow Mode Checklist](getting-started.md#shadow-mode-onboarding-checklist-37-days).
 - Check `select.<hub>_season_mode` and each zone's `climate.<zone>` HVAC mode (ensure it is `heat` or `cool`, not `off`).

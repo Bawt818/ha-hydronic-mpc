@@ -7,7 +7,7 @@
 > [!WARNING]
 > **Early Development (`v0.1.0`):** This integration is under active development and has not yet been thoroughly field-tested across diverse installations. It has primarily been developed and validated on a single fixed-speed ground-source heat pump (Luxtronik) with hydronic underfloor heating and always-open bathroom/hallway loops. Configuration options, entity schemas, and controller behavior may still change. Always start in **Shadow Mode** (enabled by default) before allowing live valve or heat-pump control.
 
-Centralized **Model Predictive Control (MPC)** custom integration for Home Assistant, designed for hydronic underfloor heating (UFH) and optional passive brine cooling.
+Centralized **Model Predictive Control (MPC)** custom integration for Home Assistant, designed for hydronic underfloor heating (UFH) and optional passive and active cooling.
 
 Instead of letting each room thermostat toggle manifold actuators blindly, **Hydronic Coupled MPC** models the coupled thermal physics of all zones together, looks ahead over an 8-hour weather, solar, and PV horizon, and coordinates manifold valves—and optionally your heat pump's target curve offset—every 5 minutes.
 
@@ -47,7 +47,9 @@ flowchart LR
 - **Adaptive Cold-Weather Setback & Morning Solar Forgiveness:** Scales night/Eco setbacks in freezing weather (configurable per zone) and avoids unnecessary morning heating when solar gain is about to warm the room.
 - **Daytime PV Pre-Charging:** Stores surplus PV energy in the concrete slab within configurable per-zone temperature caps.
 - **Optional Heat-Pump Curve Nudging:** Bounded adjustment of the heat pump's target curve offset for mild-weather overheat suppression, PV pre-charge boost, and brine-drop long-cycle trimming—protected by daily write budgets, cooldowns, and hysteresis.
-- **Passive Cooling & Dew-Point Guard:** Supports passive cooling prioritization with optional per-zone dew-point condensation lockout.
+- **Passive & Active Cooling + Dew-Point Guard:** Supports passive brine cooling and active ASHP cooling with optional per-zone dew-point condensation lockout and PV pre-cool bias.
+- **Radiant Heat Sources (Fireplace / Stove):** Optional radiant internal gains with slab/air split, 45-minute thermal-tail EMA, and operative-temperature MRT boost.
+- **Built-In Diagnostics Export:** Native Home Assistant *Download diagnostics* JSON snapshot (with coordinates redacted) for fast troubleshooting.
 
 ---
 
@@ -106,7 +108,7 @@ flowchart LR
 | [**Scheduling & PV Pre-Charging**](docs/scheduling-and-pv.md) | Comfort/Eco presets, HACS Scheduler Card auto-discovery vs. HA `schedule.*` helpers, adaptive cold-weather setback, morning solar forgiveness, and daytime PV pre-charging. |
 | [**Entities & Dashboards**](docs/entities-and-dashboards.md) | Complete catalog of Hub & Zone entities, attributes, all `decision_reason` codes, and copy-pasteable native HA + optional Scheduler Card dashboard YAML. |
 | [**Tuning, Advanced Features & Troubleshooting**](docs/tuning-and-advanced.md) | Hydraulic protection, bounded HP curve nudging, brine-drop trim, post-DHW alignment, passive cooling & dew-point guard, expert weights, and FAQ. |
-| [**Architecture & Thermal Physics**](docs/architecture.md) | Deep dive into the 5-minute control loop, coupled 2-node thermal model, operative temperature & radiant chill, 3N EKF observer, 8-hour MPC optimizer, and planned auto-tuning. |
+| [**Architecture & Thermal Physics**](docs/architecture.md) | Deep dive into the 5-minute control loop, coupled 2-node thermal model, operative temperature & radiant chill, 3N EKF observer, 8-hour MPC optimizer, and built-in historical auto-calibration. |
 
 ---
 
