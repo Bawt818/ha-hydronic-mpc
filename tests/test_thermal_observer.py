@@ -1151,3 +1151,69 @@ def test_observer_radiant_gain_warms_slab_and_operative_temp():
     assert obs_rad.t_slab[0] > obs_conv.t_slab[0]
     assert est_rad[0].t_operative > est_conv[0].t_operative
 
+
+def test_observer_from_dict_and_sync_config_init_new_zone_from_sensor():
+    cfg_two = _two_zone_cfg()
+    obs = CoupledThermalObserver(cfg_two, {"living": 21.5, "bedroom": 20.5})
+    saved = obs.to_dict()
+
+    # Add a third uncalibrated zone ('gym') via from_dict
+    cfg_three = _two_zone_cfg()
+    cfg_three.zones.append(
+        ZoneConfig(
+            id="gym",
+            name="Gym",
+            temp_entity="sensor.gym_t",
+            valve_entities=["switch.gym_v"],
+        )
+    )
+    restored = CoupledThermalObserver.from_dict(cfg_three, saved)
+    t0 = datetime(2026, 12, 14, 18, 0, tzinfo=timezone.utc)
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.5, "bedroom": 20.5, "gym": 16.0},
+        zone_humidities={},
+        valve_open={"living": False, "bedroom": False, "gym": False},
+        compressor_on=False,
+        hp_status="idle",
+        hp_heat_output_w=0.0,
+        flow_in_temp=22.0,
+        flow_out_temp=22.0,
+        outdoor_temp=2.0,
+    )
+    restored.predict_and_update(
+        300.0,
+        tel,
+        {"living": 0.0, "bedroom": 0.0, "gym": 0.0},
+        {"living": 0.0, "bedroom": 0.0, "gym": 0.0},
+    )
+    # Existing zones stay near saved temps; new gym zone initializes from 16.0 C (not 21.0 C)
+    assert abs(restored.t_air[0] - 21.5) < 0.2
+    assert abs(restored.t_air[2] - 16.0) < 0.2
+    assert abs(restored.d_bias[2]) < 100.0
+
+    # Same behavior for sync_config adding a 4th zone
+    cfg_four = _two_zone_cfg()
+    cfg_four.zones = list(cfg_three.zones) + [
+        ZoneConfig(
+            id="guest",
+            name="Guest",
+            temp_entity="sensor.guest_t",
+            valve_entities=["switch.guest_v"],
+        )
+    ]
+    restored.sync_config(cfg_four)
+    tel.zone_temps["guest"] = 15.0
+    tel.valve_open["guest"] = False
+    restored.predict_and_update(
+        300.0,
+        tel,
+        {"living": 0.0, "bedroom": 0.0, "gym": 0.0, "guest": 0.0},
+        {"living": 0.0, "bedroom": 0.0, "gym": 0.0, "guest": 0.0},
+        pause_adaptation_zones={"gym"},
+    )
+    assert abs(restored.t_air[3] - 15.0) < 0.2
+    assert restored.u_out_adapt_status["gym"] == "probe_paused"
+    assert restored.solar_adapt_status["gym"] == "probe_paused"
+
+

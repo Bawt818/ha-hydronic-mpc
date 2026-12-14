@@ -94,6 +94,7 @@ class CoupledThermalObserver:
         self.u_out_adapt_status: dict[str, str] = {z.id: "idle" for z in config.zones}
         self.solar_adapt_status: dict[str, str] = {z.id: "idle" for z in config.zones}
         self._initialized_from_sensors: bool = bool(initial_temps)
+        self._uninitialized_zone_ids: set[str] = set()
         self.t_out_slow: float | None = None
 
     def _initial_cov(self) -> list[list[float]]:
@@ -127,6 +128,8 @@ class CoupledThermalObserver:
         self.d_bias_base = {}
         self.u_out_adapt_status = {}
         self.solar_adapt_status = {}
+        current_ids = {z.id for z in config.zones}
+        self._uninitialized_zone_ids.intersection_update(current_ids)
         for z in config.zones:
             if z.id in old_idx:
                 oi = old_idx[z.id]
@@ -137,6 +140,7 @@ class CoupledThermalObserver:
                 self.t_air.append(21.0)
                 self.t_slab.append(21.3)
                 self.d_bias.append(0.0)
+                self._uninitialized_zone_ids.add(z.id)
             self.u_out_scale[z.id] = old_u_scale.get(z.id, 1.0)
             self.solar_mult[z.id] = old_sol_mult.get(z.id, 1.0)
             self.d_bias_base[z.id] = old_db_base.get(z.id, 0.0)
@@ -219,6 +223,8 @@ class CoupledThermalObserver:
         q_sol: dict[str, float],
         q_int: dict[str, float],
         q_int_rad: dict[str, float] | None = None,
+        *,
+        pause_adaptation_zones: set[str] | None = None,
     ) -> list[ZoneEstimate]:
         """Run one EKF predict + measurement update step and return zone estimates."""
         n = self.n
@@ -232,9 +238,27 @@ class CoupledThermalObserver:
                 if val is not None and math.isfinite(val):
                     self.t_air[i] = float(val)
                     self.t_slab[i] = float(val) + 0.25
+                    self._uninitialized_zone_ids.discard(z.id)
                     any_init = True
             if any_init:
                 self._initialized_from_sensors = True
+
+        if self._uninitialized_zone_ids:
+            dim = 3 * n
+            for i, z in enumerate(self.config.zones):
+                if z.id not in self._uninitialized_zone_ids:
+                    continue
+                val = telemetry.zone_temps.get(z.id)
+                if val is not None and math.isfinite(val):
+                    self.t_air[i] = float(val)
+                    self.t_slab[i] = float(val) + 0.25
+                    self.d_bias[i] = 0.0
+                    for idx, var in ((i, 0.25), (n + i, 0.15), (2 * n + i, 25000.0)):
+                        for col in range(dim):
+                            self.P[idx][col] = 0.0
+                            self.P[col][idx] = 0.0
+                        self.P[idx][idx] = var
+                    self._uninitialized_zone_ids.discard(z.id)
 
         now_ts = telemetry.timestamp_utc.timestamp()
         valves = [bool(telemetry.valve_open.get(z.id, False)) for z in self.config.zones]
@@ -419,6 +443,10 @@ class CoupledThermalObserver:
             alpha_base = 1.0 - math.exp(-step_s / ADAPT_DBIAS_BASE_TAU_S)
 
             for i, z in enumerate(self.config.zones):
+                if pause_adaptation_zones and z.id in pause_adaptation_zones:
+                    self.u_out_adapt_status[z.id] = "probe_paused"
+                    self.solar_adapt_status[z.id] = "probe_paused"
+                    continue
                 if i not in innov_map:
                     self.u_out_adapt_status[z.id] = "sensor_unhealthy"
                     self.solar_adapt_status[z.id] = "sensor_unhealthy"
@@ -864,6 +892,8 @@ class CoupledThermalObserver:
             for i, z in enumerate(config.zones):
                 if z.id in ta_map:
                     obs.t_air[i] = float(ta_map[z.id])
+                else:
+                    obs._uninitialized_zone_ids.add(z.id)
                 if z.id in ts_map:
                     obs.t_slab[i] = float(ts_map[z.id])
                 if z.id in db_map:
