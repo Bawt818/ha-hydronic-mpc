@@ -11,7 +11,7 @@ calibrate_model:
         text:
     days:
       name: History Window (Days)
-      description: Number of recent days of Recorder history to analyze (train/validation split 70/30).
+      description: Number of recent days of Recorder history to analyze (train/validation split 70/30). Ignored when start_time is provided.
       default: 10
       selector:
         number:
@@ -19,6 +19,21 @@ calibrate_model:
           max: 30
           step: 1
           unit_of_measurement: days
+    zones:
+      name: Target Zones (Optional)
+      description: Optional zone ID (or comma-separated / list of zone IDs) to fit. Other zones stay frozen while couplings touching selected zones still fit. Omit to calibrate all zones.
+      selector:
+        text:
+    start_time:
+      name: Start Time (Optional)
+      description: Optional ISO-8601 start date or datetime (e.g. 2026-12-14T18:00:00). Overrides days.
+      selector:
+        text:
+    end_time:
+      name: End Time (Optional)
+      description: Optional ISO-8601 end date or datetime. Defaults to now.
+      selector:
+        text:
     fit_hydraulic_weights:
       name: Fit Hydraulic Weights
       description: Disable to hold manually entered rotameter loop weights constant.
@@ -112,3 +127,92 @@ reset_online_adaptation:
       default: true
       selector:
         boolean:
+
+start_zone_probe:
+  name: Start Zone Probe (SysID)
+  description: >-
+    Run a temporary Bounded Hysteresis excitation cycle on a single zone to generate clean
+    heat-up, coasting-peak, and free-decay transients for calibration. Auto-expires after duration_hours.
+  fields:
+    entry_id:
+      name: Config Entry ID
+      description: Optional hub config entry ID (required only when multiple hubs exist).
+      selector:
+        text:
+    zone_id:
+      name: Zone ID
+      description: ID of the controlled zone to probe (e.g., gym).
+      required: true
+      selector:
+        text:
+    duration_hours:
+      name: Total Duration (Hours)
+      description: Automatic expiry duration in hours (default 72h).
+      default: 72
+      selector:
+        number:
+          min: 12
+          max: 168
+          step: 1
+          unit_of_measurement: h
+    min_temp:
+      name: Lower Hysteresis Bound (°C)
+      description: Air temperature below which cool-down switches back to heating.
+      default: 18.5
+      selector:
+        number:
+          min: 10
+          max: 24
+          step: 0.5
+          unit_of_measurement: °C
+    max_temp:
+      name: Upper Hysteresis Bound (°C)
+      description: Air temperature above which heating switches to cool-down.
+      default: 21.5
+      selector:
+        number:
+          min: 15
+          max: 28
+          step: 0.5
+          unit_of_measurement: °C
+    max_heat_hours:
+      name: Max Heat Phase (Hours)
+      description: Time cap per heating pulse before switching to cool-down.
+      default: 6
+      selector:
+        number:
+          min: 1
+          max: 12
+          step: 0.5
+          unit_of_measurement: h
+    max_cool_hours:
+      name: Max Cool-Down Phase (Hours)
+      description: Time cap per cool-down window before starting the next heat pulse.
+      default: 10
+      selector:
+        number:
+          min: 2
+          max: 24
+          step: 0.5
+          unit_of_measurement: h
+    piggyback_only:
+      name: Piggyback Only (No Extra Heat Pump Starts)
+      description: When enabled, opens the probed zone's valve only when other rooms already call for heat.
+      default: false
+      selector:
+        boolean:
+
+stop_zone_probe:
+  name: Stop Zone Probe
+  description: Stop an active system-identification probe for one zone (or all zones if omitted).
+  fields:
+    entry_id:
+      name: Config Entry ID
+      description: Optional hub config entry ID (required only when multiple hubs exist).
+      selector:
+        text:
+    zone_id:
+      name: Zone ID
+      description: Optional zone ID to stop. Omit to stop all active zone probes.
+      selector:
+        text:

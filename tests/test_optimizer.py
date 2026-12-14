@@ -5562,6 +5562,146 @@ def test_morning_eco_co_open_kuba_with_living_room_keeps_overnight_bedrooms_cool
         assert dec_night.effective_upper_target_c["kuba"] <= 19.86
 
 
+def test_probe_actions_heat_piggyback_and_cool_overrides():
+    from engine.probe import ZoneProbeAction
+
+    zones = [
+        ZoneConfig(
+            id="living",
+            name="Living",
+            temp_entity="sensor.living_t",
+            valve_entities=["switch.living_v"],
+            hydraulic_weight=3.0,
+            target_heat_c=21.5,
+        ),
+        ZoneConfig(
+            id="gym",
+            name="Gym",
+            temp_entity="sensor.gym_t",
+            valve_entities=["switch.gym_v"],
+            hydraulic_weight=2.0,
+            target_heat_c=20.0,
+        ),
+    ]
+    cfg = SystemConfig(
+        latitude=52.2,
+        longitude=21.0,
+        zones=zones,
+        tuning=TuningConfig(
+            always_on_weight=0.0,
+            min_safe_flow_weight=3.5,
+            min_safe_flow_mode="when_active",
+        ),
+    )
+    opt = HydronicMPCOptimizer()
+    t0 = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+    fcast = [ForecastStep(t0 + timedelta(hours=h), 2.0, 80.0, "cloudy") for h in range(1, 9)]
+
+    # 1) Non-piggyback probe_heat when living is already warm -> opens gym, demands HP, pads living for min_safe_flow
+    obs1 = CoupledThermalObserver(cfg, {"living": 24.0, "gym": 19.0})
+    tel1 = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 24.0, "gym": 19.0},
+        zone_humidities={},
+        valve_open={"living": False, "gym": False},
+        compressor_on=False,
+        hp_status="idle",
+        hp_heat_output_w=0.0,
+        flow_in_temp=22.0,
+        flow_out_temp=22.0,
+        outdoor_temp=2.0,
+        cloud_coverage_pct=80.0,
+        weather_condition="cloudy",
+    )
+    dec1 = opt.decide(
+        cfg,
+        obs1,
+        tel1,
+        fcast,
+        {"living": False, "gym": False},
+        {},
+        t0.timestamp(),
+        season_mode="heating",
+        probe_actions={
+            "gym": ZoneProbeAction("gym", "heat", force_valve=True, piggyback_only=False, exclude_from_safe_flow_padding=False)
+        },
+    )
+    assert dec1.recommended_valves["gym"] is True
+    assert dec1.zone_reasons["gym"] == "probe_heat"
+    assert dec1.thermal_demand is True
+    assert dec1.recommended_valves["living"] is True
+    assert dec1.zone_reasons["living"] == "min_safe_flow_hold"
+
+    # 2) Piggyback probe_heat when no other zone calls for heat -> waits closed
+    dec2 = opt.decide(
+        cfg,
+        obs1,
+        tel1,
+        fcast,
+        {"living": False, "gym": False},
+        {},
+        t0.timestamp(),
+        season_mode="heating",
+        probe_actions={
+            "gym": ZoneProbeAction("gym", "heat", force_valve=True, piggyback_only=True, exclude_from_safe_flow_padding=False)
+        },
+    )
+    assert dec2.recommended_valves["gym"] is False
+    assert dec2.zone_reasons["gym"] == "probe_heat_waiting_hp"
+    assert dec2.thermal_demand is False
+
+    # 3) Piggyback probe_heat when living IS cold and demanding heat -> opens gym as piggyback
+    obs3 = CoupledThermalObserver(cfg, {"living": 19.0, "gym": 19.0})
+    tel3 = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 19.0, "gym": 19.0},
+        zone_humidities={},
+        valve_open={"living": False, "gym": False},
+        compressor_on=False,
+        hp_status="idle",
+        hp_heat_output_w=0.0,
+        flow_in_temp=22.0,
+        flow_out_temp=22.0,
+        outdoor_temp=2.0,
+        cloud_coverage_pct=80.0,
+        weather_condition="cloudy",
+    )
+    dec3 = opt.decide(
+        cfg,
+        obs3,
+        tel3,
+        fcast,
+        {"living": False, "gym": False},
+        {},
+        t0.timestamp(),
+        season_mode="heating",
+        probe_actions={
+            "gym": ZoneProbeAction("gym", "heat", force_valve=True, piggyback_only=True, exclude_from_safe_flow_padding=False)
+        },
+    )
+    assert dec3.recommended_valves["living"] is True
+    assert dec3.recommended_valves["gym"] is True
+    assert dec3.zone_reasons["gym"] == "probe_heat_piggyback"
+
+    # 4) probe_cool -> forced closed and NOT padded by min_safe_flow_hold even when living is open (< 3.5)
+    dec4 = opt.decide(
+        cfg,
+        obs3,
+        tel3,
+        fcast,
+        {"living": True, "gym": False},
+        {},
+        t0.timestamp(),
+        season_mode="heating",
+        probe_actions={
+            "gym": ZoneProbeAction("gym", "cool", force_valve=False, piggyback_only=False, exclude_from_safe_flow_padding=True)
+        },
+    )
+    assert dec4.recommended_valves["gym"] is False
+    assert dec4.zone_reasons["gym"] == "probe_cool"
+
+
+
 
 
 

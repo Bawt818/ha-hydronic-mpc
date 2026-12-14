@@ -115,6 +115,10 @@ Hydronic Coupled MPC combines two complementary layers of model learning:
    - Uses a pure-Python reverse-mode adjoint Adam optimizer with Huber loss ($\delta = 0.5\text{ °C}$) and flags any fitted parameter that pins against an optimizer bound (a strong signal of an unmodeled heat source or tight prior).
    - When `always_on_weight == 0`, hydraulic weights are normalized to preserve their prior sum (keeping `min_active_flow_weight` and `min_safe_flow_weight` properly scaled).
    - Applying calibration resets the live EKF's `u_out_scale` to `1.0` (for non-frozen zones), seeds `solar_mult`, and stores a 1-click rollback snapshot (`hydronic_mpc.revert_calibration`).
+   - **Onboarding a New Room Without Disturbing Existing Zones:**
+     1. If you moved a temperature sensor from another room, set that zone's **Calibration History Cutoff** (`history_start`) in **Configure → Manage Zones** to the relocation timestamp so older readings are ignored.
+     2. Run `hydronic_mpc.start_zone_probe` on the new zone (default 72 h Bounded Hysteresis between `18.5 °C` and `21.5 °C`, capped at 6 h heat / 10 h cool; optionally `piggyback_only: true` to avoid extra heat-pump starts). While probing, online `u_out_scale`/`solar_mult` adaptation is automatically paused for that zone.
+     3. Once the probe completes (or after ~3 days), run `hydronic_mpc.calibrate_model` with `zones: ["<new_zone_id>"]` (and optionally `start_time` / `end_time`). Existing rooms stay frozen while the new zone and any couplings touching it are fitted.
 
 2. **Continuous Online EKF Adaptation (`u_out_scale`, `solar_mult`):**
    - Between calibrations, the 3N EKF continuously tracks unmeasured disturbances (`d_bias`) and gently shifts steady quiet-period envelope errors into `u_out_scale` (`[0.65, 1.45]`, `100 h` night / `200 h` low-sun day time constant, `20 W` deadband) and clear-sky solar errors into `solar_mult` (`[0.55, 1.45]`, `40 h` time constant, `25 W` deadband).

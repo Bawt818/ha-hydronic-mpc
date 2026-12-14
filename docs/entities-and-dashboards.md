@@ -63,7 +63,7 @@ Hydronic Coupled MPC creates **one central Hub device** and **one Device per con
 | **UFH Power** | `W` | Estimated hydronic heat power currently entering this zone's slab (0 W during DHW or idle). |
 | **Internal Gain** | `W` | Total heat from mapped internal gain entities (plus any secondary bleed into this zone). |
 | **Disturbance Bias** | `W` | Unmeasured heat gain/loss tracked by the EKF (e.g., open windows, guests, cooking, unmapped appliances). |
-| **Decision Reason** | string | Short reason code explaining the current valve recommendation (see table below). Attributes include `recommended_valve`, `effective_lower_c`, `effective_upper_c`, `coast_6h_peak_c`, `schedule_phase`, `schedule_source`, `next_schedule_change`. |
+| **Decision Reason** | string | Short reason code explaining the current valve recommendation (see table below). Attributes include `recommended_valve`, `effective_lower_c`, `effective_upper_c`, `coast_6h_peak_c`, `schedule_phase`, `schedule_source`, `next_schedule_change`, and `zone_probe` (when an active SysID probe is running). |
 | **Envelope Loss Scale** *(diagnostic)* | factor | Numeric `EntityCategory.DIAGNOSTIC` sensor (`u_out_scale`, Long-Term Statistics enabled) tracking online envelope heat-loss adaptation (`[0.65, 1.45]`). Attributes: `base_u_out_wk`, `effective_u_out_wk`, `bounds`, `adaptation_status`, `d_bias_baseline_w`. |
 | **Solar Gain Multiplier** *(diagnostic)* | factor | Numeric `EntityCategory.DIAGNOSTIC` sensor (`solar_mult`, Long-Term Statistics enabled) tracking online clear-sky solar gain adaptation (`[0.55, 1.45]`). Attributes: `bounds`, `adaptation_status`, `d_bias_baseline_w`, `solar_gain_w`. |
 
@@ -95,6 +95,10 @@ Hydronic Coupled MPC creates **one central Hub device** and **one Device per con
 | `hvac_off` | Closed | Zone `climate` entity is set to `off` (or season mode does not match zone HVAC mode). |
 | `sensor_unhealthy_hold` | Hold | Room temperature sensor is unavailable/stale; holding last safe valve state. |
 | `sensor_unhealthy_overheat` | Closed | Room temperature sensor is unavailable/stale and estimated temperature exceeds `hard_overheat_c`; closed as a fail-safe. |
+| `probe_heat` | Open | Active SysID zone probe is in its heating pulse phase (requests heat-pump demand). |
+| `probe_heat_piggyback` | Open | Active `piggyback_only` zone probe is open because another room is already demanding heat. |
+| `probe_heat_waiting_hp` | Closed | Active `piggyback_only` zone probe is in heat phase, waiting for another room to demand heat. |
+| `probe_cool` | Closed | Active SysID zone probe is in its cool-down / coasting phase (excluded from `min_safe_flow_hold` padding). |
 
 ---
 

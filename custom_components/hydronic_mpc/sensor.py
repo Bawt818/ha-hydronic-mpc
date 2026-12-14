@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -80,7 +81,7 @@ def _zone_decision_reason_attrs(
     coast_peak = data.decision.coast_6h_peak_c.get(
         zone_id, est.t_operative if est else None
     )
-    return {
+    attrs: dict[str, Any] = {
         "recommended_valve": data.decision.recommended_valves.get(zone_id, False),
         "effective_lower_c": data.decision.effective_lower_target_c.get(zone_id),
         "effective_upper_c": data.decision.effective_upper_target_c.get(zone_id),
@@ -89,6 +90,18 @@ def _zone_decision_reason_attrs(
         "schedule_source": coordinator.zone_schedule_sources.get(zone_id),
         "next_schedule_change": coordinator.zone_next_schedule_change.get(zone_id),
     }
+    probe = getattr(coordinator, "zone_probes", {}).get(zone_id)
+    if probe is not None:
+        attrs["zone_probe"] = {
+            "phase": probe.phase,
+            "started_at": datetime.fromtimestamp(probe.started_ts, tz=timezone.utc).isoformat(),
+            "expires_at": datetime.fromtimestamp(probe.expires_ts, tz=timezone.utc).isoformat(),
+            "cycles_completed": probe.cycles_completed,
+            "piggyback_only": probe.piggyback_only,
+            "min_temp": probe.min_temp,
+            "max_temp": probe.max_temp,
+        }
+    return attrs
 
 
 def _zone_u_out_scale_attrs(

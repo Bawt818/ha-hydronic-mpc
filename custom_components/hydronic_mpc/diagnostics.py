@@ -78,6 +78,10 @@ async def async_get_config_entry_diagnostics(
             "zone_hvac_modes": coordinator.zone_hvac_modes,
             "zone_schedule_sources": coordinator.zone_schedule_sources,
             "zone_next_schedule_change": coordinator.zone_next_schedule_change,
+            "zone_probes": {
+                zid: st.to_dict()
+                for zid, st in getattr(coordinator, "zone_probes", {}).items()
+            },
         }
     )
     payload["heat_source_profile"] = _json_safe(

@@ -155,6 +155,7 @@ def build_heating_context(
     mid_cycle_closed_ts: dict[str, float] | None = None,
     duty_learner: DutyCycleLearner | None = None,
     q_int_rad_h: list[list[float]] | None = None,
+    probe_zone_ids: set[str] | None = None,
 ) -> HeatingContext:
     """Build per-tick heating MPC context from telemetry, observer state, and horizon inputs."""
     n = len(config.zones)
@@ -171,8 +172,10 @@ def build_heating_context(
     rhs = [telemetry.zone_humidities.get(z.id) for z in config.zones]
     last_seen = [observer._last_seen_temp_ts.get(z.id, now_ts) for z in config.zones]
 
+    probed = probe_zone_ids or set()
     eligible = [
         (z.hvac_mode == "heat")
+        and (z.id not in probed)
         and ((telemetry.zone_temps.get(z.id) is not None) or (now_ts - last_seen[i] <= 3600.0))
         for i, z in enumerate(config.zones)
     ]

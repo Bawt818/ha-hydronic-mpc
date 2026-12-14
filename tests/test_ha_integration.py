@@ -4507,6 +4507,229 @@ def test_config_entry_diagnostics_json_serializable_and_redacted():
     asyncio.run(_run())
 
 
+def test_history_start_schema_and_calibration_cutoff_and_zone_selection():
+    schemas = importlib.import_module("custom_components.hydronic_mpc.config_schemas")
+    cal_mod = importlib.import_module("custom_components.hydronic_mpc.calibration")
+    models_mod = importlib.import_module("custom_components.hydronic_mpc.engine.models")
+    eng_cal = importlib.import_module("custom_components.hydronic_mpc.engine.calibration")
+    coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+
+    # 1. Zone schema round-trip & validation for history_start
+    payload = schemas.zone_payload_from_input(
+        "gym",
+        {
+            "name": "Gym",
+            "temp_entity": "sensor.t_gym",
+            "valve_entities": ["switch.v_gym"],
+            "floor_area_m2": 18.0,
+            "floor_type": "hardwood",
+            "thermal_hydraulic": {
+                "history_start": "2026-12-10T12:00:00+00:00",
+            },
+        },
+    )
+    assert payload["history_start"] == "2026-12-10T12:00:00+00:00"
+    assert models_mod.ZoneConfig.from_dict(payload).history_start == "2026-12-10T12:00:00+00:00"
+
+    try:
+        schemas.zone_payload_from_input(
+            "gym",
+            {
+                "name": "Gym",
+                "temp_entity": "sensor.t_gym",
+                "valve_entities": ["switch.v_gym"],
+                "floor_area_m2": 18.0,
+                "floor_type": "hardwood",
+                "thermal_hydraulic": {"history_start": "not-a-date"},
+            },
+        )
+        assert False, "Expected invalid_history_start"
+    except Exception as err:
+        assert "invalid_history_start" in str(err)
+
+    async def _run() -> None:
+        from datetime import datetime, timedelta, timezone
+
+        now_utc = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+        start_utc = now_utc - timedelta(days=2)
+        cutoff_utc = now_utc - timedelta(days=1)
+
+        rec_mod = sys.modules["homeassistant.components.recorder"]
+        rec_mod.get_instance = lambda h: types.SimpleNamespace(
+            async_add_executor_job=lambda fn: asyncio.sleep(0, result=fn())
+        )
+        hist_mod = sys.modules["homeassistant.components.recorder.history"]
+        hist_mod.get_significant_states = lambda h, s, e, entity_ids, **kw: {
+            eid: [
+                types.SimpleNamespace(
+                    state=("12.0" if eid == "sensor.t_gym" else "21.0" if eid == "sensor.t_liv" else "2.0" if eid == "sensor.out" else "off"),
+                    last_updated=start_utc,
+                    last_changed=start_utc,
+                    attributes={},
+                ),
+                types.SimpleNamespace(
+                    state=("19.0" if eid == "sensor.t_gym" else "21.2" if eid == "sensor.t_liv" else "2.5" if eid == "sensor.out" else "off"),
+                    last_updated=cutoff_utc,
+                    last_changed=cutoff_utc,
+                    attributes={},
+                ),
+            ]
+            for eid in entity_ids
+        }
+        stats_mod = sys.modules["homeassistant.components.recorder.statistics"]
+        stats_mod.statistics_during_period = lambda *a, **kw: {}
+
+        HomeAssistant, ConfigEntry = _install_ha_mocks({})
+        hass = HomeAssistant({})
+        entry_data = {
+            "hub": {"outdoor_temp_entity": "sensor.out", "latitude": 52.2, "longitude": 21.0},
+            "zones": [
+                {"id": "living", "name": "Living", "temp_entity": "sensor.t_liv", "valve_entities": ["switch.v_liv"], "u_out_wk": 20.0},
+                {"id": "gym", "name": "Gym", "temp_entity": "sensor.t_gym", "valve_entities": ["switch.v_gym"], "u_out_wk": 15.0, "history_start": cutoff_utc.isoformat()},
+            ],
+            "uncontrolled_zones": [],
+            "couplings": [],
+        }
+        sys_cfg = cal_mod.build_system_config_from_dict(hass, entry_data, entry_data)
+        ds = await cal_mod.async_load_calibration_dataset(
+            hass,
+            sys_cfg,
+            entry_data["hub"],
+            start_time=start_utc.isoformat(),
+            end_time=now_utc.isoformat(),
+        )
+        # Before cutoff: living has temp, gym is masked to None
+        assert ds.t_meas[1][0] == 21.0
+        assert ds.t_meas[1][1] is None
+        # At/after cutoff: gym is unmasked
+        assert ds.t_meas[-1][1] == 19.0
+
+        # Selected-zone apply only resets selected zone's u_out_scale/solar_mult
+        entry = ConfigEntry("cal_sel", entry_data, options={})
+        hass.config_entries = types.SimpleNamespace(
+            async_entries=lambda dom: [entry],
+            async_update_entry=lambda e, options=None: setattr(e, "options", options),
+        )
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        coord.observer.u_out_scale["living"] = 1.33
+        coord.observer.solar_mult["living"] = 0.88
+        coord.observer.u_out_scale["gym"] = 1.44
+        coord.observer.solar_mult["gym"] = 0.77
+        entry.runtime_data = coord
+
+        res = eng_cal.CalibrationResult(
+            success=True,
+            improved=True,
+            target_zones=("gym",),
+            diagnostics=eng_cal.CalibrationDiagnostics(
+                total_hours=48.0,
+                usable_hours=48.0,
+                heating_hours=20.0,
+                cooling_excluded_hours=0.0,
+                t_out_min_c=0.0,
+                t_out_max_c=5.0,
+                t_out_span_c=5.0,
+                zone_stats=[
+                    eng_cal.ZoneDataStats("living", "Living", 1.0, 0.5, 4, frozen_by_selection=True),
+                    eng_cal.ZoneDataStats("gym", "Gym", 1.0, 0.5, 4, frozen_by_selection=False),
+                ],
+            ),
+            fitted_zones=[
+                models_mod.ZoneConfig(id="living", name="Living", temp_entity="sensor.t_liv", valve_entities=["switch.v_liv"], u_out_wk=20.0),
+                models_mod.ZoneConfig(id="gym", name="Gym", temp_entity="sensor.t_gym", valve_entities=["switch.v_gym"], u_out_wk=11.0),
+            ],
+            fitted_solar_mults={"living": 1.0, "gym": 1.12},
+        )
+        await cal_mod.async_apply_calibration(hass, entry, coord, res, update_entry=True)
+        assert coord.observer.u_out_scale["living"] == 1.33
+        assert coord.observer.solar_mult["living"] == 0.88
+        assert coord.observer.u_out_scale["gym"] == 1.0
+        assert coord.observer.solar_mult["gym"] == 1.12
+
+        await cal_mod.async_revert_calibration(hass, entry, coord, update_entry=True)
+        assert coord.observer.u_out_scale["gym"] == 1.44
+        assert coord.observer.solar_mult["gym"] == 0.77
+
+    asyncio.run(_run())
+
+
+def test_zone_probe_services_persistence_autocancel_and_diagnostics():
+    init_mod = importlib.import_module("custom_components.hydronic_mpc.__init__")
+    coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+    sensor_mod = importlib.import_module("custom_components.hydronic_mpc.sensor")
+    diag_mod = importlib.import_module("custom_components.hydronic_mpc.diagnostics")
+
+    async def _run() -> None:
+        states_map = {
+            "sensor.t_liv": ("21.0", {}),
+            "sensor.t_gym": ("18.0", {}),
+            "sensor.out": ("2.0", {}),
+            "switch.v_liv": ("off", {}),
+            "switch.v_gym": ("off", {}),
+        }
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        hass = HomeAssistant(states_map)
+        entry_data = {
+            "hub": {"outdoor_temp_entity": "sensor.out", "latitude": 52.2, "longitude": 21.0},
+            "zones": [
+                {"id": "living", "name": "Living", "temp_entity": "sensor.t_liv", "valve_entities": ["switch.v_liv"]},
+                {"id": "gym", "name": "Gym", "temp_entity": "sensor.t_gym", "valve_entities": ["switch.v_gym"]},
+            ],
+            "uncontrolled_zones": [],
+            "couplings": [],
+        }
+        entry = ConfigEntry("probe_entry", entry_data, options={})
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        entry.runtime_data = coord
+
+        registered = {}
+        hass.data = {}
+        hass.services = types.SimpleNamespace(
+            async_register=lambda dom, name, fn, **kw: registered.__setitem__(name, fn)
+        )
+        hass.config_entries = types.SimpleNamespace(async_entries=lambda dom: [entry])
+        init_mod._async_register_services(hass)
+        assert init_mod.SERVICE_START_ZONE_PROBE in registered
+        assert init_mod.SERVICE_STOP_ZONE_PROBE in registered
+
+        # Start probe via service
+        res = await registered[init_mod.SERVICE_START_ZONE_PROBE](
+            types.SimpleNamespace(data={"zone_id": "gym", "duration_hours": 48.0, "min_temp": 18.5, "max_temp": 21.5})
+        )
+        assert res["zone_id"] == "gym"
+        assert res["phase"] == "heat"
+        assert "gym" in coord.zone_probes
+
+        # Refresh tick applies probe_heat and exposes sensor attrs + diagnostics
+        await coord.async_config_entry_first_refresh()
+        assert coord.data.decision.zone_reasons["gym"] == "probe_heat"
+        attrs = sensor_mod._zone_decision_reason_attrs(coord, coord.data, "gym")
+        assert attrs["zone_probe"]["phase"] == "heat"
+        diag = await diag_mod.async_get_config_entry_diagnostics(hass, entry)
+        assert "gym" in diag["runtime_state"]["zone_probes"]
+
+        # Reload storage into a fresh coordinator preserves probe
+        coord2 = coord_mod.HydronicMPCCoordinator(hass, entry)
+        coord2._store = coord._store
+        await coord2.async_load_storage()
+        assert "gym" in coord2.zone_probes
+
+        # Setting hvac_mode to off auto-cancels the probe
+        await coord2.async_set_zone_hvac_mode("gym", "off")
+        assert "gym" not in coord2.zone_probes
+
+        # Stop service works cleanly
+        await coord.async_start_zone_probe("gym")
+        stop_res = await registered[init_mod.SERVICE_STOP_ZONE_PROBE](
+            types.SimpleNamespace(data={"zone_id": "gym"})
+        )
+        assert stop_res["stopped_zones"] == ["gym"]
+        assert "gym" not in coord.zone_probes
+
+    asyncio.run(_run())
+
+
+
 
 
 

@@ -80,6 +80,12 @@ from .engine.models import (
 from .engine.mpc.horizon import DHW_STATUSES as _DHW_STATUSES
 from .engine.observer import CoupledThermalObserver
 from .engine.optimizer import HydronicMPCOptimizer
+from .engine.probe import (
+    ZoneProbeAction,
+    ZoneProbeState,
+    create_zone_probe,
+    step_zone_probe,
+)
 from .engine.schedule import ZoneScheduleStep
 from .gain_history import async_refresh_gain_profiles
 from .schedule_bridge import async_build_zone_schedule_horizon
@@ -210,6 +216,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._weather_fetcher = WeatherForecastFetcher()
         self.calibration_backup: dict[str, Any] | None = None
         self.last_calibration_meta: dict[str, Any] | None = None
+        self.zone_probes: dict[str, ZoneProbeState] = {}
 
         self._store: Store[dict[str, Any]] = Store(
             hass, STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}_{entry.entry_id}"
@@ -405,6 +412,18 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             stored.get("duty_cycle"),
             self.system_config.tuning.heat_source_profile.source_type,
         )
+        raw_probes = stored.get("zone_probes")
+        if isinstance(raw_probes, dict):
+            valid_zids = {z.id for z in self.system_config.zones}
+            loaded_probes: dict[str, ZoneProbeState] = {}
+            for zid, pdata in raw_probes.items():
+                if str(zid) not in valid_zids or not isinstance(pdata, dict):
+                    continue
+                try:
+                    loaded_probes[str(zid)] = ZoneProbeState.from_dict(pdata)
+                except (KeyError, TypeError, ValueError):
+                    continue
+            self.zone_probes = loaded_probes
         self._apply_runtime_zone_overrides()
 
     async def async_save_storage(self) -> None:
@@ -447,6 +466,9 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                     gid: prof.to_dict() for gid, prof in self.gain_profiles.items()
                 },
                 "duty_cycle": self.duty_learner.to_dict(),
+                "zone_probes": {
+                    zid: st.to_dict() for zid, st in self.zone_probes.items()
+                },
             }
         )
 
@@ -968,8 +990,52 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._last_gain_watts = gain_watts_now
         self._maybe_schedule_gain_profile_refresh(now_ts)
 
+        probe_actions: dict[str, ZoneProbeAction] = {}
+        probes_dirty = False
+        if self.zone_probes:
+            zone_map = {z.id: z for z in self.system_config.zones}
+            for zid in list(self.zone_probes):
+                zcfg = zone_map.get(zid)
+                if zcfg is None or zcfg.hvac_mode != "heat":
+                    self.zone_probes.pop(zid, None)
+                    probes_dirty = True
+                    _LOGGER.info(
+                        "Zone probe for '%s' cancelled (zone missing or hvac_mode != heat)",
+                        zid,
+                    )
+                    continue
+                state = self.zone_probes[zid]
+                next_state, action = step_zone_probe(
+                    state, now_ts, telemetry.zone_temps.get(zid)
+                )
+                if next_state is None or action is None:
+                    self.zone_probes.pop(zid, None)
+                    probes_dirty = True
+                    started_iso = datetime.fromtimestamp(
+                        state.started_ts, tz=timezone.utc
+                    ).isoformat()
+                    _LOGGER.info(
+                        "Zone probe for '%s' completed/expired after %d cycle(s); "
+                        "started_at=%s (use as history_start/start_time for calibration)",
+                        zid,
+                        state.cycles_completed,
+                        started_iso,
+                    )
+                else:
+                    if next_state != state:
+                        self.zone_probes[zid] = next_state
+                        probes_dirty = True
+                    probe_actions[zid] = action
+        if probes_dirty:
+            await self.async_save_storage()
+
         estimates_list = self.observer.predict_and_update(
-            dt_s, telemetry, q_sol_now, q_int_now, q_int_rad=q_int_rad_now
+            dt_s,
+            telemetry,
+            q_sol_now,
+            q_int_now,
+            q_int_rad=q_int_rad_now,
+            pause_adaptation_zones=set(probe_actions.keys()) if probe_actions else None,
         )
         estimates = {e.zone_id: e for e in estimates_list}
 
@@ -1087,6 +1153,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             gain_profiles=self.gain_profiles,
             duty_learner=self.duty_learner,
             q_int_rad_now=q_int_rad_now,
+            probe_actions=probe_actions or None,
         )
         self._last_in_setback_ramp = (
             decision.season_mode == "heating"
@@ -1273,6 +1340,71 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
 
     async def async_set_zone_hvac_mode(self, zone_id: str, hvac_mode: str) -> None:
         self.zone_hvac_modes[zone_id] = str(hvac_mode)
+        if str(hvac_mode) != "heat" and zone_id in self.zone_probes:
+            self.zone_probes.pop(zone_id, None)
         self._apply_runtime_zone_overrides()
         await self.async_save_storage()
         await self.async_request_refresh()
+
+    async def async_start_zone_probe(
+        self,
+        zone_id: str,
+        *,
+        duration_hours: float = 72.0,
+        min_temp: float = 18.5,
+        max_temp: float = 21.5,
+        max_heat_hours: float = 6.0,
+        max_cool_hours: float = 10.0,
+        piggyback_only: bool = False,
+    ) -> dict[str, Any]:
+        """Start (or replace) a Bounded Hysteresis active probe on a single zone."""
+        zone_map = {z.id: z for z in self.system_config.zones}
+        zcfg = zone_map.get(zone_id)
+        if zcfg is None:
+            raise ValueError(f"Unknown zone_id '{zone_id}'.")
+        if zcfg.hvac_mode != "heat":
+            raise ValueError(
+                f"Zone '{zone_id}' has hvac_mode='{zcfg.hvac_mode}'; set it to 'heat' before probing."
+            )
+        now_ts = datetime.now(timezone.utc).timestamp()
+        t_air = read_float(self.hass, zcfg.temp_entity)
+        state = create_zone_probe(
+            zone_id,
+            now_ts,
+            t_air,
+            duration_hours=duration_hours,
+            min_temp=min_temp,
+            max_temp=max_temp,
+            max_heat_hours=max_heat_hours,
+            max_cool_hours=max_cool_hours,
+            piggyback_only=piggyback_only,
+        )
+        self.zone_probes[zone_id] = state
+        await self.async_save_storage()
+        await self.async_request_refresh()
+        return {
+            "zone_id": zone_id,
+            "phase": state.phase,
+            "started_at": datetime.fromtimestamp(state.started_ts, tz=timezone.utc).isoformat(),
+            "expires_at": datetime.fromtimestamp(state.expires_ts, tz=timezone.utc).isoformat(),
+            "min_temp": state.min_temp,
+            "max_temp": state.max_temp,
+            "max_heat_hours": state.max_heat_hours,
+            "max_cool_hours": state.max_cool_hours,
+            "piggyback_only": state.piggyback_only,
+        }
+
+    async def async_stop_zone_probe(self, zone_id: str | None = None) -> list[str]:
+        """Stop an active zone probe (or all probes if zone_id is None)."""
+        if zone_id is None:
+            stopped = list(self.zone_probes.keys())
+            self.zone_probes.clear()
+        else:
+            if zone_id not in self.zone_probes:
+                return []
+            self.zone_probes.pop(zone_id)
+            stopped = [zone_id]
+        if stopped:
+            await self.async_save_storage()
+            await self.async_request_refresh()
+        return stopped

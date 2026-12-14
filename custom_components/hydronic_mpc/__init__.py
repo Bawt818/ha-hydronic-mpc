@@ -36,16 +36,33 @@ _HA_PLATFORMS = [Platform(p) for p in PLATFORMS]
 SERVICE_CALIBRATE_MODEL = "calibrate_model"
 SERVICE_REVERT_CALIBRATION = "revert_calibration"
 SERVICE_RESET_ONLINE_ADAPTATION = "reset_online_adaptation"
+SERVICE_START_ZONE_PROBE = "start_zone_probe"
+SERVICE_STOP_ZONE_PROBE = "stop_zone_probe"
+
+
+def _parse_zone_id_list(raw_zids: Any) -> list[str] | None:
+    if raw_zids is None:
+        return None
+    if isinstance(raw_zids, str):
+        parsed = [part.strip() for part in raw_zids.split(",") if part.strip()]
+        return parsed or None
+    parsed = [str(part).strip() for part in raw_zids if str(part).strip()]
+    return parsed or None
+
 
 def _build_calibrate_schema() -> Any:
     if hasattr(vol, "All") and hasattr(vol, "Coerce") and hasattr(vol, "Range"):
         days_validator = vol.All(vol.Coerce(int), vol.Range(min=3, max=30))
     else:
         days_validator = int
+    zones_validator: Any = vol.Any([str], str) if hasattr(vol, "Any") else list
     return vol.Schema(
         {
             vol.Optional("entry_id"): str,
             vol.Optional("days", default=10): days_validator,
+            vol.Optional("zones"): zones_validator,
+            vol.Optional("start_time"): str,
+            vol.Optional("end_time"): str,
             vol.Optional("fit_hydraulic_weights", default=True): bool,
             vol.Optional("fit_thermal_mass", default=False): bool,
             vol.Optional("fit_couplings", default=True): bool,
@@ -71,6 +88,30 @@ def _build_reset_adaptation_schema() -> Any:
             vol.Optional("reset_u_out_scale", default=True): bool,
             vol.Optional("reset_solar_mult", default=True): bool,
             vol.Optional("reset_duty_cycle", default=True): bool,
+        }
+    )
+
+
+def _build_start_zone_probe_schema() -> Any:
+    return vol.Schema(
+        {
+            vol.Optional("entry_id"): str,
+            vol.Required("zone_id"): str,
+            vol.Optional("duration_hours", default=72.0): vol.Coerce(float) if hasattr(vol, "Coerce") else float,
+            vol.Optional("min_temp", default=18.5): vol.Coerce(float) if hasattr(vol, "Coerce") else float,
+            vol.Optional("max_temp", default=21.5): vol.Coerce(float) if hasattr(vol, "Coerce") else float,
+            vol.Optional("max_heat_hours", default=6.0): vol.Coerce(float) if hasattr(vol, "Coerce") else float,
+            vol.Optional("max_cool_hours", default=10.0): vol.Coerce(float) if hasattr(vol, "Coerce") else float,
+            vol.Optional("piggyback_only", default=False): bool,
+        }
+    )
+
+
+def _build_stop_zone_probe_schema() -> Any:
+    return vol.Schema(
+        {
+            vol.Optional("entry_id"): str,
+            vol.Optional("zone_id"): str,
         }
     )
 
@@ -107,6 +148,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
         if coordinator is None:
             raise HomeAssistantError("Target config entry coordinator is not ready.")
 
+        zones = _parse_zone_id_list(data.get("zones"))
         opts = CalibrationOptions(
             fit_hydraulic_weights=bool(data.get("fit_hydraulic_weights", True)),
             fit_thermal_mass=bool(data.get("fit_thermal_mass", False)),
@@ -114,13 +156,20 @@ def _async_register_services(hass: HomeAssistant) -> None:
             fit_pass_through=bool(data.get("fit_pass_through", True)),
             fit_solar=bool(data.get("fit_solar", True)),
             exclude_high_watt_gains=bool(data.get("exclude_high_watt_gains", True)),
+            target_zones=tuple(zones) if zones else None,
         )
-        result = await async_run_calibration(
-            hass,
-            coordinator,
-            days=int(data.get("days", 10)),
-            options=opts,
-        )
+        try:
+            result = await async_run_calibration(
+                hass,
+                coordinator,
+                days=int(data.get("days", 10)),
+                zones=zones,
+                start_time=data.get("start_time"),
+                end_time=data.get("end_time"),
+                options=opts,
+            )
+        except ValueError as err:
+            raise HomeAssistantError(str(err)) from err
         applied = False
         if data.get("apply", False):
             await async_apply_calibration(
@@ -150,16 +199,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
         coordinator = getattr(entry, "runtime_data", None)
         if coordinator is None:
             raise HomeAssistantError("Target config entry coordinator is not ready.")
-        raw_zids = data.get("zone_ids")
-        zone_ids: list[str] | None
-        if raw_zids is None:
-            zone_ids = None
-        elif isinstance(raw_zids, str):
-            parsed = [part.strip() for part in raw_zids.split(",") if part.strip()]
-            zone_ids = parsed or None
-        else:
-            parsed = [str(part).strip() for part in raw_zids if str(part).strip()]
-            zone_ids = parsed or None
+        zone_ids = _parse_zone_id_list(data.get("zone_ids"))
 
         reset_u_out = bool(data.get("reset_u_out_scale", True))
         reset_solar = bool(data.get("reset_solar_mult", True))
@@ -189,19 +229,56 @@ def _async_register_services(hass: HomeAssistant) -> None:
             **summary,
         }
 
+    async def _handle_start_zone_probe(call: ServiceCall) -> dict[str, Any]:
+        data = dict(call.data)
+        entry = _resolve_target_entry(hass, data.get("entry_id"))
+        coordinator = getattr(entry, "runtime_data", None)
+        if coordinator is None:
+            raise HomeAssistantError("Target config entry coordinator is not ready.")
+        try:
+            res = await coordinator.async_start_zone_probe(
+                str(data["zone_id"]).strip(),
+                duration_hours=float(data.get("duration_hours", 72.0)),
+                min_temp=float(data.get("min_temp", 18.5)),
+                max_temp=float(data.get("max_temp", 21.5)),
+                max_heat_hours=float(data.get("max_heat_hours", 6.0)),
+                max_cool_hours=float(data.get("max_cool_hours", 10.0)),
+                piggyback_only=bool(data.get("piggyback_only", False)),
+            )
+        except ValueError as err:
+            raise HomeAssistantError(str(err)) from err
+        return {"entry_id": entry.entry_id, **res}
+
+    async def _handle_stop_zone_probe(call: ServiceCall) -> dict[str, Any]:
+        data = dict(call.data)
+        entry = _resolve_target_entry(hass, data.get("entry_id"))
+        coordinator = getattr(entry, "runtime_data", None)
+        if coordinator is None:
+            raise HomeAssistantError("Target config entry coordinator is not ready.")
+        raw_zid = data.get("zone_id")
+        zid = str(raw_zid).strip() if raw_zid else None
+        stopped = await coordinator.async_stop_zone_probe(zid)
+        return {"entry_id": entry.entry_id, "stopped_zones": stopped}
+
     supports_opt = getattr(ha_core, "SupportsResponse", None)
     kwargs_cal: dict[str, Any] = {"schema": _build_calibrate_schema()}
     kwargs_rev: dict[str, Any] = {"schema": _build_revert_schema()}
     kwargs_rst: dict[str, Any] = {"schema": _build_reset_adaptation_schema()}
+    kwargs_sp: dict[str, Any] = {"schema": _build_start_zone_probe_schema()}
+    kwargs_xp: dict[str, Any] = {"schema": _build_stop_zone_probe_schema()}
     if supports_opt is not None and hasattr(supports_opt, "OPTIONAL"):
         kwargs_cal["supports_response"] = supports_opt.OPTIONAL
         kwargs_rev["supports_response"] = supports_opt.OPTIONAL
         kwargs_rst["supports_response"] = supports_opt.OPTIONAL
+        kwargs_sp["supports_response"] = supports_opt.OPTIONAL
+        kwargs_xp["supports_response"] = supports_opt.OPTIONAL
 
     for name, handler, kw in (
         (SERVICE_CALIBRATE_MODEL, _handle_calibrate, kwargs_cal),
         (SERVICE_REVERT_CALIBRATION, _handle_revert, kwargs_rev),
         (SERVICE_RESET_ONLINE_ADAPTATION, _handle_reset_adaptation, kwargs_rst),
+        (SERVICE_START_ZONE_PROBE, _handle_start_zone_probe, kwargs_sp),
+        (SERVICE_STOP_ZONE_PROBE, _handle_stop_zone_probe, kwargs_xp),
     ):
         try:
             hass.services.async_register(DOMAIN, name, handler, **kw)

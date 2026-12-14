@@ -37,6 +37,7 @@ from .mpc.reasons import (
 )
 from .mpc.rollout import evaluate_candidates, run_coast_rollout
 from .observer import CoupledThermalObserver
+from .probe import ZoneProbeAction
 from .schedule import ZoneScheduleStep
 
 
@@ -145,6 +146,7 @@ class HydronicMPCOptimizer:
         gain_profiles: dict[str, GainPersistenceProfile] | None = None,
         duty_learner: DutyCycleLearner | None = None,
         q_int_rad_now: dict[str, float] | None = None,
+        probe_actions: dict[str, ZoneProbeAction] | None = None,
     ) -> ControlDecision:
         t_start = time.perf_counter()
         n = len(config.zones)
@@ -153,6 +155,10 @@ class HydronicMPCOptimizer:
             telemetry,
             supports_cooling=config.tuning.heat_source_profile.supports_cooling,
         )
+        if resolved == "off" and probe_actions and any(
+            a.force_valve and not a.piggyback_only for a in probe_actions.values()
+        ):
+            resolved = "heat"
         q_int_map = q_int_now or {}
 
         if n == 0 or resolved == "off":
@@ -243,6 +249,7 @@ class HydronicMPCOptimizer:
             tick_dt_s=tick_dt_s,
             duty_learner=duty_learner,
             q_int_rad_h=q_int_rad_h,
+            probe_actions=probe_actions,
         )
 
     def _decide_cooling(
@@ -303,6 +310,7 @@ class HydronicMPCOptimizer:
         gain_profiles: dict[str, GainPersistenceProfile] | None = None,
         duty_learner: DutyCycleLearner | None = None,
         q_int_rad_h: list[list[float]] | None = None,
+        probe_actions: dict[str, ZoneProbeAction] | None = None,
     ) -> ControlDecision:
         ctx = build_heating_context(
             config,
@@ -323,6 +331,7 @@ class HydronicMPCOptimizer:
             mid_cycle_closed_ts=mid_cycle_closed_ts,
             duty_learner=duty_learner,
             q_int_rad_h=q_int_rad_h,
+            probe_zone_ids=set(probe_actions.keys()) if probe_actions else None,
         )
         bounds = build_comfort_bounds(ctx)
 
@@ -396,10 +405,62 @@ class HydronicMPCOptimizer:
         coast_oh = coast_overheats if coast_overheats is not None else rollout.best_overheats
         zone_reasons = classify_zone_reasons(ctx, bounds, final_valves, coast_map, coast_oh)
 
+        if probe_actions:
+            other_demand_w = (
+                sum(
+                    z.hydraulic_weight
+                    for z in config.zones
+                    if z.id not in probe_actions
+                    and z.hvac_mode == "heat"
+                    and final_valves.get(z.id, False)
+                    and zone_reasons.get(z.id) != "min_safe_flow_hold"
+                )
+                + ctx.open_unctrl_w
+            )
+            for zid, action in probe_actions.items():
+                if zid not in final_valves:
+                    continue
+                if action.phase == "cool" or not action.force_valve:
+                    final_valves[zid] = False
+                    zone_reasons[zid] = "probe_cool"
+                elif action.piggyback_only:
+                    if other_demand_w > 1e-6:
+                        final_valves[zid] = True
+                        zone_reasons[zid] = "probe_heat_piggyback"
+                    else:
+                        final_valves[zid] = False
+                        zone_reasons[zid] = "probe_heat_waiting_hp"
+                else:
+                    final_valves[zid] = True
+                    zone_reasons[zid] = "probe_heat"
+
+            if (
+                any(zone_reasons.get(z.id) == "probe_heat" for z in config.zones)
+                and ctx.eff_ctrl_safe_w > 1e-6
+            ):
+                pad_prios = [
+                    bounds.high_h[0][i] - ctx.cur_ops[i]
+                    for i in range(len(config.zones))
+                ]
+                padded = _pad_to_safe_flow(
+                    [final_valves[z.id] for z in config.zones],
+                    config,
+                    ctx.eligible,
+                    ctx.eff_ctrl_safe_w,
+                    pad_prios,
+                )
+                for i, z in enumerate(config.zones):
+                    if padded[i] and not final_valves[z.id]:
+                        final_valves[z.id] = True
+                        zone_reasons[z.id] = "min_safe_flow_hold"
+
         open_w = sum(z.hydraulic_weight for z in config.zones if final_valves[z.id])
         total_w = ctx.ao_w + sum(z.hydraulic_weight for z in config.zones) + ctx.total_unctrl_w
         demand_open_valves = {
-            z.id: bool(final_valves[z.id] and zone_reasons.get(z.id) != "min_safe_flow_hold")
+            z.id: bool(
+                final_valves[z.id]
+                and zone_reasons.get(z.id) not in ("min_safe_flow_hold", "probe_heat_piggyback")
+            )
             for z in config.zones
         }
         demand_open_w = sum(
