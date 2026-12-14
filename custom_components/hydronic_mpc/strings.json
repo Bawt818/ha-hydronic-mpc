@@ -264,12 +264,14 @@
               "normally_closed": "Normally Closed Actuators (ON = Open)",
               "pass_through_weight": "Pass-Through Pipe Weight",
               "covered_floor_pct": "Floor Covered by Rugs / Furniture (%)",
-              "envelope_exposure": "Room Envelope Exposure"
+              "envelope_exposure": "Room Envelope Exposure",
+              "history_start": "Calibration History Cutoff (Optional)"
             },
             "data_description": {
               "hydraulic_weight": "Relative loop flow weight (e.g., rotameter L/min or loop count). Leave empty to auto-estimate from floor area (~area/10) and refine later with Auto-Calibrate.",
               "pass_through_weight": "Weight of transit pipes crossing this zone toward other rooms (e.g., 0.5).",
-              "envelope_exposure": "Initial heat-loss prior based on room exposure (the online observer adapts it automatically over time)."
+              "envelope_exposure": "Initial heat-loss prior based on room exposure (the online observer adapts it automatically over time).",
+              "history_start": "Optional ISO date/time (e.g., 2026-12-14 or 2026-12-14T18:00:00). Calibration ignores temperature samples before this timestamp (useful when moving a sensor from another room)."
             }
           },
           "schedule_cooling_pv": {
@@ -295,6 +297,7 @@
       "invalid_dhw_window": "Post-DHW start delay must be strictly less than window end time.",
       "invalid_cycle_trim": "Soft trim trigger must be <= hard trim trigger, and hard trim offset must be <= soft trim offset.",
       "invalid_azimuth_range": "Unobstructed azimuth min must be strictly less than azimuth max.",
+      "invalid_history_start": "History cutoff must be a valid ISO date or datetime (e.g., 2026-12-14 or 2026-12-14T18:00:00).",
       "same_coupling_zones": "Zone A and Zone B must be different rooms.",
       "same_pass_through_zone": "Receiving zone and active flow source must be different.",
       "missing_state_entities": "Select at least one switch, binary sensor, or climate entity that indicates when this zone is open.",
@@ -463,12 +466,14 @@
               "normally_closed": "Normally Closed Actuators (ON = Open)",
               "pass_through_weight": "Pass-Through Pipe Weight",
               "covered_floor_pct": "Floor Covered by Rugs / Furniture (%)",
-              "envelope_exposure": "Room Envelope Exposure"
+              "envelope_exposure": "Room Envelope Exposure",
+              "history_start": "Calibration History Cutoff (Optional)"
             },
             "data_description": {
               "hydraulic_weight": "Relative loop flow weight (e.g., rotameter L/min or loop count). Leave empty to auto-estimate from floor area (~area/10) and refine later with Auto-Calibrate.",
               "pass_through_weight": "Weight of transit pipes crossing this zone toward other rooms (e.g., 0.5).",
-              "envelope_exposure": "Initial heat-loss prior based on room exposure (the online observer adapts it automatically over time)."
+              "envelope_exposure": "Initial heat-loss prior based on room exposure (the online observer adapts it automatically over time).",
+              "history_start": "Optional ISO date/time (e.g., 2026-12-14 or 2026-12-14T18:00:00). Calibration ignores temperature samples before this timestamp (useful when moving a sensor from another room)."
             }
           },
           "schedule_cooling_pv": {
@@ -510,12 +515,14 @@
               "normally_closed": "Normally Closed Actuators (ON = Open)",
               "pass_through_weight": "Pass-Through Pipe Weight",
               "covered_floor_pct": "Floor Covered by Rugs / Furniture (%)",
-              "envelope_exposure": "Room Envelope Exposure"
+              "envelope_exposure": "Room Envelope Exposure",
+              "history_start": "Calibration History Cutoff (Optional)"
             },
             "data_description": {
               "hydraulic_weight": "Relative loop flow weight (e.g., rotameter L/min or loop count).",
               "pass_through_weight": "Weight of transit pipes crossing this zone toward other rooms (e.g., 0.5).",
-              "envelope_exposure": "Initial heat-loss prior based on room exposure (the online observer adapts it automatically over time)."
+              "envelope_exposure": "Initial heat-loss prior based on room exposure (the online observer adapts it automatically over time).",
+              "history_start": "Optional ISO date/time (e.g., 2026-12-14 or 2026-12-14T18:00:00). Calibration ignores temperature samples before this timestamp."
             }
           },
           "schedule_cooling_pv": {

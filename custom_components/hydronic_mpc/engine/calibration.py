@@ -71,6 +71,7 @@ class CalibrationOptions:
     warmup_hours: int = 1
     train_fraction: float = 0.70
     max_elapsed_s: float = 30.0
+    target_zones: tuple[str, ...] | None = None
 
 
 @dataclass
@@ -83,6 +84,7 @@ class ZoneDataStats:
     valve_open_fraction: float
     valve_transitions: int
     frozen_due_to_missing_data: bool = False
+    frozen_by_selection: bool = False
 
 
 @dataclass
@@ -131,12 +133,14 @@ class CalibrationResult:
     param_diffs: dict[str, Any] = field(default_factory=dict)
     iterations_run: int = 0
     elapsed_s: float = 0.0
+    target_zones: tuple[str, ...] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize result to JSON-compatible dict for HA service responses."""
         return {
             "success": self.success,
             "improved": self.improved,
+            "target_zones": list(self.target_zones) if self.target_zones is not None else None,
             "iterations_run": self.iterations_run,
             "elapsed_s": round(self.elapsed_s, 3),
             "diagnostics": asdict(self.diagnostics),
@@ -196,6 +200,7 @@ class _ModelSpec:
     sol_idx: list[int]
     b_int_idx: list[int]
     n_params: int
+    frozen_zones: frozenset[int] = frozenset()
 
 
 def analyze_dataset(
@@ -345,8 +350,12 @@ def _build_model_spec(
     baseline_u_out_scales: dict[str, float] | None = None,
     baseline_solar_mults: dict[str, float] | None = None,
     zone_mean_solar: list[float] | None = None,
+    missing_data_frozen: set[int] | None = None,
+    user_frozen: set[int] | None = None,
 ) -> tuple[_ModelSpec, list[float]]:
     """Construct flat parameter specification and initial theta vector."""
+    md_frozen = missing_data_frozen if missing_data_frozen is not None else frozen_zones
+    u_frozen = user_frozen or set()
     n_zones = len(config.zones)
     n_unctrl = len(config.uncontrolled_zones)
     z_idx = config.zone_index()
@@ -405,7 +414,7 @@ def _build_model_spec(
         p0 = max(0.1, min(20.0, orig_uw))
         lo = max(0.1, 0.35 * p0)
         hi = min(20.0, 3.0 * p0)
-        active = options.fit_hydraulic_weights and unctrl_active_varies[ui]
+        active = options.fit_hydraulic_weights and unctrl_active_varies[ui] and not u_frozen
         w_unctrl_idx.append(add_log(p0, lo, hi, 2e-3, active=active, orig_val=orig_uw))
 
     ao_w = max(0.0, float(config.tuning.always_on_weight))
@@ -499,11 +508,19 @@ def _build_model_spec(
             g0 = max(0.5, min(120.0, orig_g))
             lo_g = max(0.5, 0.25 * g0)
             hi_g = min(120.0, max(35.0, 2.5 * g0))
-            active_e = (
-                options.fit_couplings
-                and (ia not in frozen_zones)
-                and (ib not in frozen_zones)
-            )
+            if u_frozen:
+                active_e = (
+                    options.fit_couplings
+                    and (ia not in md_frozen)
+                    and (ib not in md_frozen)
+                    and ((ia not in u_frozen) or (ib not in u_frozen))
+                )
+            else:
+                active_e = (
+                    options.fit_couplings
+                    and (ia not in frozen_zones)
+                    and (ib not in frozen_zones)
+                )
             g_edge_idx.append(add_log(g0, lo_g, hi_g, 1e-3, active=active_e, orig_val=orig_g))
 
     # 6. Solar gain: solar_mult for windowed zones, fallback_solar_area_m2 for windowless
@@ -579,6 +596,7 @@ def _build_model_spec(
         sol_idx=sol_idx,
         b_int_idx=b_int_idx,
         n_params=len(slots),
+        frozen_zones=frozenset(frozen_zones),
     )
     return spec, theta0
 
@@ -848,6 +866,7 @@ def _loss_and_adjoint(
     loss_mask = dataset.loss_mask
     air_track_zones = dataset.air_track_zones
     obs_count = 0
+    frozen_zones = spec.frozen_zones
     for sa, sb in windows:
         w_warmup = min(warmup_steps, max(0, (sb - sa) // 3))
         start_loss = sa + w_warmup
@@ -856,6 +875,8 @@ def _loss_and_adjoint(
                 continue
             tm_t = t_meas[t]
             for i in range(n):
+                if i in frozen_zones:
+                    continue
                 ym = tm_t[i]
                 if ym is not None and math.isfinite(ym):
                     obs_count += 1
@@ -974,6 +995,8 @@ def _loss_and_adjoint(
             tm_last = t_meas[t_abs_last]
             ta_last = ta_hist[last_step]
             for i in range(n):
+                if i in frozen_zones:
+                    continue
                 ym = tm_last[i]
                 if ym is not None and math.isfinite(ym):
                     e = ta_last[i] - ym
@@ -1057,6 +1080,8 @@ def _loss_and_adjoint(
             if step >= w_warmup and (loss_mask is None or loss_mask[t_abs]):
                 tm_s = t_meas[t_abs]
                 for i in range(n):
+                    if i in frozen_zones:
+                        continue
                     ym = tm_s[i]
                     if ym is not None and math.isfinite(ym):
                         e = ta_s[i] - ym
@@ -1765,13 +1790,41 @@ def fit_thermal_model(
     """Run pure-Python reverse-mode adjoint Adam identification and held-out validation."""
     t_start_wall = time.monotonic()
     opts = options or CalibrationOptions()
-    diag, frozen_zones = analyze_dataset(config, dataset)
+    target_zones_tuple: tuple[str, ...] | None = (
+        tuple(opts.target_zones) if opts.target_zones else None
+    )
+    if target_zones_tuple:
+        known_ids = {z.id for z in config.zones}
+        unknown = [zid for zid in target_zones_tuple if zid not in known_ids]
+        if unknown:
+            raise ValueError(f"Unknown target zone(s): {', '.join(unknown)}")
+
+    diag, missing_data_frozen = analyze_dataset(config, dataset)
+    if target_zones_tuple:
+        target_set = set(target_zones_tuple)
+        user_frozen = {i for i, z in enumerate(config.zones) if z.id not in target_set}
+        for i, zs in enumerate(diag.zone_stats):
+            zs.frozen_by_selection = i in user_frozen
+        frozen_zones = missing_data_frozen | user_frozen
+        if all(
+            i in missing_data_frozen
+            for i, z in enumerate(config.zones)
+            if z.id in target_set
+        ):
+            raise ValueError(
+                f"Selected target zone(s) ({', '.join(target_zones_tuple)}) lack sufficient valid temperature history."
+            )
+    else:
+        user_frozen = set()
+        frozen_zones = missing_data_frozen
+
     if diag.blocking_errors:
         return CalibrationResult(
             success=False,
             improved=False,
             diagnostics=diag,
             elapsed_s=time.monotonic() - t_start_wall,
+            target_zones=target_zones_tuple,
         )
 
     total_steps = len(dataset.timestamps)
@@ -1843,6 +1896,8 @@ def fit_thermal_model(
         baseline_u_out_scales=baseline_u_out_scales,
         baseline_solar_mults=baseline_solar_mults,
         zone_mean_solar=zone_mean_solar,
+        missing_data_frozen=missing_data_frozen,
+        user_frozen=user_frozen,
     )
 
     # Seed optimization from theta0 (prior)
@@ -2003,4 +2058,5 @@ def fit_thermal_model(
         param_diffs=diffs,
         iterations_run=iters_run,
         elapsed_s=time.monotonic() - t_start_wall,
+        target_zones=target_zones_tuple,
     )

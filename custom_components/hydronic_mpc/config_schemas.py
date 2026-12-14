@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from typing import Any
 
 import voluptuous as vol
@@ -29,6 +30,7 @@ from .const import (
     CONF_FLOW_OUT_ENTITY,
     CONF_GRID_EXPORT_ENTITY,
     CONF_HEAT_SOURCE_TYPE,
+    CONF_HISTORY_START,
     CONF_HP_DEFROST_ENTITY,
     CONF_HP_ELEC_POWER_ENTITY,
     CONF_HP_FLOW_RATE_ENTITY,
@@ -470,6 +472,10 @@ def zone_form_schema(
                 ): select_selector(
                     list(ENVELOPE_EXPOSURE_PRESETS), translation_key="envelope_exposure"
                 ),
+                vol.Optional(
+                    CONF_HISTORY_START,
+                    default=str(d.get(CONF_HISTORY_START) or ""),
+                ): TextSelector(),
             }
         ),
         vol.Required("schedule_cooling_pv"): collapsed_section(
@@ -556,6 +562,17 @@ def zone_payload_from_input(
     else:
         hw = float(raw_hw)
 
+    raw_hs = str(flat.get(CONF_HISTORY_START) or "").strip()
+    if raw_hs:
+        try:
+            datetime.fromisoformat(raw_hs.replace("Z", "+00:00"))
+        except ValueError as err:
+            exc_cls = getattr(vol, "Invalid", ValueError)
+            raise exc_cls("invalid_history_start") from err
+        history_start: str | None = raw_hs
+    else:
+        history_start = None
+
     base.update(
         {
             "id": zone_id,
@@ -589,6 +606,7 @@ def zone_payload_from_input(
             "adaptive_cold_setback": bool(
                 flat.get("adaptive_cold_setback", base.get("adaptive_cold_setback", True))
             ),
+            CONF_HISTORY_START: history_start,
         }
     )
     base.pop("thermal_mass", None)

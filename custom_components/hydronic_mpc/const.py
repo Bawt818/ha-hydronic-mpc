@@ -47,6 +47,7 @@ CONF_WINDOWS = "windows"
 CONF_GAINS = "gains"
 CONF_COUPLINGS = "couplings"
 CONF_TUNING = "tuning"
+CONF_HISTORY_START = "history_start"
 PASS_THROUGH_SOURCE_AOZ = "__aoz__"
 PASS_THROUGH_SOURCE_ANY = "__any__"
 

@@ -525,5 +525,48 @@ def test_low_solar_winter_guard_preserves_solar_mult():
     assert 0.85 <= res.fitted_solar_mults["bedroom"] <= 1.35
 
 
+def test_target_zones_freezes_non_selected_zones_and_fits_touching_couplings():
+    import copy
+
+    cfg = _make_synthetic_system(aoz=6.0, with_windows=False, with_uncontrolled=False)
+    ds = _simulate_synthetic_dataset(cfg, days=6, noise_std=0.05)
+
+    # Perturb bedroom priors while keeping living at true params
+    guess_cfg = copy.deepcopy(cfg)
+    guess_cfg.zones[1].u_out_wk = 25.0
+    guess_cfg.zones[1].hydraulic_weight = 4.0
+    guess_cfg.couplings[0].conductance_wk = 30.0
+
+    res = fit_thermal_model(
+        guess_cfg,
+        ds,
+        CalibrationOptions(
+            n_iters=80,
+            learning_rate=0.08,
+            target_zones=("bedroom",),
+        ),
+    )
+    assert res.success is True
+    assert res.target_zones == ("bedroom",)
+    # Non-selected zone ('living') is frozen bit-for-bit
+    assert res.diagnostics.zone_stats[0].frozen_by_selection is True
+    assert res.diagnostics.zone_stats[1].frozen_by_selection is False
+    assert res.fitted_zones[0].u_out_wk == guess_cfg.zones[0].u_out_wk
+    assert res.fitted_zones[0].hydraulic_weight == guess_cfg.zones[0].hydraulic_weight
+    # Selected zone ('bedroom') and touching coupling move toward truth
+    assert abs(res.fitted_zones[1].u_out_wk - cfg.zones[1].u_out_wk) < abs(
+        guess_cfg.zones[1].u_out_wk - cfg.zones[1].u_out_wk
+    )
+    assert res.fitted_couplings[0].conductance_wk != guess_cfg.couplings[0].conductance_wk
+
+    # Unknown target zone raises ValueError
+    try:
+        fit_thermal_model(guess_cfg, ds, CalibrationOptions(target_zones=("nonexistent",)))
+        assert False, "Expected ValueError for unknown target zone"
+    except ValueError as err:
+        assert "Unknown target zone" in str(err)
+
+
+
 
 

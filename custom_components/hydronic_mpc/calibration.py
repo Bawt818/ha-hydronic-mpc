@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import logging
 import math
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
@@ -274,6 +275,32 @@ def _merge_statistics_fallback(
     return out
 
 
+def _get_local_tz(hass: HomeAssistant) -> Any:
+    tz_name = getattr(getattr(hass, "config", None), "time_zone", None)
+    if tz_name:
+        try:
+            return ZoneInfo(str(tz_name))
+        except Exception:  # pragma: no cover - invalid tz name
+            pass
+    return timezone.utc
+
+
+def _parse_utc_timestamp(value: datetime | str | None, local_tz: Any) -> float | None:
+    """Parse a datetime or ISO-8601 date/datetime string into a UTC Unix timestamp."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=local_tz)
+        return dt.astimezone(timezone.utc).timestamp()
+    raw = str(value).strip()
+    if not raw:
+        return None
+    dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=local_tz)
+    return dt.astimezone(timezone.utc).timestamp()
+
+
 async def async_load_calibration_dataset(
     hass: HomeAssistant,
     config: SystemConfig,
@@ -281,6 +308,8 @@ async def async_load_calibration_dataset(
     *,
     days: int = 10,
     now_utc: datetime | None = None,
+    start_time: datetime | str | None = None,
+    end_time: datetime | str | None = None,
     exclude_high_watt_gains: bool = True,
     high_watt_gain_threshold_w: float = 1500.0,
     high_watt_gain_cooldown_hours: float = 6.0,
@@ -299,10 +328,30 @@ async def async_load_calibration_dataset(
     if rec is None:
         raise HomeAssistantError("Home Assistant Recorder is not initialized.")
 
-    end_dt = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    # Snap grid to exact 5-minute boundaries
-    end_ts = math.floor(end_dt.timestamp() / _DT_S) * _DT_S
-    start_ts = end_ts - max(1, int(days)) * 86400.0
+    local_tz = _get_local_tz(hass)
+    parsed_end_ts = _parse_utc_timestamp(end_time, local_tz)
+    if parsed_end_ts is not None:
+        end_ts = math.floor(parsed_end_ts / _DT_S) * _DT_S
+    else:
+        end_dt = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        # Snap grid to exact 5-minute boundaries
+        end_ts = math.floor(end_dt.timestamp() / _DT_S) * _DT_S
+
+    parsed_start_ts = _parse_utc_timestamp(start_time, local_tz)
+    if parsed_start_ts is not None:
+        start_ts = math.floor(parsed_start_ts / _DT_S) * _DT_S
+        span_s = end_ts - start_ts
+        if span_s < 12 * 3600:
+            raise ValueError(
+                "Calibration window (end_time - start_time) must be at least 12 hours."
+            )
+        if span_s > 30 * 86400:
+            raise ValueError(
+                "Calibration window (end_time - start_time) cannot exceed 30 days."
+            )
+    else:
+        start_ts = end_ts - max(1, int(days)) * 86400.0
+
     start_dt = datetime.fromtimestamp(start_ts, tz=timezone.utc)
     end_snap_dt = datetime.fromtimestamp(end_ts, tz=timezone.utc)
 
@@ -439,11 +488,17 @@ async def async_load_calibration_dataset(
                 power_gain_series[eid], stats_data[eid], grid
             )
 
-    # Room temperatures
-    t_meas_by_zone = [
-        _resample_numeric_zoh(points_by_entity.get(z.temp_entity, []), grid)
-        for z in config.zones
-    ]
+    # Room temperatures (masking samples before each zone's optional history_start cutoff)
+    t_meas_by_zone: list[list[float | None]] = []
+    for z in config.zones:
+        series = _resample_numeric_zoh(points_by_entity.get(z.temp_entity, []), grid)
+        cutoff_ts = _parse_utc_timestamp(getattr(z, "history_start", None), local_tz)
+        if cutoff_ts is not None:
+            series = [
+                None if grid[t] < cutoff_ts else series[t]
+                for t in range(n_steps)
+            ]
+        t_meas_by_zone.append(series)
     t_meas = [[t_meas_by_zone[zi][t] for zi in range(len(config.zones))] for t in range(n_steps)]
 
     # Controlled valves (OR across valve_entities, respecting normally_closed)
@@ -795,6 +850,9 @@ async def async_run_calibration(
     coordinator: Any,
     *,
     days: int = 10,
+    zones: list[str] | tuple[str, ...] | None = None,
+    start_time: datetime | str | None = None,
+    end_time: datetime | str | None = None,
     options: CalibrationOptions | None = None,
     system_config_override: SystemConfig | None = None,
     hub_data_override: dict[str, Any] | None = None,
@@ -803,11 +861,15 @@ async def async_run_calibration(
     config = system_config_override or coordinator.system_config
     hub_data = hub_data_override if hub_data_override is not None else coordinator.hub_data_dict()
     opts = options or CalibrationOptions()
+    if zones is not None and not opts.target_zones:
+        opts.target_zones = tuple(zones)
     dataset = await async_load_calibration_dataset(
         hass,
         config,
         hub_data,
         days=max(2, min(30, int(days))),
+        start_time=start_time,
+        end_time=end_time,
         exclude_high_watt_gains=opts.exclude_high_watt_gains,
         high_watt_gain_threshold_w=opts.high_watt_gain_threshold_w,
         high_watt_gain_cooldown_hours=opts.high_watt_gain_cooldown_hours,
@@ -918,7 +980,7 @@ async def async_apply_calibration(
     frozen_ids = {
         zs.zone_id
         for zs in result.diagnostics.zone_stats
-        if zs.frozen_due_to_missing_data
+        if zs.frozen_due_to_missing_data or zs.frozen_by_selection
     }
     for fz in result.fitted_zones:
         if fz.id in frozen_ids:

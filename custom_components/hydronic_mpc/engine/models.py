@@ -176,6 +176,7 @@ class ZoneConfig:
     eco_heat_c: float | None = None
     eco_cool_c: float | None = None
     adaptive_cold_setback: bool = True
+    history_start: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -223,6 +224,7 @@ class ZoneConfig:
             eco_heat_c=float(data["eco_heat_c"]) if data.get("eco_heat_c") is not None else None,
             eco_cool_c=float(data["eco_cool_c"]) if data.get("eco_cool_c") is not None else None,
             adaptive_cold_setback=bool(data.get("adaptive_cold_setback", True)),
+            history_start=(str(data.get("history_start") or "").strip() or None),
         )
 
 
