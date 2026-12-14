@@ -571,8 +571,13 @@ def _build_model_spec(
         b0 = max(0.0, min(600.0, orig_b))
         b_int_idx.append(add_linear(b0, 0.0, 600.0, b_reg, active=active_b, orig_val=orig_b))
 
-    active_w_prior_sum = sum(
-        slots[idx].orig_val for idx in (w_ctrl_idx + w_unctrl_idx) if slots[idx].active
+    any_w_frozen = bool(frozen_zones) or any(not slots[idx].active for idx in w_ctrl_idx)
+    active_w_prior_sum = (
+        0.0
+        if any_w_frozen
+        else sum(
+            slots[idx].orig_val for idx in (w_ctrl_idx + w_unctrl_idx) if slots[idx].active
+        )
     )
 
     spec = _ModelSpec(

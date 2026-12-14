@@ -158,7 +158,7 @@ class HydronicMPCOptimizer:
         if resolved == "off" and probe_actions and any(
             a.force_valve and not a.piggyback_only for a in probe_actions.values()
         ):
-            resolved = "heat"
+            resolved = "heating"
         q_int_map = q_int_now or {}
 
         if n == 0 or resolved == "off":
@@ -337,7 +337,20 @@ class HydronicMPCOptimizer:
 
         if ctx.is_defrost_now:
             pad_prios_0 = [bounds.high_h[0][i] - ctx.cur_ops[i] for i in range(len(config.zones))]
-            defrost_vec = [bool(ctx.cur_vec[i] and ctx.eligible[i]) for i in range(len(config.zones))]
+            defrost_vec = [
+                bool(
+                    ctx.cur_vec[i]
+                    and (
+                        ctx.eligible[i]
+                        or (
+                            probe_actions is not None
+                            and z.id in probe_actions
+                            and probe_actions[z.id].force_valve
+                        )
+                    )
+                )
+                for i, z in enumerate(config.zones)
+            ]
             if ctx.eff_ctrl_safe_w > 1e-6:
                 defrost_vec = _pad_to_safe_flow(
                     defrost_vec, config, ctx.eligible, ctx.eff_ctrl_safe_w, pad_prios_0
@@ -345,14 +358,19 @@ class HydronicMPCOptimizer:
             final_valves = apply_unhealthy_fallback(ctx, defrost_vec)
             coast_peaks, _ = run_coast_rollout(ctx, bounds)
             coast_map = {z.id: coast_peaks[i] for i, z in enumerate(config.zones)}
-            zone_reasons = {
-                z.id: (
-                    "defrost_flow_hold"
-                    if final_valves[z.id]
-                    else ("hvac_off" if not ctx.eligible[i] else "at_target")
-                )
-                for i, z in enumerate(config.zones)
-            }
+            zone_reasons: dict[str, str] = {}
+            for i, z in enumerate(config.zones):
+                if final_valves[z.id]:
+                    zone_reasons[z.id] = "defrost_flow_hold"
+                elif probe_actions and z.id in probe_actions:
+                    act = probe_actions[z.id]
+                    zone_reasons[z.id] = (
+                        "probe_cool"
+                        if (act.phase == "cool" or not act.force_valve)
+                        else "probe_heat_waiting_hp"
+                    )
+                else:
+                    zone_reasons[z.id] = "hvac_off" if not ctx.eligible[i] else "at_target"
             open_w = sum(z.hydraulic_weight for z in config.zones if final_valves[z.id])
             total_w = ctx.ao_w + sum(z.hydraulic_weight for z in config.zones) + ctx.total_unctrl_w
             pv_surplus_now_w = pv_surplus_h[0] if pv_surplus_h else 0.0

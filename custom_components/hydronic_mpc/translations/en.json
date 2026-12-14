@@ -68,7 +68,8 @@
   },
   "config": {
     "error": {
-      "missing_heating_telemetry": "Provide either an active heating entity (burner/pump binary sensor or switch) OR both Supply and Return temperature sensors."
+      "missing_heating_telemetry": "Provide either an active heating entity (burner/pump binary sensor or switch) OR both Supply and Return temperature sensors.",
+      "invalid_history_start": "History cutoff must be a valid ISO date or datetime (e.g., 2026-12-14 or 2026-12-14T18:00:00)."
     },
     "step": {
       "user": {

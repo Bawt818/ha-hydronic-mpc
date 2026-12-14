@@ -990,9 +990,32 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._last_gain_watts = gain_watts_now
         self._maybe_schedule_gain_profile_refresh(now_ts)
 
+        profile = self.system_config.tuning.heat_source_profile
+        defrost_now = is_defrost_active(
+            profile,
+            defrost_on=telemetry.hp_defrost_on,
+            hp_status=telemetry.hp_status,
+        )
+        is_heating_now = is_heating_active(
+            profile,
+            active_on=telemetry.compressor_on,
+            hp_status=telemetry.hp_status,
+            has_active_entity=telemetry.has_active_entity,
+            has_status_entity=telemetry.has_status_entity,
+            cooling_active=telemetry.cooling_active,
+            defrost_active=defrost_now,
+            flow_in_temp=telemetry.flow_in_temp,
+            flow_out_temp=telemetry.flow_out_temp,
+        )
+        resolved_season = self.optimizer.resolve_season_mode(
+            self.season_mode,
+            telemetry,
+            supports_cooling=profile.supports_cooling,
+        )
+
         probe_actions: dict[str, ZoneProbeAction] = {}
         probes_dirty = False
-        if self.zone_probes:
+        if self.zone_probes and resolved_season != "cooling":
             zone_map = {z.id: z for z in self.system_config.zones}
             for zid in list(self.zone_probes):
                 zcfg = zone_map.get(zid)
@@ -1006,7 +1029,11 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                     continue
                 state = self.zone_probes[zid]
                 next_state, action = step_zone_probe(
-                    state, now_ts, telemetry.zone_temps.get(zid)
+                    state,
+                    now_ts,
+                    telemetry.zone_temps.get(zid),
+                    dt_s=dt_s,
+                    piggyback_heating_active=bool(is_heating_now),
                 )
                 if next_state is None or action is None:
                     self.zone_probes.pop(zid, None)
@@ -1041,26 +1068,9 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
 
         opt_valves, opt_last_change = self._prepare_optimizer_valves(telemetry.valve_open)
 
-        profile = self.system_config.tuning.heat_source_profile
         if self.duty_learner.source_type != profile.source_type:
             self.duty_learner.reset(profile.source_type)
 
-        defrost_now = is_defrost_active(
-            profile,
-            defrost_on=telemetry.hp_defrost_on,
-            hp_status=telemetry.hp_status,
-        )
-        is_heating_now = is_heating_active(
-            profile,
-            active_on=telemetry.compressor_on,
-            hp_status=telemetry.hp_status,
-            has_active_entity=telemetry.has_active_entity,
-            has_status_entity=telemetry.has_status_entity,
-            cooling_active=telemetry.cooling_active,
-            defrost_active=defrost_now,
-            flow_in_temp=telemetry.flow_in_temp,
-            flow_out_temp=telemetry.flow_out_temp,
-        )
         is_dhw_now = is_dhw_active(
             profile,
             active_on=telemetry.compressor_on,

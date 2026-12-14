@@ -90,3 +90,35 @@ def test_probe_sensor_unavailable_and_expiry_and_roundtrip() -> None:
     done_state, done_act = step_zone_probe(st, 1000.0 + 24.0 * 3600.0, 19.0)
     assert done_state is None
     assert done_act is None
+
+
+def test_piggyback_probe_pauses_heat_timer_while_waiting_closed() -> None:
+    st = create_zone_probe(
+        "gym",
+        0.0,
+        18.0,
+        duration_hours=72.0,
+        min_temp=18.5,
+        max_temp=21.5,
+        max_heat_hours=6.0,
+        max_cool_hours=10.0,
+        piggyback_only=True,
+    )
+    # Simulate 8h (exceeding max_heat_hours=6h) with no piggyback heating active -> stays in "heat"
+    now = 0.0
+    for _ in range(96):  # 96 * 5 min = 8h
+        now += 300.0
+        st, act = step_zone_probe(st, now, 19.0, dt_s=300.0, piggyback_heating_active=False)
+        assert st is not None and act is not None
+        assert st.phase == "heat"
+
+    # Safety max_temp still flips to cool even when piggyback_heating_active=False
+    st_hot, _ = step_zone_probe(st, now + 300.0, 21.5, dt_s=300.0, piggyback_heating_active=False)
+    assert st_hot is not None and st_hot.phase == "cool"
+
+    # Once piggyback_heating_active=True, 6h of active heating trips max_heat_hours -> cool
+    st_active, _ = step_zone_probe(
+        st, now + 6.0 * 3600.0, 20.0, dt_s=300.0, piggyback_heating_active=True
+    )
+    assert st_active is not None and st_active.phase == "cool"
+

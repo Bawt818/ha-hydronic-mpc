@@ -101,6 +101,9 @@ def step_zone_probe(
     state: ZoneProbeState,
     now_ts: float,
     t_air: float | None,
+    *,
+    dt_s: float = 0.0,
+    piggyback_heating_active: bool = True,
 ) -> tuple[ZoneProbeState | None, ZoneProbeAction | None]:
     """Advance probe state by one tick and return (next_state, action) or (None, None) on expiry."""
     if now_ts >= state.expires_ts:
@@ -122,7 +125,16 @@ def step_zone_probe(
     elapsed_s = max(0.0, now_ts - state.phase_started_ts)
 
     if phase == "heat":
-        if t_air >= state.max_temp or elapsed_s >= state.max_heat_hours * 3600.0:
+        if state.piggyback_only and not piggyback_heating_active:
+            if t_air >= state.max_temp:
+                phase = "cool"
+                phase_started_ts = float(now_ts)
+            else:
+                # Pause max_heat_hours timer while waiting for another room to demand heat
+                phase_started_ts = min(
+                    float(now_ts), state.phase_started_ts + max(0.0, float(dt_s))
+                )
+        elif t_air >= state.max_temp or elapsed_s >= state.max_heat_hours * 3600.0:
             phase = "cool"
             phase_started_ts = float(now_ts)
     else:

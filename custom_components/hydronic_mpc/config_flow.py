@@ -5,6 +5,8 @@ import copy
 from functools import partial
 from typing import Any, Awaitable, Callable
 
+import voluptuous as vol
+
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, OptionsFlow
 from homeassistant.core import callback
 from homeassistant.helpers import device_registry as dr
@@ -191,7 +193,17 @@ class HydronicMPCConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             existing_ids = {z["id"] for z in self._zones}
             zid = unique_id(user_input["name"], existing_ids)
-            self._zones.append(zone_payload_from_input(zid, user_input))
+            vol_invalid = getattr(vol, "Invalid", ValueError)
+            try:
+                zone_cfg = zone_payload_from_input(zid, user_input)
+            except (vol_invalid, ValueError):
+                flat = flatten_sections(user_input, ("thermal_hydraulic", "schedule_cooling_pv"))
+                return self.async_show_form(
+                    step_id="add_zone",
+                    data_schema=zone_form_schema(flat, show_add_another=True),
+                    errors={"base": "invalid_history_start"},
+                )
+            self._zones.append(zone_cfg)
             if user_input.get("add_another"):
                 return await self.async_step_add_zone()
 
@@ -481,7 +493,17 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         draft = self._get_draft()
         if user_input is not None:
             zid = unique_id(user_input["name"], {z["id"] for z in draft[CONF_ZONES]})
-            draft[CONF_ZONES].append(zone_payload_from_input(zid, user_input))
+            vol_invalid = getattr(vol, "Invalid", ValueError)
+            try:
+                zone_cfg = zone_payload_from_input(zid, user_input)
+            except (vol_invalid, ValueError):
+                flat = flatten_sections(user_input, ("thermal_hydraulic", "schedule_cooling_pv"))
+                return self.async_show_form(
+                    step_id="zone_add",
+                    data_schema=zone_form_schema(flat),
+                    errors={"base": "invalid_history_start"},
+                )
+            draft[CONF_ZONES].append(zone_cfg)
             return await self.async_step_manage_zones()
         return self.async_show_form(step_id="zone_add", data_schema=zone_form_schema())
 
@@ -501,7 +523,18 @@ class HydronicMPCOptionsFlow(OptionsFlow):
             return await self.async_step_manage_zones()
         cur = draft[CONF_ZONES][idx]
         if user_input is not None:
-            draft[CONF_ZONES][idx] = zone_payload_from_input(cur["id"], user_input, existing=cur)
+            vol_invalid = getattr(vol, "Invalid", ValueError)
+            try:
+                draft[CONF_ZONES][idx] = zone_payload_from_input(
+                    cur["id"], user_input, existing=cur
+                )
+            except (vol_invalid, ValueError):
+                flat = flatten_sections(user_input, ("thermal_hydraulic", "schedule_cooling_pv"))
+                return self.async_show_form(
+                    step_id="zone_edit_form",
+                    data_schema=zone_form_schema({**cur, **flat}),
+                    errors={"base": "invalid_history_start"},
+                )
             return await self.async_step_manage_zones()
         return self.async_show_form(step_id="zone_edit_form", data_schema=zone_form_schema(cur))
 

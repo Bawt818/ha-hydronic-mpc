@@ -4729,6 +4729,55 @@ def test_zone_probe_services_persistence_autocancel_and_diagnostics():
     asyncio.run(_run())
 
 
+def test_config_and_options_flow_catch_invalid_history_start():
+    cf_mod = importlib.import_module("custom_components.hydronic_mpc.config_flow")
+
+    async def _run() -> None:
+        HomeAssistant, ConfigEntry = _install_ha_mocks({})
+        entry = ConfigEntry(
+            "cf_hs_1",
+            {
+                "hub": {"outdoor_temp_entity": "sensor.out", "latitude": 52.2, "longitude": 21.0},
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.t_liv",
+                        "valve_entities": ["switch.v_liv"],
+                        "floor_area_m2": 20.0,
+                        "floor_type": "hardwood",
+                    }
+                ],
+            },
+            options={},
+        )
+        flow = cf_mod.HydronicMPCOptionsFlow()
+        flow.config_entry = entry
+        flow.hass = HomeAssistant({})
+        forms: list[dict[str, Any]] = []
+        flow.async_show_form = lambda **kw: (forms.append(kw) or kw)
+
+        bad_input = {
+            "name": "Gym",
+            "temp_entity": "sensor.t_gym",
+            "valve_entities": ["switch.v_gym"],
+            "floor_area_m2": 18.0,
+            "floor_type": "hardwood",
+            "thermal_hydraulic": {"history_start": "not-a-valid-date"},
+        }
+        res_add = await flow.async_step_zone_add(bad_input)
+        assert res_add["errors"] == {"base": "invalid_history_start"}
+        assert res_add["step_id"] == "zone_add"
+
+        flow._selected_id = "living"
+        res_edit = await flow.async_step_zone_edit_form(bad_input)
+        assert res_edit["errors"] == {"base": "invalid_history_start"}
+        assert res_edit["step_id"] == "zone_edit_form"
+
+    asyncio.run(_run())
+
+
+
 
 
 

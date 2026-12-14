@@ -567,6 +567,33 @@ def test_target_zones_freezes_non_selected_zones_and_fits_touching_couplings():
         assert "Unknown target zone" in str(err)
 
 
+def test_target_zones_fits_hydraulic_weight_when_always_on_weight_is_zero():
+    import copy
+
+    cfg = _make_synthetic_system(aoz=0.0, with_windows=False, with_uncontrolled=False)
+    ds = _simulate_synthetic_dataset(cfg, days=6, noise_std=0.04)
+
+    guess_cfg = copy.deepcopy(cfg)
+    # Perturb bedroom hydraulic_weight significantly while living stays at truth
+    guess_cfg.zones[1].hydraulic_weight = 5.0
+
+    res = fit_thermal_model(
+        guess_cfg,
+        ds,
+        CalibrationOptions(
+            n_iters=100,
+            learning_rate=0.08,
+            fit_hydraulic_weights=True,
+            target_zones=("bedroom",),
+        ),
+    )
+    assert res.success is True
+    assert res.fitted_zones[0].hydraulic_weight == guess_cfg.zones[0].hydraulic_weight
+    assert abs(res.fitted_zones[1].hydraulic_weight - cfg.zones[1].hydraulic_weight) < abs(
+        guess_cfg.zones[1].hydraulic_weight - cfg.zones[1].hydraulic_weight
+    )
+
+
 
 
 
