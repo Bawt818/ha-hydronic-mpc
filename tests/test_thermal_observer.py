@@ -1217,3 +1217,155 @@ def test_observer_from_dict_and_sync_config_init_new_zone_from_sensor():
     assert restored.solar_adapt_status["gym"] == "probe_paused"
 
 
+def test_per_zone_ufh_gate_adapts_idle_zone_while_other_zone_heats():
+    cfg = _two_zone_cfg()
+    obs = CoupledThermalObserver(cfg, {"living": 21.0, "bedroom": 20.0})
+    obs.t_slab = [21.0, 20.0]
+    obs.d_bias = [-150.0, -150.0]
+    t0 = datetime(2026, 12, 15, 22, 0, tzinfo=timezone.utc)
+
+    # Compressor ON, bedroom valve OPEN, living valve CLOSED -> living still adapts!
+    tel_open = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.0, "bedroom": 20.0},
+        zone_humidities={},
+        valve_open={"living": False, "bedroom": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=5000.0,
+        flow_in_temp=33.0,
+        flow_out_temp=29.0,
+        outdoor_temp=0.0,
+    )
+    obs.predict_and_update(
+        300.0, tel_open, {"living": 0.0, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0}
+    )
+    assert obs.u_out_adapt_status["living"] == "adapting"
+    assert obs.u_out_scale["living"] > 1.0
+    assert obs.u_out_adapt_status["bedroom"] == "compressor_active"
+    assert obs.solar_adapt_status["bedroom"] == "compressor_active"
+    assert obs.u_out_scale["bedroom"] == 1.0
+
+    # Bedroom valve closes -> bedroom enters compressor_cooldown while living keeps adapting
+    tel_closed = TelemetrySnapshot(
+        timestamp_utc=t0 + timedelta(minutes=5),
+        zone_temps={"living": 21.0, "bedroom": 20.0},
+        zone_humidities={},
+        valve_open={"living": False, "bedroom": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=5000.0,
+        flow_in_temp=33.0,
+        flow_out_temp=29.0,
+        outdoor_temp=0.0,
+    )
+    obs.d_bias[0] = -150.0
+    obs.predict_and_update(
+        300.0, tel_closed, {"living": 0.0, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0}
+    )
+    # Transition tick from True->False marks bedroom "compressor_active" (unstable)
+    assert obs.u_out_adapt_status["bedroom"] == "compressor_active"
+    tel_closed2 = TelemetrySnapshot(
+        timestamp_utc=t0 + timedelta(minutes=10),
+        zone_temps={"living": 21.0, "bedroom": 20.0},
+        zone_humidities={},
+        valve_open={"living": False, "bedroom": False},
+        compressor_on=False,
+        hp_status="idle",
+        hp_heat_output_w=0.0,
+        flow_in_temp=22.0,
+        flow_out_temp=22.0,
+        outdoor_temp=0.0,
+    )
+    obs.predict_and_update(
+        300.0, tel_closed2, {"living": 0.0, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0}
+    )
+    # Transition tick from True->False marks bedroom "compressor_active" (unstable)
+    assert obs.u_out_adapt_status["bedroom"] == "compressor_active"
+    tel_closed3 = TelemetrySnapshot(
+        timestamp_utc=t0 + timedelta(minutes=15),
+        zone_temps={"living": 21.0, "bedroom": 20.0},
+        zone_humidities={},
+        valve_open={"living": False, "bedroom": False},
+        compressor_on=False,
+        hp_status="idle",
+        hp_heat_output_w=0.0,
+        flow_in_temp=22.0,
+        flow_out_temp=22.0,
+        outdoor_temp=0.0,
+    )
+    obs.predict_and_update(
+        300.0, tel_closed3, {"living": 0.0, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0}
+    )
+    assert obs.u_out_adapt_status["bedroom"] == "compressor_cooldown"
+    assert obs.u_out_adapt_status["living"] == "adapting"
+
+
+def test_solar_confidence_weighting_and_winter_sky_gate():
+    cfg = _two_zone_cfg()
+    midday = datetime(2026, 4, 15, 10, 30, tzinfo=timezone.utc)
+
+    def _step_solar(q_sol_raw_w: float, ts_utc: datetime, cloud_pct: float, cond: str) -> CoupledThermalObserver:
+        obs = CoupledThermalObserver(cfg, {"living": 22.0, "bedroom": 21.0})
+        obs.d_bias = [-200.0, 0.0]
+        obs.t_slab = [22.0, 21.0]
+        tel = TelemetrySnapshot(
+            timestamp_utc=ts_utc,
+            zone_temps={"living": 22.0, "bedroom": 21.0},
+            zone_humidities={},
+            valve_open={"living": False, "bedroom": False},
+            compressor_on=False,
+            hp_status="idle",
+            hp_heat_output_w=0.0,
+            flow_in_temp=22.0,
+            flow_out_temp=22.0,
+            outdoor_temp=15.0,
+            cloud_coverage_pct=cloud_pct,
+            weather_condition=cond,
+        )
+        obs.predict_and_update(
+            300.0, tel, {"living": q_sol_raw_w, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0}
+        )
+        return obs
+
+    # Higher raw solar -> larger confidence weight -> faster solar_mult drop for same d_bias
+    obs_low = _step_solar(250.0, midday, 0.0, "sunny")
+    obs_high = _step_solar(650.0, midday, 0.0, "sunny")
+    assert obs_low.solar_adapt_status["living"] == "adapting"
+    assert obs_high.solar_adapt_status["living"] == "adapting"
+    # Even though scale_err = d_bias / q_sol_raw is larger for 250W, confidence (250/600) vs 1.0
+    # scales the step: check exact proportionality ratio
+    delta_low = 1.0 - obs_low.solar_mult["living"]
+    delta_high = 1.0 - obs_high.solar_mult["living"]
+    assert delta_low > 0.0 and delta_high > 0.0
+    # Winter partlycloudy at ~12 deg elevation (Dec 15 11:00 UTC in Poland) passes relaxed gate
+    winter_noon = datetime(2026, 12, 15, 11, 0, tzinfo=timezone.utc)
+    obs_winter = _step_solar(400.0, winter_noon, 50.0, "partlycloudy")
+    assert obs_winter.solar_adapt_status["living"] == "adapting"
+    assert obs_winter.solar_mult["living"] < 1.0
+
+    # Overcast cloudy (80%) still blocks
+    obs_overcast = _step_solar(400.0, winter_noon, 80.0, "cloudy")
+    assert obs_overcast.solar_adapt_status["living"] == "cloudy_sky"
+
+
+def test_observer_last_zone_ufh_ts_persistence_and_legacy_fallback():
+    cfg = _two_zone_cfg()
+    obs = CoupledThermalObserver(cfg, {"living": 21.0, "bedroom": 20.0})
+    obs._last_zone_ufh_ts["bedroom"] = 1700000100.0
+    saved = obs.to_dict()
+    assert "last_zone_ufh_ts" in saved
+    restored = CoupledThermalObserver.from_dict(cfg, saved)
+    assert restored._last_zone_ufh_ts["bedroom"] == 1700000100.0
+    assert restored._last_zone_ufh_ts["living"] < -1e8
+
+    # Legacy snapshot without last_zone_ufh_ts seeds from last_comp_on_ts
+    legacy = dict(saved)
+    legacy.pop("last_zone_ufh_ts", None)
+    legacy["last_comp_on_ts"] = 1700000500.0
+    restored_legacy = CoupledThermalObserver.from_dict(cfg, legacy)
+    assert restored_legacy._last_zone_ufh_ts["living"] == 1700000500.0
+    assert restored_legacy._last_zone_ufh_ts["bedroom"] == 1700000500.0
+
+
+

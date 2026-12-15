@@ -32,17 +32,19 @@ SOLAR_MULT_MAX = 1.45
 
 ADAPT_COMP_COOLDOWN_S = 2700.0
 ADAPT_Q_INT_COOLDOWN_S = 2700.0
-ADAPT_U_OUT_TAU_NIGHT_S = 360000.0
-ADAPT_U_OUT_TAU_DAY_S = 720000.0
+ADAPT_U_OUT_TAU_NIGHT_S = 144000.0
+ADAPT_U_OUT_TAU_DAY_S = 288000.0
 ADAPT_U_OUT_DEADBAND_W = 20.0
-ADAPT_SOLAR_TAU_S = 144000.0
+ADAPT_SOLAR_TAU_S = 72000.0
+ADAPT_SOLAR_REF_W = 600.0
 ADAPT_SOLAR_MIN_RAW_W = 200.0
-ADAPT_SOLAR_MIN_ELEVATION_DEG = 10.0
-ADAPT_SOLAR_MIN_TRANS = 0.65
-ADAPT_SOLAR_MAX_CLOUD_PCT = 45.0
+ADAPT_SOLAR_MIN_ELEVATION_DEG = 7.0
+ADAPT_SOLAR_MIN_TRANS = 0.55
+ADAPT_SOLAR_MAX_CLOUD_PCT = 60.0
 ADAPT_SOLAR_DEADBAND_W = 25.0
 ADAPT_SOLAR_MAX_SHUTTER_ATTEN = 0.35
 ADAPT_DBIAS_BASE_TAU_S = 21600.0
+ADAPT_ZONE_UFH_ACTIVE_W = 50.0
 
 HORIZON_TARGETS: dict[str, float] = {
     "30m": 1800.0,
@@ -87,6 +89,8 @@ class CoupledThermalObserver:
         self._ol_history: deque[dict[str, Any]] = deque(maxlen=1000)
         self._last_comp_on: bool = False
         self._last_comp_on_ts: float = -1e9
+        self._last_zone_ufh_on: dict[str, bool] = {z.id: False for z in config.zones}
+        self._last_zone_ufh_ts: dict[str, float] = {z.id: -1e9 for z in config.zones}
         self._last_seen_temp_ts: dict[str, float] = {}
         self._last_q_int: dict[str, float] = {}
         self._last_q_int_burst_ts: dict[str, float] = {}
@@ -417,15 +421,26 @@ class CoupledThermalObserver:
             self._last_q_int[z.id] = q_int_list[i]
 
         source_active = telemetry.compressor_on or is_heating or defrost_now
-        comp_stable = source_active == self._last_comp_on
         self._last_comp_on = source_active
         if source_active:
             self._last_comp_on_ts = now_ts
 
-        if source_active or not comp_stable:
+        zone_ufh_active_map: dict[str, bool] = {}
+        zone_ufh_stable_map: dict[str, bool] = {}
+        for i, z in enumerate(self.config.zones):
+            z_active = bool(
+                defrost_now
+                or (source_active and (valves[i] or q_ufh[i] > ADAPT_ZONE_UFH_ACTIVE_W))
+            )
+            z_stable = z_active == self._last_zone_ufh_on.get(z.id, False)
+            self._last_zone_ufh_on[z.id] = z_active
+            if z_active:
+                self._last_zone_ufh_ts[z.id] = now_ts
+            zone_ufh_active_map[z.id] = z_active
+            zone_ufh_stable_map[z.id] = z_stable
+
+        if defrost_now:
             global_reason: str | None = "compressor_active"
-        elif (now_ts - self._last_comp_on_ts) < ADAPT_COMP_COOLDOWN_S:
-            global_reason = "compressor_cooldown"
         elif dt_s < 60.0:
             global_reason = "short_step"
         else:
@@ -443,6 +458,14 @@ class CoupledThermalObserver:
             alpha_base = 1.0 - math.exp(-step_s / ADAPT_DBIAS_BASE_TAU_S)
 
             for i, z in enumerate(self.config.zones):
+                if zone_ufh_active_map[z.id] or not zone_ufh_stable_map[z.id]:
+                    self.u_out_adapt_status[z.id] = "compressor_active"
+                    self.solar_adapt_status[z.id] = "compressor_active"
+                    continue
+                if (now_ts - self._last_zone_ufh_ts.get(z.id, -1e9)) < ADAPT_COMP_COOLDOWN_S:
+                    self.u_out_adapt_status[z.id] = "compressor_cooldown"
+                    self.solar_adapt_status[z.id] = "compressor_cooldown"
+                    continue
                 if pause_adaptation_zones and z.id in pause_adaptation_zones:
                     self.u_out_adapt_status[z.id] = "probe_paused"
                     self.solar_adapt_status[z.id] = "probe_paused"
@@ -539,7 +562,8 @@ class CoupledThermalObserver:
                             ADAPT_SOLAR_DEADBAND_W, d_bias_solar
                         )
                         scale_err_s = eff_db_s / q_sol_raw
-                        step_frac_s = step_s / ADAPT_SOLAR_TAU_S
+                        solar_conf = min(1.0, q_sol_raw / ADAPT_SOLAR_REF_W)
+                        step_frac_s = (step_s / ADAPT_SOLAR_TAU_S) * solar_conf
                         new_s = max(
                             SOLAR_MULT_MIN,
                             min(SOLAR_MULT_MAX, cur_s + step_frac_s * scale_err_s),
@@ -865,6 +889,9 @@ class CoupledThermalObserver:
             "last_comp_on_ts": (
                 self._last_comp_on_ts if self._last_comp_on_ts > -1e8 else None
             ),
+            "last_zone_ufh_ts": {
+                zid: ts for zid, ts in self._last_zone_ufh_ts.items() if ts > -1e8
+            },
             "rolling_mae_c": self.rolling_mae_c,
             "horizon_mae_c": dict(self.horizon_mae_c),
             "zone_horizon_mae_c": {k: dict(v) for k, v in self.zone_horizon_mae_c.items()},
@@ -914,6 +941,15 @@ class CoupledThermalObserver:
             comp_ts = float(raw_comp_ts)
             if math.isfinite(comp_ts):
                 obs._last_comp_on_ts = comp_ts
+        raw_zone_ufh_ts = data.get("last_zone_ufh_ts")
+        if isinstance(raw_zone_ufh_ts, dict):
+            for zid, val in raw_zone_ufh_ts.items():
+                z_ts = float(val)
+                if math.isfinite(z_ts):
+                    obs._last_zone_ufh_ts[str(zid)] = z_ts
+        elif obs._last_comp_on_ts > -1e8:
+            for z in config.zones:
+                obs._last_zone_ufh_ts[z.id] = obs._last_comp_on_ts
         obs.rolling_mae_c = float(data.get("rolling_mae_c", 0.0))
         saved_hmae = data.get("horizon_mae_c", {})
         if isinstance(saved_hmae, dict):
