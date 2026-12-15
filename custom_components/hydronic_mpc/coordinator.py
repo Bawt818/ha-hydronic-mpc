@@ -39,6 +39,7 @@ from .const import (
     CONF_LEGACY_LUXTRONIK_CORRECTION_ENTITY,
     CONF_MIN_HP_POWER_W,
     CONF_OUTDOOR_TEMP_ENTITY,
+    CONF_PRICE_ENTITY,
     CONF_PV_FORECAST_ENTITIES,
     CONF_PV_POWER_ENTITY,
     CONF_SCHEDULE_ENTITY,
@@ -81,6 +82,7 @@ from .engine.models import (
 from .engine.mpc.horizon import DHW_STATUSES as _DHW_STATUSES
 from .engine.observer import CoupledThermalObserver
 from .engine.optimizer import HydronicMPCOptimizer
+from .engine.pricing import PricePoint, parse_price_attributes
 from .engine.probe import (
     ZoneProbeAction,
     ZoneProbeState,
@@ -909,6 +911,38 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         ]
         pv_forecast_next_hour_w = sum(pv_fc_vals) if pv_fc_vals else None
 
+        price_current: float | None = None
+        price_forecast: list[PricePoint] = []
+        price_binary_is_cheap: bool | None = None
+        price_source = "disabled"
+        price_ent = self._hub_val(CONF_PRICE_ENTITY)
+        if price_ent:
+            price_state = hass.states.get(price_ent)
+            if price_ent.startswith("binary_sensor."):
+                if price_state is None or str(price_state.state).lower() in (
+                    "unavailable",
+                    "unknown",
+                    "none",
+                    "",
+                ):
+                    price_source = "unavailable"
+                else:
+                    is_on = str(price_state.state).lower() == "on"
+                    mode = self.system_config.tuning.price_binary_mode
+                    price_binary_is_cheap = is_on if mode == "off_peak_is_on" else (not is_on)
+                    price_source = "binary"
+            else:
+                if price_state is None:
+                    price_source = "unavailable"
+                else:
+                    local_tz = datetime.now().astimezone().tzinfo
+                    price_current, price_forecast, price_source = parse_price_attributes(
+                        price_state.state,
+                        price_state.attributes,
+                        now_utc,
+                        local_tz=local_tz,
+                    )
+
         telemetry = TelemetrySnapshot(
             timestamp_utc=now_utc,
             zone_temps=zone_temps,
@@ -943,6 +977,10 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             hp_flow_rate_l_min=hp_flow_rate_l_min,
             hp_modulation_pct=hp_modulation_pct,
             has_defrost_entity=bool(defrost_ent),
+            price_current=price_current,
+            price_forecast=price_forecast,
+            price_binary_is_cheap=price_binary_is_cheap,
+            price_source=price_source,
         )
         return telemetry
 

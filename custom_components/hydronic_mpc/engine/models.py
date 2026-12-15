@@ -10,6 +10,7 @@ from .heat_source import (
     get_heat_source_profile,
     normalize_heat_source_type,
 )
+from .pricing import PricePoint
 
 
 @dataclass
@@ -323,6 +324,9 @@ class TuningConfig:
     post_dhw_delay_minutes: int = 10
     post_dhw_window_end_minutes: int = 40
     post_dhw_bonus: float = 0.06
+    price_weight: float = 0.08
+    price_precharge_max_c: float = 0.4
+    price_binary_mode: str = "off_peak_is_on"  # "off_peak_is_on" | "peak_is_on"
 
     def __post_init__(self) -> None:
         if (
@@ -419,6 +423,12 @@ class TuningConfig:
             float(kwargs["cycle_hard_trim_offset_k"]),
             float(kwargs["cycle_soft_trim_offset_k"]),
         )
+        kwargs["price_weight"] = max(0.0, min(0.5, float(kwargs["price_weight"])))
+        kwargs["price_precharge_max_c"] = max(
+            0.0, min(1.5, float(kwargs["price_precharge_max_c"]))
+        )
+        if kwargs["price_binary_mode"] not in ("off_peak_is_on", "peak_is_on"):
+            kwargs["price_binary_mode"] = "off_peak_is_on"
         return cls(**kwargs)
 
 
@@ -505,6 +515,10 @@ class TelemetrySnapshot:
     hp_flow_rate_l_min: float | None = None
     hp_modulation_pct: float | None = None
     has_defrost_entity: bool = False
+    price_current: float | None = None
+    price_forecast: list[PricePoint] = field(default_factory=list)
+    price_binary_is_cheap: bool | None = None
+    price_source: str = "disabled"
 
 
 @dataclass
@@ -567,3 +581,9 @@ class ControlDecision:
     min_safe_flow_active: bool = False
     open_controlled_weight: float = 0.0
     open_uncontrolled_weight: float = 0.0
+    price_tier: str = "disabled"
+    price_factor_now: float = 1.0
+    price_current: float | None = None
+    price_horizon_mean: float | None = None
+    price_source: str = "disabled"
+    price_forecast_slots: int = 0

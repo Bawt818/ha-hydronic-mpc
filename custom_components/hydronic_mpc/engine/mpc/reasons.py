@@ -68,9 +68,13 @@ def classify_zone_reasons(
                 and (ctx.force_safe_always or rem_heat_w > 1e-6)
                 and (rem_heat_w + 1e-6) < ctx.eff_ctrl_safe_w
             )
+            price_pre_0 = bool(bounds.price_precharge_h and bounds.price_precharge_h[0])
             mid_close_ceil_i = (
                 bounds.high_h[0][i]
-                if (ctx.schedule_enabled and bounds.pv_cov_h[0] > 0.25 and z.pv_precharge_max_c > 0.0)
+                if (
+                    (ctx.schedule_enabled and bounds.pv_cov_h[0] > 0.25 and z.pv_precharge_max_c > 0.0)
+                    or price_pre_0
+                )
                 else min(bounds.high_h[0][i], bounds.comfort_h[0][i])
             )
             mid_close_peak_ceil_i = bounds.high_h[0][i] + (0.08 if in_ramp_i else 0.0)
@@ -83,6 +87,12 @@ def classify_zone_reasons(
                 and max(ctx.cur_ops[i], coast_peak_i) <= bounds.high_h[0][i]
             ):
                 zone_reasons[z.id] = "pv_precharge"
+            elif (
+                price_pre_0
+                and ctx.cur_ops[i] >= bounds.low_h[0][i]
+                and max(ctx.cur_ops[i], coast_peak_i) <= bounds.high_h[0][i]
+            ):
+                zone_reasons[z.id] = "price_precharge"
             elif (
                 in_ramp_i
                 and bounds.has_setback_i[i]
@@ -208,6 +218,13 @@ def classify_zone_reasons(
                 and ctx.cur_ops[i] < bounds.comfort_h[0][i] - tuning.deadband_c
             ):
                 zone_reasons[z.id] = "day_deferral"
+            elif (
+                ctx.has_price_variation
+                and ctx.price_tier == "expensive"
+                and ctx.cur_ops[i] >= bounds.low_h[0][i]
+                and ctx.cur_ops[i] < bounds.comfort_h[0][i]
+            ):
+                zone_reasons[z.id] = "peak_price_coast"
             else:
                 zone_reasons[z.id] = "at_target"
 

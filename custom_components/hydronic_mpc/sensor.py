@@ -339,6 +339,25 @@ def _hub_schedule_pv_attrs(
     }
 
 
+def _hub_dynamic_pricing_attrs(
+    coordinator: HydronicMPCCoordinator, data: CoordinatorData
+) -> dict[str, Any]:
+    tuning = coordinator.system_config.tuning
+    d = data.decision
+    return {
+        "price_source": d.price_source,
+        "price_current": round(d.price_current, 4) if d.price_current is not None else None,
+        "price_horizon_mean": (
+            round(d.price_horizon_mean, 4) if d.price_horizon_mean is not None else None
+        ),
+        "price_factor_now": d.price_factor_now,
+        "price_forecast_slots": d.price_forecast_slots,
+        "price_weight": tuning.price_weight,
+        "price_precharge_max_c": tuning.price_precharge_max_c,
+        "price_binary_mode": tuning.price_binary_mode,
+    }
+
+
 def _hub_effective_duty_attrs(
     _coordinator: HydronicMPCCoordinator, data: CoordinatorData
 ) -> dict[str, Any]:
@@ -484,6 +503,14 @@ HUB_SENSOR_SPECS: dict[str, _HubSensorSpec] = {
             state_class=None,
             entity_category=EntityCategory.DIAGNOSTIC,
             attrs_fn=_hub_schedule_pv_attrs,
+        ),
+        _HubSensorSpec(
+            key="dynamic_pricing_status",
+            name="Dynamic Pricing Status",
+            value_fn=lambda _c, d: d.decision.price_tier,
+            state_class=None,
+            entity_category=EntityCategory.DIAGNOSTIC,
+            attrs_fn=_hub_dynamic_pricing_attrs,
         ),
         _HubSensorSpec(
             key="effective_heating_duty",

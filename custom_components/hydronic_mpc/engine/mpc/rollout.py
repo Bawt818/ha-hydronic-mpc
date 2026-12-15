@@ -54,7 +54,21 @@ def compute_future_valves(
     )
 
     if not ctx.schedule_enabled:
-        u_k = [cand[i] and (ops[i] < high_k[i]) for i in range(n)]
+        if ctx.has_price_variation:
+            price_pre = k < len(bounds.price_precharge_h) and bounds.price_precharge_h[k]
+            low_k = bounds.low_h[k]
+            comfort_k = bounds.comfort_h[k]
+            u_k = [
+                ctx.eligible[i]
+                and (
+                    (ops[i] < low_k[i])
+                    or (price_pre and ops[i] < high_k[i])
+                    or (cand[i] and ops[i] < comfort_k[i])
+                )
+                for i in range(n)
+            ]
+        else:
+            u_k = [cand[i] and (ops[i] < high_k[i]) for i in range(n)]
     else:
         u_k = [False] * n
         low_k = bounds.low_h[k]
@@ -62,6 +76,9 @@ def compute_future_valves(
         eligible = ctx.eligible
         pv_high = bounds.pv_cov_h[k] > 0.25
         pv_pos = ctx.pv_precharge_pos
+        price_pre = (
+            k < len(bounds.price_precharge_h) and bounds.price_precharge_h[k]
+        )
         if ctx.use_zone_sched:
             assert ctx.zone_schedule_h is not None
             sched_k = ctx.zone_schedule_h[k]
@@ -80,7 +97,7 @@ def compute_future_valves(
                         u_k[i] = (t_op_cur < low_k[i]) or (cand[i] and t_op_cur < high_k[i])
                     else:
                         u_k[i] = t_op_cur < comfort_k[i]
-                elif pv_high and pv_pos[i]:
+                elif (pv_high and pv_pos[i]) or price_pre:
                     u_k[i] = (t_op_cur < low_k[i]) or (cand[i] and t_op_cur < high_k[i])
                 else:
                     u_k[i] = t_op_cur < comfort_k[i]
@@ -100,12 +117,15 @@ def compute_future_valves(
                     u_k[i] = (
                         (t_op_cur < low_k[i])
                         or (in_sync_ramp and t_op_cur < targets[i])
-                        or (cand[i] and pv_high and pv_pos[i] and t_op_cur < high_k[i])
+                        or (cand[i] and ((pv_high and pv_pos[i]) or price_pre) and t_op_cur < high_k[i])
                     )
             else:  # "evening"
                 for i in range(n):
                     if eligible[i]:
-                        u_k[i] = ops[i] < comfort_k[i]
+                        u_k[i] = (
+                            (ops[i] < comfort_k[i])
+                            or (cand[i] and price_pre and ops[i] < high_k[i])
+                        )
 
     eff_safe = ctx.eff_ctrl_safe_w
     if eff_safe > 1e-6:
@@ -245,8 +265,13 @@ def _score_candidate_terminal(
     if overheats_6h is None:
         overheats_6h = [peaks[i] > bounds.high_h[0][i] for i in range(n)]
 
-    # Cold & cloudy keep-open bonus for non-overheating zones
-    if ctx.is_cold_cloudy:
+    # Cold & cloudy keep-open bonus for non-overheating zones (suppressed during peak price)
+    price_peak_now = (
+        ctx.has_price_variation
+        and bool(ctx.price_factor_h)
+        and ctx.price_factor_h[0] >= 1.15
+    )
+    if ctx.is_cold_cloudy and not price_peak_now:
         non_overheat_open_w = sum(
             z.hydraulic_weight
             for i, (z, u) in enumerate(zip(config.zones, cand))
@@ -472,9 +497,13 @@ def _score_candidate_terminal(
                 allow_night_close = in_setback_hold and (
                     ctx.cur_ops[i] >= night_upper - 0.10 or peaks[i] >= night_upper
                 )
+                price_pre_0 = bool(bounds.price_precharge_h and bounds.price_precharge_h[0])
                 mid_close_ceil = (
                     bounds.high_h[0][i]
-                    if (ctx.schedule_enabled and bounds.pv_cov_h[0] > 0.25 and z.pv_precharge_max_c > 0.0)
+                    if (
+                        (ctx.schedule_enabled and bounds.pv_cov_h[0] > 0.25 and z.pv_precharge_max_c > 0.0)
+                        or price_pre_0
+                    )
                     else min(bounds.high_h[0][i], bounds.comfort_h[0][i])
                 )
                 mid_close_peak_ceil = bounds.high_h[0][i] + (
@@ -559,6 +588,8 @@ def evaluate_candidates(
         if has_cop_var
         else None
     )
+    has_price_var = ctx.has_price_variation and tuning.price_weight > 0.0
+    price_factor_h = ctx.price_factor_h if len(ctx.price_factor_h) == n_steps else [1.0] * n_steps
     init_ta = ctx.observer.t_air
     init_ts = ctx.observer.t_slab
     init_db = ctx.observer.d_bias
@@ -643,19 +674,18 @@ def evaluate_candidates(
                     diff = low_k[i] - t_op
                     cost += disc * zone_w_frac[i] * under_w * (diff * diff)
 
-            if (schedule_enabled and has_pv_in_horizon) or has_cop_var:
+            if (schedule_enabled and has_pv_in_horizon) or has_cop_var or has_price_var:
                 q_ctrl_k = 0.0
                 for i in range(n):
                     if is_heat[i] and prev_ops[i] >= low_k[i]:
                         q_ctrl_k += q_ufh[i]
                 p_frac_k = q_ctrl_k * inv_nom_hp
-                pv_factor_k = (
-                    (1.0 - 0.20 * pv_cov_h[k])
-                    if (schedule_enabled and has_pv_in_horizon)
-                    else 1.0
-                )
+                pv_c = pv_cov_h[k] if (schedule_enabled and has_pv_in_horizon) else 0.0
+                pf_k = price_factor_h[k] if has_price_var else 1.0
+                eff_price_k = (1.0 - pv_c) * pf_k + pv_c * 0.80
                 cop_factor_k = cop_factor_h[k] if cop_factor_h is not None else 1.0
-                cost += 0.04 * (cop_factor_k * pv_factor_k) * p_frac_k
+                energy_w = tuning.price_weight if has_price_var else 0.04
+                cost += energy_w * (cop_factor_k * eff_price_k) * p_frac_k
             if schedule_enabled:
                 if use_zone_sched:
                     open_setback_w_k = 0.0

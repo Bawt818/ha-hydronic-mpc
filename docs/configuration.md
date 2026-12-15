@@ -169,7 +169,7 @@ Defines thermal conductance edges $G_{ij}$ (W/K) between adjacent rooms that exc
 
 ---
 
-## 6. Schedule & PV Self-Consumption *(Optional)*
+## 6. Schedule, PV & Dynamic Pricing *(Optional)*
 
 | Field | Key | Default | Description |
 | :--- | :--- | :---: | :--- |
@@ -183,6 +183,10 @@ Defines thermal conductance edges $G_{ij}$ (W/K) between adjacent rooms that exc
 | **Heat Pump Electrical Draw (W)** | `pv_hp_elec_power_w` | `2000.0` | Typical electrical draw of the heat pump during heating (W). |
 | **Expected House Baseload (W)** | `pv_baseload_w` | `400.0` | Typical non-HP household baseload (W). |
 | **Daytime PV Pre-Charge Bonus Weight** | `pv_self_consumption_bonus` | `0.22` | MPC incentive weight to open eligible valves during PV surplus. |
+| **Electricity Price / Tariff Sensor** | `price_entity` | *(none)* | Optional forecast `sensor.*` (Nordpool, ENTSO-E, Tibber, EPEX Spot, Amber, Octopus, etc.) or peak/off-peak `binary_sensor.*`. |
+| **Electricity Price Cost Weight** | `price_weight` | `0.08` | Strength of price-aware energy weighting in the MPC objective (`0.0–0.5`; `0.0` disables). |
+| **Cheap-Window Pre-Charge Cap (°C)** | `price_precharge_max_c` | `0.4` | Maximum extra operative temperature headroom (`0.0–1.5 °C`) allowed to pre-heat slabs during cheap hours ahead of a peak. |
+| **Binary Tariff Polarity** | `price_binary_mode` | `off_peak_is_on` | Polarity when `price_entity` is a `binary_sensor`: `off_peak_is_on` (`on` = cheap) or `peak_is_on` (`on` = expensive). |
 
 See [Scheduling & PV Pre-Charging](scheduling-and-pv.md) for full behavioral details.
 

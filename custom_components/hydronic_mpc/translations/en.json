@@ -22,6 +22,12 @@
         "flow": "Supply / Flow Water Temperature"
       }
     },
+    "price_binary_mode": {
+      "options": {
+        "off_peak_is_on": "On = Off-Peak / Cheap (Off = Peak)",
+        "peak_is_on": "On = Peak / Expensive (Off = Off-Peak)"
+      }
+    },
     "floor_type": {
       "options": {
         "tile": "Tile / Stone",
@@ -316,7 +322,7 @@
           "manage_gains": "Manage Internal Heat Gains",
           "manage_couplings": "Manage Inter-Room Couplings",
           "hub_settings": "Hub & Heat Source Entities",
-          "schedule_pv": "Schedule & PV Self-Consumption",
+          "schedule_pv": "Schedule, PV & Dynamic Pricing",
           "tuning": "Optimizer & Safety Tuning",
           "calibrate_model": "Auto-Calibrate Model from History",
           "finish": "Save & Finish"
@@ -859,7 +865,7 @@
         }
       },
       "schedule_pv": {
-        "title": "Schedule & PV Self-Consumption",
+        "title": "Schedule, PV & Dynamic Pricing",
         "description": "Enabled HACS Scheduler Card schedules targeting zone thermostats are discovered automatically. Optionally select a default HA Schedule helper here (unscheduled zones hold Comfort 24/7).",
         "data": {
           "schedule_entity": "Default House Schedule Helper (Optional)",
@@ -881,6 +887,22 @@
               "pv_hp_elec_power_w": "Heat Pump Electrical Draw (W)",
               "pv_baseload_w": "Expected House Baseload (W)",
               "pv_self_consumption_bonus": "Daytime PV Pre-Charge Bonus Weight"
+            }
+          },
+          "dynamic_pricing": {
+            "name": "Dynamic Electricity Pricing",
+            "description": "Optional hourly/sub-hourly price forecast sensor (Nordpool, ENTSO-E, Tibber, EPEX Spot, Amber, Octopus) or peak/off-peak binary sensor.",
+            "data": {
+              "price_entity": "Electricity Price / Tariff Sensor (Optional)",
+              "price_weight": "Electricity Price Cost Weight",
+              "price_precharge_max_c": "Cheap-Window Pre-Charge Cap (°C)",
+              "price_binary_mode": "Binary Tariff Polarity"
+            },
+            "data_description": {
+              "price_entity": "Select a sensor with hourly/quarter-hourly price forecast attributes (e.g., raw_today/raw_tomorrow, today/tomorrow, prices) or a binary_sensor for peak/off-peak tariffs.",
+              "price_weight": "Strength of price-aware shifting in the MPC objective (0.0 disables price optimization; 0.08 default).",
+              "price_precharge_max_c": "Maximum extra operative temperature headroom (°C) allowed to pre-heat thermal mass during cheap hours ahead of an expensive peak.",
+              "price_binary_mode": "Only used when the selected entity is a binary_sensor."
             }
           }
         }

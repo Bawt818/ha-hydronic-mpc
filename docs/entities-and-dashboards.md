@@ -30,6 +30,7 @@ Hydronic Coupled MPC creates **one central Hub device** and **one Device per con
 | `sensor` | **Heat Pump Curve Writes Last 24h** | count | Number of curve offset writes performed in the rolling 24-hour budget window. |
 | `sensor` | **Weather Forecast Status** | string | `weather_entity`, `forecast_type`, `forecast_steps`, `forecast_cached`, `forecast_age_min`, `current_condition`, `current_cloud_pct`, `cloud_source`, `current_ghi_wm2`, `outdoor_temp_c`, `outdoor_temp_valid`, `last_error`. |
 | `sensor` | **Schedule & PV Status** | string | Current `schedule_phase` (`comfort`, `eco`, `ramp`, `pv_precharge`, `mixed`, `disabled`, etc.), `zone_schedule_sources`, `zone_next_schedule_change`, `pv_power_w`, `grid_export_w`, `pv_surplus_w`, `pv_forecast_peak_w`. |
+| `sensor` | **Dynamic Pricing Status** | string | Current `price_tier` (`cheap`, `normal`, `expensive`, `flat`, `disabled`, `unavailable`), `price_source`, `price_current`, `price_horizon_mean`, `price_factor_now`, `price_forecast_slots`, `price_weight`, `price_precharge_max_c`, `price_binary_mode`. |
 | `sensor` | **Effective Heating Duty** | `%` | Learned effective sustained heating delivery fraction at current outdoor temperature (shrunk toward `HeatSourceProfile` priors until demand-window hours accumulate). Attributes: `observation_tier`, `total_demand_hours`, `dt_ref_k`, `source_type`, `bins` (per-bin `duty_pct` and `hours`). |
 
 ---
@@ -75,6 +76,7 @@ Hydronic Coupled MPC creates **one central Hub device** and **one Device per con
 | :--- | :---: | :--- |
 | `heating_demand` | Open | Room operative temperature is below its effective lower comfort band and needs heat. |
 | `pv_precharge` | Open | Daytime PV surplus is available and this zone has headroom below its `pv_precharge_max_c` cap. |
+| `price_precharge` | Open | Electricity is currently cheap ahead of a price spike and this zone is pre-charging within `price_precharge_max_c`. |
 | `ramp_co_open` | Open | Synchronized pre-heat ramp-up ahead of an upcoming Eco → Comfort transition. |
 | `flow_buddy` | Open | Opened alongside another demanding room to satisfy soft `min_active_flow_weight` without overheating. |
 | `min_safe_flow_hold` | Open | Held open purely as a lowest-cost hydraulic fallback to satisfy the hard `min_safe_flow_weight` floor when `always_on_weight` alone is insufficient (does not turn Hub `Thermal Demand` on). |
@@ -87,6 +89,7 @@ Hydronic Coupled MPC creates **one central Hub device** and **one Device per con
 | `overheat_guard` | Closed | Predicted 6-hour coasting peak (e.g., incoming sun or warm slab) exceeds the upper comfort bound; closed proactively to prevent overheating. |
 | `night_coast_down` | Closed | Coasting smoothly into or holding an Eco/night setback period while operative temperature is above the effective Eco floor. |
 | `day_deferral` | Closed | Legacy 3-phase daytime schedule holding at or above the Eco floor until PV surplus or the synchronized afternoon ramp-up. |
+| `peak_price_coast` | Closed | Electricity is currently expensive and the room is coasting within its comfort band above the lower bound. |
 | `coast_to_target` | Closed | Slightly below target now, but existing slab inertia / solar gain will coast the room back to target without opening the valve. |
 | `deferred` | Closed | Slightly below target, but the 8-hour optimizer found closing now has lower total cost (e.g., switching/hydraulic penalty outweighs minor deficit). |
 | `min_flow_blocked` | Closed | Room wants heat, but its `hydraulic_weight` alone is below `min_active_flow_weight` and no other room can safely pair with it right now. |

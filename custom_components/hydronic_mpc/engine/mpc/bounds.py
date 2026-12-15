@@ -15,6 +15,7 @@ from ..heat_source import (
 )
 from ..models import SystemConfig, TelemetrySnapshot
 from ..observer import CoupledThermalObserver
+from ..pricing import build_price_horizon
 from ..schedule import ZoneScheduleStep
 from ..thermal import (
     CompiledPassThroughZone,
@@ -106,6 +107,13 @@ class HeatingContext:
     is_modulating: bool = False
     min_hp_power_w: float = 0.0
     q_int_rad_h: list[list[float]] | None = None
+    price_factor_h: list[float] = field(default_factory=list)
+    has_price_variation: bool = False
+    price_source: str = "disabled"
+    price_tier: str = "disabled"
+    price_current: float | None = None
+    price_horizon_mean: float | None = None
+    price_forecast_slots: int = 0
 
     def zone_t_op(
         self, i: int, ta_i: float, ts_i: float, t_win: float, t_wall: float
@@ -134,6 +142,7 @@ class ComfortBounds:
     is_mode_eco_h: list[list[bool]]
     has_pv_in_horizon: bool
     eco_co_open_i: list[bool] = field(default_factory=list)
+    price_precharge_h: list[bool] = field(default_factory=list)
 
 
 def build_heating_context(
@@ -377,6 +386,14 @@ def build_heating_context(
         profile,
         cycle_trim_active_or_offset=cycle_trim_or_offset,
     )
+    price_horizon = build_price_horizon(
+        telemetry=telemetry,
+        now_utc=telemetry.timestamp_utc,
+        n_steps=n_steps,
+        step_minutes=tuning.step_minutes,
+        commit_steps=commit_steps,
+        price_weight=tuning.price_weight,
+    )
 
     return HeatingContext(
         config=config,
@@ -451,6 +468,13 @@ def build_heating_context(
         is_modulating=is_modulating,
         min_hp_power_w=min_hp_power_w,
         q_int_rad_h=q_int_rad_h,
+        price_factor_h=price_horizon.factors,
+        has_price_variation=price_horizon.has_variation,
+        price_source=price_horizon.source,
+        price_tier=price_horizon.current_tier,
+        price_current=price_horizon.ref_price if price_horizon.source == "current_only" else telemetry.price_current,
+        price_horizon_mean=price_horizon.ref_price,
+        price_forecast_slots=price_horizon.slot_count,
     )
 
 
@@ -839,6 +863,45 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
                     if cop_bump > 0.0:
                         high_h[k][i] = max(high_h[k][i], comfort_h[k][i] + cop_bump)
 
+    price_precharge_h = [False] * n_steps
+    if (
+        ctx.has_price_variation
+        and tuning.price_weight > 0.0
+        and tuning.price_precharge_max_c > 0.0
+        and len(ctx.price_factor_h) == n_steps
+    ):
+        for k in range(n_steps):
+            pf_k = ctx.price_factor_h[k]
+            if ctx.price_source == "binary":
+                price_precharge_h[k] = pf_k <= 0.85
+            elif pf_k <= 0.85:
+                has_future_spike = any(
+                    ctx.price_factor_h[j] >= pf_k + 0.15 for j in range(k + 1, n_steps)
+                )
+                price_precharge_h[k] = pf_k <= 0.05 or has_future_spike
+
+        price_peak_high = [0.0] * n
+        for k in range(n_steps):
+            cheapness_k = (
+                clamp((1.0 - ctx.price_factor_h[k]) / 0.5, 0.0, 1.0)
+                if price_precharge_h[k]
+                else 0.0
+            )
+            for i in range(n):
+                if not ctx.eligible[i]:
+                    continue
+                if ctx.schedule_enabled and (is_eco_hold_h[k][i] or is_down_1h_h[k][i]):
+                    continue
+                if price_precharge_h[k]:
+                    bump = min(tuning.price_precharge_max_c * cheapness_k, tuning.hard_overheat_c)
+                    cand_hi = comfort_h[k][i] + bump
+                    if cand_hi > high_h[k][i]:
+                        high_h[k][i] = cand_hi
+                    if cand_hi > price_peak_high[i]:
+                        price_peak_high[i] = cand_hi
+                elif price_peak_high[i] > high_h[k][i]:
+                    high_h[k][i] = price_peak_high[i]
+
     return ComfortBounds(
         pv_cov_h=pv_cov_h,
         phase_h=phase_h,
@@ -856,6 +919,7 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
         is_mode_eco_h=is_mode_eco_h,
         has_pv_in_horizon=any(cov > 0.25 for cov in pv_cov_h),
         eco_co_open_i=eco_co_open_i,
+        price_precharge_h=price_precharge_h,
     )
 
 

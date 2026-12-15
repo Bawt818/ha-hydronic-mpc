@@ -42,6 +42,7 @@ from .const import (
     CONF_HUB_NAME,
     CONF_MIN_HP_POWER_W,
     CONF_OUTDOOR_TEMP_ENTITY,
+    CONF_PRICE_ENTITY,
     CONF_PV_FORECAST_ENTITIES,
     CONF_PV_POWER_ENTITY,
     CONF_SCHEDULE_ENTITY,
@@ -58,6 +59,7 @@ from .const import (
     FLOOR_TYPES,
     HEAT_SOURCE_TYPES,
     HP_TARGET_REF_MODES,
+    PRICE_BINARY_MODES,
     HP_TARGET_REF_RETURN,
     LEGACY_PRESET_AREA_M2,
     MIN_SAFE_FLOW_MODES,
@@ -130,10 +132,17 @@ _PV_NUMERIC_SPECS: tuple[tuple[str, float, float, float], ...] = (
     ("pv_self_consumption_bonus", 0.0, 1.0, 0.02),
 )
 
+_PRICE_NUMERIC_SPECS: tuple[tuple[str, float, float, float], ...] = (
+    ("price_weight", 0.0, 0.5, 0.01),
+    ("price_precharge_max_c", 0.0, 1.5, 0.05),
+)
+
 SCHEDULE_PV_TUNING_KEYS: tuple[str, ...] = (
     "morning_end_hour",
     "solar_morning_forgiveness_c",
     *(k for k, *_ in _PV_NUMERIC_SPECS),
+    *(k for k, *_ in _PRICE_NUMERIC_SPECS),
+    "price_binary_mode",
 )
 
 _HP_CURVE_NUMERIC_SPECS: tuple[tuple[str, float, float, float], ...] = (
@@ -937,6 +946,21 @@ def schedule_pv_schema(t: dict[str, Any], cur_hub: dict[str, Any]) -> vol.Schema
         ): entity_selector("sensor", multiple=True),
         **_num_fields(t, _PV_NUMERIC_SPECS),
     }
+    price_fields: dict[Any, Any] = {
+        opt_entity_key(CONF_PRICE_ENTITY, cur_hub.get(CONF_PRICE_ENTITY)): entity_selector(
+            ["sensor", "binary_sensor"]
+        ),
+        **_num_fields(t, _PRICE_NUMERIC_SPECS),
+        vol.Required(
+            "price_binary_mode", default=t.get("price_binary_mode", "off_peak_is_on")
+        ): SelectSelector(
+            SelectSelectorConfig(
+                options=list(PRICE_BINARY_MODES),
+                translation_key="price_binary_mode",
+                mode=SelectSelectorMode.DROPDOWN,
+            )
+        ),
+    }
     return vol.Schema(
         {
             opt_entity_key(
@@ -949,6 +973,7 @@ def schedule_pv_schema(t: dict[str, Any], cur_hub: dict[str, Any]) -> vol.Schema
                 "solar_morning_forgiveness_c", default=t["solar_morning_forgiveness_c"]
             ): num_selector(0.0, 1.0, 0.05),
             vol.Required("pv_settings"): collapsed_section(pv_fields),
+            vol.Required("dynamic_pricing"): collapsed_section(price_fields),
         }
     )
 

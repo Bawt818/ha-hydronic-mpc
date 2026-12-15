@@ -45,7 +45,7 @@ flowchart LR
 - **Shadow Mode First:** Starts in read-only Shadow Mode, publishing recommended valves (`binary_sensor`), zone climates (`climate`), and full diagnostics without toggling any physical relays or heat-pump settings.
 - **Unified Scheduling & Presets:** Auto-discovers enabled **HACS Scheduler Card** schedules targeting zone climates, supports native Home Assistant `schedule.*` helpers, and exposes per-zone `Comfort` / `Eco` temperature `number` entities.
 - **Adaptive Cold-Weather Setback & Morning Solar Forgiveness:** Scales night/Eco setbacks in freezing weather (configurable per zone) and avoids unnecessary morning heating when solar gain is about to warm the room.
-- **Daytime PV Pre-Charging:** Stores surplus PV energy in the concrete slab within configurable per-zone temperature caps.
+- **Daytime PV Pre-Charging & Dynamic Pricing:** Stores surplus PV energy or cheap off-peak/spot electricity in the concrete slab within configurable temperature caps, and coasts through expensive price peaks.
 - **Optional Heat-Pump Curve Nudging:** Bounded adjustment of the heat pump's target curve offset for mild-weather overheat suppression, PV pre-charge boost, and brine-drop long-cycle trimming—protected by daily write budgets, cooldowns, and hysteresis.
 - **Passive & Active Cooling + Dew-Point Guard:** Supports passive brine cooling and active ASHP cooling with optional per-zone dew-point condensation lockout and PV pre-cool bias.
 - **Radiant Heat Sources (Fireplace / Stove):** Optional radiant internal gains with slab/air split, 45-minute thermal-tail EMA, and operative-temperature MRT boost.
@@ -61,7 +61,7 @@ flowchart LR
 - **Systems with Always-Open Zones (AOZ)** (recommended) as well as **0-AOZ installations** using software minimum-flow protection (`min_safe_flow_weight`, `always` / `when_active` modes), a Hub **`Thermal Demand`** binary sensor, and bounded bidirectional curve-offset tracking when `always_on_weight = 0`.
 - **Mixed-control installations** via **Uncontrolled Zones**—externally managed rooms (wall thermostat / TRV with a `switch`, `binary_sensor`, or `climate` entity) whose live open/closed hydraulic weights are tracked for accurate EKF power sharing and soft small-zone batching without MPC actuating them.
 - Initial thermal parameter estimation from floor area and finish, combined with **built-in historical Auto-Calibration** (`Configure → Auto-Calibrate Model from History` / `hydronic_mpc.calibrate_model`) and bounded online EKF adaptation (`u_out_scale`, `solar_mult`).
-- Full UI config & options flows, Shadow Mode, scheduling, PV pre-charging, optional curve nudging, brine-drop trim, post-DHW alignment, and passive cooling + dew-point guard.
+- Full UI config & options flows, Shadow Mode, scheduling, PV pre-charging, dynamic electricity pricing (forecast & binary tariffs), optional curve nudging, brine-drop trim, post-DHW alignment, and passive cooling + dew-point guard.
 
 ### Known Limitations & Planned Before Stable Release
 

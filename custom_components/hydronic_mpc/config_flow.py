@@ -63,6 +63,7 @@ from .const import (
     CONF_HUB,
     CONF_HUB_NAME,
     CONF_LEGACY_LUXTRONIK_CORRECTION_ENTITY,
+    CONF_PRICE_ENTITY,
     CONF_PV_FORECAST_ENTITIES,
     CONF_PV_POWER_ENTITY,
     CONF_SCHEDULE_ENTITY,
@@ -972,12 +973,13 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         cur_hub = self._merged_hub(draft)
 
         if user_input is not None:
-            flat = flatten_sections(user_input, ("pv_settings",))
+            flat = flatten_sections(user_input, ("pv_settings", "dynamic_pricing"))
             cur_hub_next = dict(cur_hub)
             cur_hub_next[CONF_SCHEDULE_ENTITY] = flat.get(CONF_SCHEDULE_ENTITY) or None
             cur_hub_next[CONF_PV_POWER_ENTITY] = flat.get(CONF_PV_POWER_ENTITY) or None
             cur_hub_next[CONF_GRID_EXPORT_ENTITY] = flat.get(CONF_GRID_EXPORT_ENTITY) or None
             cur_hub_next[CONF_PV_FORECAST_ENTITIES] = list(flat.get(CONF_PV_FORECAST_ENTITIES) or [])
+            cur_hub_next[CONF_PRICE_ENTITY] = flat.get(CONF_PRICE_ENTITY) or None
 
             for k in SCHEDULE_PV_TUNING_KEYS:
                 if k in flat:

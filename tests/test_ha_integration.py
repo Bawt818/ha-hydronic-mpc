@@ -3962,6 +3962,9 @@ def test_options_flow_heat_source_switching_and_tailored_tuning():
         opt.hass = hass
         opt.async_show_form = lambda **kw: {"type": "form", **kw}
         opt.async_show_menu = lambda **kw: {"type": "menu", **kw}
+        opt.async_create_entry = lambda title="", data=None: {"type": "create_entry", "title": title, "data": data}
+        opt.async_show_form = lambda **kw: {"type": "form", **kw}
+        opt.async_show_menu = lambda **kw: {"type": "menu", **kw}
         opt.async_create_entry = lambda **kw: {"type": "create_entry", **kw}
 
         # Tuning schema removes hp_modulation_type
@@ -4861,6 +4864,178 @@ def test_power_gain_ema_persistence_and_per_source_tau():
         assert attrs["sources"]["pc"]["release_tau_source"] == "default"
 
     asyncio.run(_run())
+
+
+def test_dynamic_pricing_options_coordinator_and_sensor():
+    async def _run():
+        from datetime import datetime, timezone
+        from custom_components.hydronic_mpc import (
+            config_flow as cf_mod,
+            coordinator as coord_mod,
+            sensor as sensor_mod,
+        )
+        from custom_components.hydronic_mpc.const import (
+            CONF_PRICE_ENTITY,
+            CONF_ZONES,
+        )
+        from custom_components.hydronic_mpc.engine.models import ControlDecision
+
+        states_map = {
+            "sensor.t_living": ("21.5", {}),
+            "switch.v_living": ("off", {}),
+            "binary_sensor.comp": ("off", {}),
+            "sensor.hp_status": ("no_request", {}),
+            "sensor.t_out": ("5.0", {}),
+        }
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        hass = HomeAssistant(states_map)
+        hass.data = {}
+
+        entry = ConfigEntry(
+            "entry_price_test",
+            {
+                CONF_ZONES: [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.t_living",
+                        "valve_entities": ["switch.v_living"],
+                    }
+                ],
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "outdoor_temp_entity": "sensor.t_out",
+            },
+        )
+
+        # 1. Options flow: set dynamic_pricing, then clear price_entity
+        opt = cf_mod.HydronicMPCOptionsFlow()
+        opt.config_entry = entry
+        opt.hass = hass
+        opt.async_show_form = lambda **kw: {"type": "form", **kw}
+        opt.async_show_menu = lambda **kw: {"type": "menu", **kw}
+        opt.async_create_entry = lambda title="", data=None: {"type": "create_entry", "title": title, "data": data}
+        await opt.async_step_init()
+        res_set = await opt.async_step_schedule_pv(
+            {
+                "schedule_entity": "",
+                "morning_end_hour": 9.0,
+                "solar_morning_forgiveness_c": 0.25,
+                "pv_settings": {},
+                "dynamic_pricing": {
+                    "price_entity": "sensor.nordpool_kwh",
+                    "price_weight": 0.14,
+                    "price_precharge_max_c": 0.5,
+                    "price_binary_mode": "peak_is_on",
+                },
+            }
+        )
+        assert res_set["type"] == "menu"
+        draft = opt._get_draft()
+        assert draft["hub"][CONF_PRICE_ENTITY] == "sensor.nordpool_kwh"
+        assert draft["tuning"]["price_weight"] == 0.14
+        assert draft["tuning"]["price_precharge_max_c"] == 0.5
+        assert draft["tuning"]["price_binary_mode"] == "peak_is_on"
+
+        res_clear = await opt.async_step_schedule_pv(
+            {
+                "schedule_entity": "",
+                "morning_end_hour": 9.0,
+                "solar_morning_forgiveness_c": 0.25,
+                "pv_settings": {},
+                "dynamic_pricing": {
+                    "price_entity": "",
+                    "price_weight": 0.08,
+                    "price_precharge_max_c": 0.4,
+                    "price_binary_mode": "off_peak_is_on",
+                },
+            }
+        )
+        assert res_clear["type"] == "menu"
+        assert opt._get_draft()["hub"][CONF_PRICE_ENTITY] is None
+
+        # 2. Coordinator telemetry ingestion: Nordpool-style sensor.*
+        now_utc = datetime(2026, 1, 15, 10, 0, tzinfo=timezone.utc)
+        states_map["sensor.nordpool_kwh"] = (
+            "0.12",
+            {
+                "raw_today": [
+                    {
+                        "start": "2026-01-15T10:00:00+00:00",
+                        "end": "2026-01-15T11:00:00+00:00",
+                        "value": 0.12,
+                    },
+                    {
+                        "start": "2026-01-15T11:00:00+00:00",
+                        "end": "2026-01-15T12:00:00+00:00",
+                        "value": 0.36,
+                    },
+                ]
+            },
+        )
+        entry.options = {
+            "hub": {CONF_PRICE_ENTITY: "sensor.nordpool_kwh"},
+            "tuning": {"price_weight": 0.10, "price_precharge_max_c": 0.4},
+        }
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        tel_fc = coord._build_telemetry_snapshot(now_utc, 300.0, 5.0, None, None)
+        assert tel_fc.price_source == "forecast"
+        assert tel_fc.price_current == 0.12
+        assert len(tel_fc.price_forecast) == 2
+
+        # 3. Coordinator telemetry ingestion: binary_sensor.* (both polarities)
+        states_map["binary_sensor.off_peak"] = ("on", {})
+        entry.options = {
+            "hub": {CONF_PRICE_ENTITY: "binary_sensor.off_peak"},
+            "tuning": {"price_binary_mode": "off_peak_is_on"},
+        }
+        coord_bin1 = coord_mod.HydronicMPCCoordinator(hass, entry)
+        tel_b1 = coord_bin1._build_telemetry_snapshot(now_utc, 300.0, 5.0, None, None)
+        assert tel_b1.price_source == "binary"
+        assert tel_b1.price_binary_is_cheap is True
+
+        entry.options = {
+            "hub": {CONF_PRICE_ENTITY: "binary_sensor.off_peak"},
+            "tuning": {"price_binary_mode": "peak_is_on"},
+        }
+        coord_bin2 = coord_mod.HydronicMPCCoordinator(hass, entry)
+        tel_b2 = coord_bin2._build_telemetry_snapshot(now_utc, 300.0, 5.0, None, None)
+        assert tel_b2.price_source == "binary"
+        assert tel_b2.price_binary_is_cheap is False
+
+        # 4. Hub diagnostic sensor: Dynamic Pricing Status
+        dec = ControlDecision(
+            season_mode="heating",
+            recommended_valves={"living": True},
+            dew_point_locked={"living": False},
+            predicted_6h_peak_c={"living": 21.6},
+            active_flow_fraction=1.0,
+            price_tier="cheap",
+            price_factor_now=0.55,
+            price_current=0.12,
+            price_horizon_mean=0.22,
+            price_source="forecast",
+            price_forecast_slots=24,
+        )
+        coord.data = coord_mod.CoordinatorData(
+            timestamp_utc=now_utc,
+            decision=dec,
+            estimates={},
+            telemetry=tel_fc,
+            weather=None,
+            hp_writes_today=0,
+        )
+        dp_sensor = sensor_mod.HubDiagnosticSensor(coord, entry, "dynamic_pricing_status")
+        assert dp_sensor.native_value == "cheap"
+        dp_attrs = dp_sensor.extra_state_attributes
+        assert dp_attrs["price_source"] == "forecast"
+        assert dp_attrs["price_current"] == 0.12
+        assert dp_attrs["price_horizon_mean"] == 0.22
+        assert dp_attrs["price_factor_now"] == 0.55
+        assert dp_attrs["price_forecast_slots"] == 24
+
+    asyncio.run(_run())
+
 
 
 

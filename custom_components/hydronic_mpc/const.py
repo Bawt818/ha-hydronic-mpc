@@ -32,6 +32,7 @@ CONF_PV_FORECAST_ENTITIES = "pv_forecast_entities"
 CONF_BRINE_IN_ENTITY = "brine_in_entity"
 CONF_HP_TARGET_TEMP_ENTITY = "hp_target_temp_entity"
 CONF_SCHEDULE_ENTITY = "schedule_entity"
+CONF_PRICE_ENTITY = "price_entity"
 CONF_MIN_HP_POWER_W = "min_hp_power_w"
 CONF_DEW_POINT_MARGIN_C = "dew_point_margin_c"
 CONF_HUB = "hub"
@@ -65,6 +66,9 @@ DEFAULT_MIN_DWELL_MINUTES = 25
 DEFAULT_DEW_POINT_MARGIN_C = 1.5
 DEFAULT_HP_MAX_WRITES_PER_DAY = 6
 DEFAULT_HP_WRITE_COOLDOWN_HOURS = 3.0
+DEFAULT_PRICE_WEIGHT = 0.08
+DEFAULT_PRICE_PRECHARGE_MAX_C = 0.4
+PRICE_BINARY_MODES = ["off_peak_is_on", "peak_is_on"]
 
 # Heat source types
 HEAT_SOURCE_GSHP_FIXED = "gshp_fixed"

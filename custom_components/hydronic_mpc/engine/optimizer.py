@@ -543,6 +543,9 @@ class HydronicMPCOptimizer:
             cycle_trim_offset_k=cycle_trim_offset_k,
             comp_stopped_ts=comp_stopped_ts,
             open_uncontrolled_w=ctx.open_unctrl_w,
+            price_precharge_0=bool(bounds.price_precharge_h and bounds.price_precharge_h[0]),
+            price_factor_0=ctx.price_factor_h[0] if ctx.price_factor_h else 1.0,
+            price_tier=ctx.price_tier,
         )
 
         schedule_phase = classify_schedule_phase(ctx, bounds, final_valves)
@@ -580,6 +583,12 @@ class HydronicMPCOptimizer:
             min_safe_flow_active=min_safe_flow_active,
             open_controlled_weight=round(open_w, 3),
             open_uncontrolled_weight=round(ctx.open_unctrl_w, 3),
+            price_tier=ctx.price_tier,
+            price_factor_now=round(ctx.price_factor_h[0], 3) if ctx.price_factor_h else 1.0,
+            price_current=ctx.price_current,
+            price_horizon_mean=ctx.price_horizon_mean,
+            price_source=ctx.price_source,
+            price_forecast_slots=ctx.price_forecast_slots,
         )
 
 

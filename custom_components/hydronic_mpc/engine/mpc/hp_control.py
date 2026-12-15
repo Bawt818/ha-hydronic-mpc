@@ -354,6 +354,55 @@ def _is_pv_boost_eligible(
     return False
 
 
+def _is_price_boost_eligible(
+    config: SystemConfig,
+    telemetry: TelemetrySnapshot,
+    price_precharge_0: bool,
+    price_factor_0: float,
+    final_valves: dict[str, bool] | None,
+    cur_ops: list[float] | None,
+    open_uncontrolled_w: float,
+) -> bool:
+    """Return True when cheap electricity price and open precharge headroom justify a curve boost."""
+    profile = config.tuning.heat_source_profile
+    if not profile.supports_pv_boost:
+        return False
+    if not price_precharge_0 or price_factor_0 > 0.80:
+        return False
+    precharge_max = config.tuning.price_precharge_max_c
+    if precharge_max <= 0.0:
+        return False
+    is_inverter = profile.is_modulating
+    if not (
+        (is_inverter or not telemetry.compressor_on)
+        and final_valves is not None
+        and cur_ops is not None
+    ):
+        return False
+
+    open_w = sum(
+        z.hydraulic_weight
+        for z in config.zones
+        if z.hvac_mode == "heat" and final_valves.get(z.id, False)
+    )
+    headroom_zones = [
+        (z, (z.target_heat_c + precharge_max) - cur_ops[i])
+        for i, z in enumerate(config.zones)
+        if z.hvac_mode == "heat" and final_valves.get(z.id, False)
+    ]
+    min_flow_ok = (
+        (open_w + open_uncontrolled_w) >= config.tuning.min_active_flow_weight
+        if config.tuning.min_active_flow_weight > 1e-6
+        else open_w > 0.0
+    )
+    if min_flow_ok and headroom_zones:
+        mean_headroom = sum(z.hydraulic_weight * h for z, h in headroom_zones) / max(
+            0.1, sum(z.hydraulic_weight for z, _ in headroom_zones)
+        )
+        return mean_headroom >= 0.25
+    return False
+
+
 def _compute_base_offset(
     config: SystemConfig,
     telemetry: TelemetrySnapshot,
@@ -370,6 +419,10 @@ def _compute_base_offset(
     pv_boost_eligible: bool,
     bypass_cooldown: bool,
     cur_ops: list[float] | None = None,
+    price_boost_eligible: bool = False,
+    price_tier: str = "disabled",
+    price_factor_0: float = 1.0,
+    pv_cov_0: float = 0.0,
 ) -> tuple[float, str, bool]:
     """Layer 1: Compute steady-state / horizon base curve offset (K)."""
     tuning = config.tuning
@@ -432,6 +485,7 @@ def _compute_base_offset(
             raw_clamped = clamp(raw_offset, suppress_min, upper_bound)
             if (
                 not pv_boost_eligible
+                and not price_boost_eligible
                 and not bypass_cooldown
                 and abs(raw_clamped - cur_offset) < 0.45
             ):
@@ -462,6 +516,22 @@ def _compute_base_offset(
     if pv_boost_eligible:
         base_offset = max(base_offset, boost_max)
         reason = "pv_surplus_boost"
+    elif price_boost_eligible:
+        base_offset = max(base_offset, boost_max)
+        reason = "price_cheap_boost"
+    elif (
+        price_tier == "expensive"
+        and price_factor_0 >= 1.15
+        and pv_cov_0 <= 0.25
+        and eff_underheat <= 0.1
+        and suppress_min < 0.0
+        and reason not in ("no_demand_suppress", "min_safe_flow_suppress", "surplus_suppress")
+    ):
+        price_excess = clamp((price_factor_0 - 1.15) / 0.5, 0.25, 1.0)
+        target_suppress = clamp(round(suppress_min * price_excess * 2.0) / 2.0, suppress_min, 0.0)
+        if target_suppress < base_offset:
+            base_offset = target_suppress
+            reason = "price_peak_suppress"
 
     if not is_inverter and is_heating_now and base_offset > cur_offset:
         base_offset = cur_offset
@@ -667,6 +737,9 @@ def compute_hp_offset_control(
     cycle_trim_offset_k: float | None = None,
     comp_stopped_ts: float | None = None,
     open_uncontrolled_w: float = 0.0,
+    price_precharge_0: bool = False,
+    price_factor_0: float = 1.0,
+    price_tier: str = "disabled",
 ) -> HpControlResult:
     """Compute two-layer bounded HP curve offset recommendation and cycle-trim state."""
     tuning = config.tuning
@@ -739,6 +812,15 @@ def compute_hp_offset_control(
         cur_ops,
         open_uncontrolled_w,
     )
+    price_boost_eligible = _is_price_boost_eligible(
+        config,
+        telemetry,
+        price_precharge_0,
+        price_factor_0,
+        demand_open_valves,
+        cur_ops,
+        open_uncontrolled_w,
+    )
 
     # Layer 1: Base water-temperature target offset
     target_offset, base_reason, idle_underheat_rescue = _compute_base_offset(
@@ -757,6 +839,10 @@ def compute_hp_offset_control(
         pv_boost_eligible,
         bypass_cooldown,
         cur_ops=cur_ops,
+        price_boost_eligible=price_boost_eligible,
+        price_tier=price_tier,
+        price_factor_0=price_factor_0,
+        pv_cov_0=pv_cov_0,
     )
 
     if abs(target_offset - cur_offset) < 0.4:
