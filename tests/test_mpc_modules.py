@@ -2186,5 +2186,356 @@ def test_ashp_active_cooling_margin_pv_precool_and_no_flow_reason():
     assert b_pv.high_h[12][0] > 21.0 + 1.0
 
 
+def test_closed_zone_above_comfort_not_drafted_as_flow_buddy():
+    """Closed zone already >= comfort must not earn min_active_flow credit as a flow_buddy."""
+    from datetime import timedelta
+    from engine.models import ForecastStep
+    from engine.optimizer import HydronicMPCOptimizer
+    from engine.schedule import ZoneScheduleStep
+
+    zones = [
+        ZoneConfig(
+            id="living",
+            name="Living",
+            temp_entity="sensor.t_liv",
+            valve_entities=["switch.v_liv"],
+            hydraulic_weight=9.1,
+            c_slab_mj_k=35.28,
+            c_air_mj_k=11.76,
+            g_sa_wk=752.2,
+            u_out_wk=30.9,
+            target_heat_c=22.6,
+            night_setback_c=0.6,
+        ),
+        ZoneConfig(
+            id="office",
+            name="Office",
+            temp_entity="sensor.t_off",
+            valve_entities=["switch.v_off"],
+            hydraulic_weight=1.0,
+            c_slab_mj_k=5.04,
+            c_air_mj_k=1.68,
+            g_sa_wk=84.0,
+            u_out_wk=7.8,
+            target_heat_c=22.3,
+            night_setback_c=0.5,
+        ),
+    ]
+    cfg = SystemConfig(
+        latitude=51.82,
+        longitude=19.57,
+        zones=zones,
+        tuning=TuningConfig(
+            min_active_flow_weight=4.5,
+            min_flow_penalty=0.20,
+            switch_penalty=0.02,
+            deadband_c=0.15,
+            pv_installed_kwp=0.0,
+        ),
+    )
+    # Living is closed at cur_op > comfort (22.6) and <= high_h (22.75) with warm slab so it won't need heat in 8h;
+    # Office is cold (< low_h 22.15).
+    obs = CoupledThermalObserver(cfg, {"living": 22.75, "office": 21.80})
+    obs.t_slab = [23.00, 21.85]
+    t0 = datetime(2026, 12, 14, 17, 45, tzinfo=timezone.utc)  # 18:45 CET
+    fc = [ForecastStep(t0 + timedelta(hours=h), 4.0, 95.0, "cloudy") for h in range(1, 9)]
+    tel = _make_telemetry(t0, outdoor_temp=4.0, living_temp=22.75, office_temp=21.80)
+    tel.zone_temps = {"living": 22.75, "office": 21.80}
+    sched_h = [
+        [
+            ZoneScheduleStep(mode="comfort", target_c=22.6, hrs_to_step_down=4.25),
+            ZoneScheduleStep(mode="comfort", target_c=22.3, hrs_to_step_down=4.25),
+        ]
+        for _ in range(16)
+    ]
+    dec = HydronicMPCOptimizer().decide(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {"living": False, "office": False},
+        {"living": t0.timestamp() - 3600.0, "office": t0.timestamp() - 3600.0},
+        t0.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+        zone_schedule_h=sched_h,
+        adaptive_cold_setback=False,
+    )
+    assert dec.recommended_valves["living"] is False
+    assert dec.recommended_valves["office"] is True
+    assert dec.zone_reasons["living"] != "overheat_guard"
+
+
+def test_morning_eco_co_open_zone_not_closed_mid_cycle_by_allow_night_close():
+    """An eco_co_open zone must use bounds.high_h as night_upper so it stays open mid-cycle."""
+    from datetime import timedelta
+    from engine.models import ForecastStep
+    from engine.optimizer import HydronicMPCOptimizer
+    from engine.schedule import ZoneScheduleStep
+
+    zones = [
+        ZoneConfig(
+            id="living",
+            name="Living",
+            temp_entity="sensor.t_liv",
+            valve_entities=["switch.v_liv"],
+            hydraulic_weight=9.1,
+            c_slab_mj_k=35.28,
+            c_air_mj_k=11.76,
+            g_sa_wk=752.2,
+            u_out_wk=30.9,
+            target_heat_c=22.6,
+            night_setback_c=0.6,
+        ),
+        ZoneConfig(
+            id="kuba",
+            name="Kuba",
+            temp_entity="sensor.t_kuba",
+            valve_entities=["switch.v_kuba"],
+            hydraulic_weight=1.5,
+            c_slab_mj_k=10.0,
+            c_air_mj_k=3.5,
+            g_sa_wk=180.0,
+            u_out_wk=12.0,
+            target_heat_c=20.5,
+            night_setback_c=0.8,
+        ),
+    ]
+    cfg = SystemConfig(
+        latitude=51.82,
+        longitude=19.57,
+        zones=zones,
+        tuning=TuningConfig(
+            min_active_flow_weight=2.5,
+            mid_cycle_close_penalty=0.18,
+            deadband_c=0.15,
+            pv_installed_kwp=0.0,
+        ),
+    )
+    # 08:10 CET (morning): Living is calling at 21.80, Kuba is already open at 19.88 (> eco_target+deadband=19.85,
+    # < relaxed eco_co_open high_h=20.00). Kuba should stay open mid-cycle instead of closing via allow_night_close.
+    obs = CoupledThermalObserver(cfg, {"living": 21.80, "kuba": 19.88})
+    obs.t_slab = [22.10, 19.95]
+    t0 = datetime(2026, 12, 14, 7, 10, tzinfo=timezone.utc)  # 08:10 CET
+    fc = [ForecastStep(t0 + timedelta(hours=h), 1.0, 95.0, "cloudy") for h in range(1, 9)]
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.80, "kuba": 19.88},
+        zone_humidities={},
+        valve_open={"living": True, "kuba": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=9000.0,
+        flow_in_temp=29.0,
+        flow_out_temp=25.0,
+        outdoor_temp=1.0,
+        cloud_coverage_pct=95.0,
+        weather_condition="cloudy",
+        heating_cycle_age_s=600.0,
+    )
+    sched_h = [
+        [
+            ZoneScheduleStep(mode="eco", target_c=22.0, hrs_to_step_up=7.8 - 0.5 * k, next_up_target_c=22.6),
+            ZoneScheduleStep(mode="eco", target_c=19.7, hrs_to_step_up=7.8 - 0.5 * k, next_up_target_c=20.5),
+        ]
+        for k in range(16)
+    ]
+    dec = HydronicMPCOptimizer().decide(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {"living": True, "kuba": True},
+        {"living": t0.timestamp() - 1200.0, "kuba": t0.timestamp() - 1200.0},
+        t0.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+        zone_schedule_h=sched_h,
+        adaptive_cold_setback=False,
+    )
+    assert dec.recommended_valves["living"] is True
+    assert dec.recommended_valves["kuba"] is True
+
+
+def test_ramp_mid_cycle_hold_tolerates_small_peak_graze():
+    """Already-open ramp zone below comfort_ref keeps mid_cycle_close_penalty on a small (+0.04 C) peak graze."""
+    from datetime import timedelta
+    from engine.models import ForecastStep
+    from engine.optimizer import HydronicMPCOptimizer
+    from engine.schedule import ZoneScheduleStep
+
+    cfg, _ = _make_two_zone_system(
+        deadband_c=0.15,
+        mid_cycle_close_penalty=0.22,
+        min_active_flow_weight=0.0,
+        pv_installed_kwp=0.0,
+    )
+    # Living is open mid-cycle in ramp (< comfort 22.0), with slab warm enough to graze ~22.05 (<= 22.08).
+    obs = CoupledThermalObserver(cfg, {"living": 22.02, "office": 22.25})
+    obs.t_slab = [22.95, 22.35]
+    t0 = datetime(2026, 12, 14, 11, 0, tzinfo=timezone.utc)  # 12:00 CET
+    fc = [ForecastStep(t0 + timedelta(hours=h), 2.0, 95.0, "cloudy") for h in range(1, 9)]
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 22.02, "office": 22.25},
+        zone_humidities={},
+        valve_open={"living": True, "office": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=9000.0,
+        flow_in_temp=29.0,
+        flow_out_temp=25.0,
+        outdoor_temp=2.0,
+        cloud_coverage_pct=95.0,
+        weather_condition="cloudy",
+        heating_cycle_age_s=600.0,
+    )
+    sched_h = [
+        [
+            ZoneScheduleStep(
+                mode="eco" if k < 4 else "comfort",
+                target_c=21.4 if k < 4 else 22.0,
+                hrs_to_step_up=(4 - k) * 0.5 if k < 4 else None,
+                next_up_target_c=22.0,
+            ),
+            ZoneScheduleStep(
+                mode="eco" if k < 4 else "comfort",
+                target_c=21.4 if k < 4 else 22.0,
+                hrs_to_step_up=(4 - k) * 0.5 if k < 4 else None,
+                next_up_target_c=22.0,
+            ),
+        ]
+        for k in range(16)
+    ]
+    dec = HydronicMPCOptimizer().decide(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {"living": True, "office": False},
+        {"living": t0.timestamp() - 1200.0, "office": t0.timestamp() - 1200.0},
+        t0.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+        zone_schedule_h=sched_h,
+        adaptive_cold_setback=False,
+    )
+    assert abs(dec.effective_upper_target_c["living"] - 22.0) < 0.005
+    assert 22.0 < dec.predicted_6h_peak_c["living"] <= 22.08
+    assert dec.recommended_valves["living"] is True
+
+
+def test_down_1h_closed_setback_zone_stays_closed_and_reasons_align():
+    """Closed setback zone in final 1h before Eco stays closed; eco/down_1h zones not tagged cold_keep_open."""
+    from datetime import timedelta
+    from engine.models import ForecastStep
+    from engine.mpc.bounds import build_comfort_bounds, build_heating_context
+    from engine.mpc.reasons import classify_zone_reasons
+    from engine.optimizer import HydronicMPCOptimizer
+    from engine.schedule import ZoneScheduleStep
+
+    cfg, obs = _make_two_zone_system(
+        deadband_c=0.15,
+        min_active_flow_weight=0.0,
+        cold_keep_open_bonus=0.22,
+        pv_installed_kwp=0.0,
+    )
+    cfg.zones[1].target_heat_c = 22.0
+    cfg.zones[1].night_setback_c = 0.5
+    obs = CoupledThermalObserver(cfg, {"living": 22.5, "office": 22.12})
+    obs.t_slab = [22.6, 22.18]
+    t0 = datetime(2026, 12, 14, 21, 40, tzinfo=timezone.utc)  # 22:40 CET, 20 min before 23:00 Eco
+    fc = [ForecastStep(t0 + timedelta(hours=h), 5.0, 95.0, "cloudy") for h in range(1, 9)]
+    tel = _make_telemetry(t0, outdoor_temp=5.0, living_temp=22.5, office_temp=22.12)
+    tel.zone_temps = {"living": 22.5, "office": 22.12}
+    sched_h = [
+        [
+            ZoneScheduleStep(mode="comfort" if k == 0 else "eco", target_c=22.0 if k == 0 else 21.4, hrs_to_step_down=0.33 if k == 0 else None),
+            ZoneScheduleStep(mode="comfort" if k == 0 else "eco", target_c=22.0 if k == 0 else 21.5, hrs_to_step_down=0.33 if k == 0 else None),
+        ]
+        for k in range(16)
+    ]
+    dec = HydronicMPCOptimizer().decide(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {"living": False, "office": False},
+        {"living": t0.timestamp() - 3600.0, "office": t0.timestamp() - 3600.0},
+        t0.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+        zone_schedule_h=sched_h,
+        adaptive_cold_setback=False,
+    )
+    assert dec.recommended_valves["office"] is False
+
+    # Verify classify_zone_reasons never tags a down_1h zone as cold_keep_open even if forced open
+    hours = [(t0 + timedelta(minutes=30 * k)).hour + (t0 + timedelta(minutes=30 * k)).minute / 60.0 for k in range(16)]
+    ctx = build_heating_context(
+        cfg, obs, tel, [0.0] * 16, [[0.0, 0.0]] * 16, [[0.0, 0.0]] * 16, 0.0, hours, [0.0] * 16,
+        True, {"living": False, "office": False}, {"living": 0.0, "office": 0.0}, t0.timestamp(),
+        zone_schedule_h=sched_h,
+    )
+    bounds = build_comfort_bounds(ctx)
+    reasons = classify_zone_reasons(
+        ctx,
+        bounds,
+        {"living": False, "office": True},
+        {"living": 22.5, "office": 21.95},
+        [False, False],
+    )
+    assert reasons["office"] != "cold_keep_open"
+
+
+def test_closed_ramp_zone_with_future_comfort_peak_keeps_flow_credit():
+    """Closed zone in ramp->comfort with peaks > high_h[0] and overheats_6h=False keeps flow credit."""
+    from datetime import timedelta
+    from engine.mpc.bounds import build_comfort_bounds, build_heating_context
+    from engine.mpc.rollout import _score_candidate_terminal
+    from engine.schedule import ZoneScheduleStep
+
+    cfg, _ = _make_two_zone_system(
+        deadband_c=0.15,
+        min_active_flow_weight=4.5,
+        min_flow_penalty=0.20,
+        switch_penalty=0.02,
+        pv_installed_kwp=0.0,
+    )
+    # Living (w=4.0) + Office (w=1.0) >= 4.5. Living is closed in ramp at 21.94 (< comfort 22.0, <= high_h[0] 22.0),
+    # and its 6h peak reaches 22.02 during later comfort (high_h[k]=22.15) so overheats_6h[0] is False.
+    obs = CoupledThermalObserver(cfg, {"living": 22.10, "office": 21.50})
+    obs.t_slab = [22.15, 21.55]
+    t0 = datetime(2026, 12, 14, 14, 30, tzinfo=timezone.utc)
+    tel = _make_telemetry(t0, outdoor_temp=2.0, living_temp=22.10, office_temp=21.50)
+    hours = [(t0 + timedelta(minutes=30 * k)).hour + (t0 + timedelta(minutes=30 * k)).minute / 60.0 for k in range(16)]
+    sched_h = [
+        [
+            ZoneScheduleStep(mode="eco" if k < 3 else "comfort", target_c=21.4 if k < 3 else 22.0, hrs_to_step_up=(3 - k) * 0.5 if k < 3 else None, next_up_target_c=22.0),
+            ZoneScheduleStep(mode="eco" if k < 3 else "comfort", target_c=21.4 if k < 3 else 22.0, hrs_to_step_up=(3 - k) * 0.5 if k < 3 else None, next_up_target_c=22.0),
+        ]
+        for k in range(16)
+    ]
+    ctx = build_heating_context(
+        cfg, obs, tel, [2.0] * 16, [[0.0, 0.0]] * 16, [[0.0, 0.0]] * 16, 0.0, hours, [0.0] * 16,
+        True, {"living": False, "office": False}, {"living": t0.timestamp() - 3600.0, "office": t0.timestamp() - 3600.0},
+        t0.timestamp(), zone_schedule_h=sched_h,
+    )
+    b = build_comfort_bounds(ctx)
+    assert ctx.cur_ops[0] < b.comfort_h[0][0]
+    assert b.high_h[0][0] == 22.0
+
+    # With overheats_6h=[False, False], [True, True] earns full flow credit (no min_flow_penalty).
+    # With overheats_6h=[True, False], [True, True] loses Living's flow credit and pays min_flow_penalty.
+    c_ok = _score_candidate_terminal(ctx, b, [True, True], [22.02, 21.80], True, [False, False])
+    c_oh = _score_candidate_terminal(ctx, b, [True, True], [22.02, 21.80], True, [True, False])
+    assert c_ok < c_oh - 0.10
+
+
+
 
 

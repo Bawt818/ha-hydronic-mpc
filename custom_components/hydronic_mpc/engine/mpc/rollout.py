@@ -8,7 +8,7 @@ from ..thermal import (
     eval_pass_through_weight,
     step_thermal_model_prepared,
 )
-from .bounds import ComfortBounds, HeatingContext
+from .bounds import ComfortBounds, HeatingContext, is_cold_keep_open_eligible
 from .horizon import pad_to_safe_flow
 
 
@@ -235,12 +235,15 @@ def _score_candidate_terminal(
     cand: list[bool],
     peaks: list[float],
     any_open: bool,
+    overheats_6h: list[bool] | None = None,
 ) -> float:
     """Compute candidate-level bonuses and hydraulic/dwell/mid-cycle penalties."""
     config = ctx.config
     tuning = config.tuning
     n = len(config.zones)
     cost = 0.0
+    if overheats_6h is None:
+        overheats_6h = [peaks[i] > bounds.high_h[0][i] for i in range(n)]
 
     # Cold & cloudy keep-open bonus for non-overheating zones
     if ctx.is_cold_cloudy:
@@ -250,24 +253,7 @@ def _score_candidate_terminal(
             if u
             and max(ctx.cur_ops[i], peaks[i]) <= bounds.comfort_h[0][i] + 0.20
             and (ctx.cur_vec[i] or ctx.cur_ops[i] < bounds.comfort_h[0][i])
-            and (
-                not ctx.schedule_enabled
-                or (
-                    (not bounds.is_mode_eco_h[0][i])
-                    and (
-                        not bounds.has_setback_i[i]
-                        or (
-                            (
-                                ctx.zone_schedule_h[0][i].hrs_to_step_down is None
-                                or ctx.zone_schedule_h[0][i].hrs_to_step_down > 1.5
-                            )
-                            if ctx.use_zone_sched and ctx.zone_schedule_h is not None
-                            else bounds.hrs_to_night_h[0] > 1.5
-                        )
-                    )
-                )
-                or (ctx.is_heating_now and not bounds.has_setback_i[i])
-            )
+            and is_cold_keep_open_eligible(ctx, bounds, i)
         )
         cost -= tuning.cold_keep_open_bonus * (non_overheat_open_w / ctx.max_ctrl_w)
 
@@ -330,12 +316,31 @@ def _score_candidate_terminal(
         )
         cost -= (tuning.switch_penalty + 0.025) * ramp_ready_count
 
+    # Eligible active flow weight (closed zones >= comfort without PV precharge, or > high_h,
+    # do not earn credit toward min_active_flow_weight or cycle-start co-opening).
+    pv_active_0 = ctx.schedule_enabled and bounds.pv_cov_h[0] > 0.25
+    open_ctrl_w = sum(
+        z.hydraulic_weight
+        for i, (z, u) in enumerate(zip(config.zones, cand))
+        if u
+        and (
+            (ctx.cur_ops[i] <= bounds.high_h[0][i])
+            if ctx.cur_vec[i]
+            else (
+                ctx.cur_ops[i] <= bounds.high_h[0][i]
+                and not overheats_6h[i]
+                and (
+                    ctx.cur_ops[i] < bounds.comfort_h[0][i]
+                    or (pv_active_0 and z.pv_precharge_max_c > 0.0)
+                )
+            )
+        )
+    )
+    open_soft_w = open_ctrl_w + ctx.open_unctrl_w
+
     # Comfort cycle-start co-opening: small/ready comfort zones join an active/calling cycle
     if ctx.schedule_enabled and not (ctx.is_heating_now and ctx.mid_cycle_mature):
-        cand_open_w = sum(
-            z.hydraulic_weight for z, u in zip(config.zones, cand) if u
-        )
-        if (cand_open_w + ctx.open_unctrl_w) >= tuning.min_active_flow_weight and any(
+        if open_soft_w >= tuning.min_active_flow_weight and any(
             u and (ctx.cur_ops[j] < bounds.low_h[0][j] or ctx.cur_vec[j])
             for j, u in enumerate(cand)
         ):
@@ -364,7 +369,9 @@ def _score_candidate_terminal(
             )
             cost -= (tuning.switch_penalty + 0.025) * (ev_ready_count + eco_co_ready_count)
 
-    # Night / Eco coast-down: proactively close setback zones comfortably above floor
+    # Night / Eco coast-down & pre-bedtime down_1h hold:
+    # proactively close setback zones comfortably above floor, and avoid freshly opening
+    # a closed setback zone in the final 1h before Comfort -> Eco when already >= low_h.
     if ctx.schedule_enabled:
         coast_close_cost = max(0.035, tuning.switch_penalty + 0.015)
         open_count = sum(1 for u in cand if u)
@@ -381,14 +388,16 @@ def _score_candidate_terminal(
                 and ctx.cur_ops[i] > bounds.low_h[0][i] + 0.15
             ):
                 cost += coast_close_cost
+            elif (
+                cand[i]
+                and (not ctx.cur_vec[i])
+                and bounds.is_down_1h_h[0][i]
+                and bounds.has_setback_i[i]
+                and ctx.cur_ops[i] >= bounds.low_h[0][i]
+            ):
+                cost += coast_close_cost
 
     # Minimum active flow penalty (prevent 1-2 loop solo short-cycling without drafting overheated zones)
-    open_ctrl_w = sum(
-        z.hydraulic_weight
-        for i, (z, u) in enumerate(zip(config.zones, cand))
-        if u and ctx.cur_ops[i] <= bounds.high_h[0][i]
-    )
-    open_soft_w = open_ctrl_w + ctx.open_unctrl_w
     any_open_wants_heat = any(
         cand[i]
         and (
@@ -456,7 +465,9 @@ def _score_candidate_terminal(
                     and bounds.is_eco_hold_h[0][i]
                 )
                 night_upper = (
-                    bounds.comfort_h[0][i] - bounds.eff_setback_h[0][i] + tuning.deadband_c
+                    bounds.high_h[0][i]
+                    if bounds.eco_co_open_i[i]
+                    else (bounds.comfort_h[0][i] - bounds.eff_setback_h[0][i] + tuning.deadband_c)
                 )
                 allow_night_close = in_setback_hold and (
                     ctx.cur_ops[i] >= night_upper - 0.10 or peaks[i] >= night_upper
@@ -466,10 +477,13 @@ def _score_candidate_terminal(
                     if (ctx.schedule_enabled and bounds.pv_cov_h[0] > 0.25 and z.pv_precharge_max_c > 0.0)
                     else min(bounds.high_h[0][i], bounds.comfort_h[0][i])
                 )
+                mid_close_peak_ceil = bounds.high_h[0][i] + (
+                    0.08 if (ctx.schedule_enabled and bounds.is_ramp_h[0][i]) else 0.0
+                )
                 if (
                     not allow_night_close
                     and ctx.cur_ops[i] < mid_close_ceil
-                    and peaks[i] <= bounds.high_h[0][i]
+                    and peaks[i] <= mid_close_peak_ceil
                 ):
                     cost += hyd_scale * tuning.mid_cycle_close_penalty
             if ctx.is_heating_now and ctx.mid_cycle_mature and (not ctx.cur_vec[i]) and cand[i]:
@@ -677,7 +691,7 @@ def evaluate_candidates(
 
             prev_ops = step_ops
 
-        cost += _score_candidate_terminal(ctx, bounds, cand, peaks, any_open)
+        cost += _score_candidate_terminal(ctx, bounds, cand, peaks, any_open, overheats_6h)
 
         if not any_open:
             coast_peaks = peaks[:]

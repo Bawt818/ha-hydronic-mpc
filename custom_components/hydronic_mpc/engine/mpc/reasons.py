@@ -1,7 +1,7 @@
 """Unhealthy-sensor fallback, per-zone heating reason classifier, and schedule phase summary."""
 from __future__ import annotations
 
-from .bounds import ComfortBounds, HeatingContext
+from .bounds import ComfortBounds, HeatingContext, is_cold_keep_open_eligible
 
 
 def apply_unhealthy_fallback(
@@ -73,6 +73,7 @@ def classify_zone_reasons(
                 if (ctx.schedule_enabled and bounds.pv_cov_h[0] > 0.25 and z.pv_precharge_max_c > 0.0)
                 else min(bounds.high_h[0][i], bounds.comfort_h[0][i])
             )
+            mid_close_peak_ceil_i = bounds.high_h[0][i] + (0.08 if in_ramp_i else 0.0)
             if (
                 ctx.schedule_enabled
                 and (ctx.use_zone_sched or bounds.phase_h[0] == "day")
@@ -103,11 +104,12 @@ def classify_zone_reasons(
                         and ctx.is_heating_now
                         and ctx.cur_vec[i]
                         and ctx.cur_ops[i] < mid_close_ceil_i
-                        and coast_peak_i <= bounds.high_h[0][i]
+                        and coast_peak_i <= mid_close_peak_ceil_i
                     )
                     and not (ctx.post_dhw_frac > 0.0 and not ctx.is_heating_now and not ctx.is_dhw_now)
                     and not (
                         ctx.is_cold_cloudy
+                        and is_cold_keep_open_eligible(ctx, bounds, i)
                         and (ctx.cur_vec[i] or ctx.cur_ops[i] < bounds.comfort_h[0][i])
                         and max(ctx.cur_ops[i], coast_peak_i) <= bounds.comfort_h[0][i] + 0.20
                     )
@@ -124,7 +126,7 @@ def classify_zone_reasons(
                 and ctx.cur_vec[i]
                 and ctx.cur_ops[i] >= bounds.low_h[0][i]
                 and ctx.cur_ops[i] < mid_close_ceil_i
-                and coast_peak_i <= bounds.high_h[0][i]
+                and coast_peak_i <= mid_close_peak_ceil_i
                 and (not in_ramp_i or ctx.cur_ops[i] >= bounds.comfort_h[0][i] - tuning.deadband_c)
             ):
                 zone_reasons[z.id] = "mid_cycle_hold"
@@ -132,6 +134,7 @@ def classify_zone_reasons(
                 zone_reasons[z.id] = "post_dhw_align"
             elif (
                 ctx.is_cold_cloudy
+                and is_cold_keep_open_eligible(ctx, bounds, i)
                 and (ctx.cur_vec[i] or ctx.cur_ops[i] < bounds.comfort_h[0][i])
                 and max(ctx.cur_ops[i], coast_peak_i) <= bounds.comfort_h[0][i] + 0.20
             ):

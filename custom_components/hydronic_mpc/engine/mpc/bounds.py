@@ -854,3 +854,26 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
         has_pv_in_horizon=any(cov > 0.25 for cov in pv_cov_h),
         eco_co_open_i=eco_co_open_i,
     )
+
+
+def is_cold_keep_open_eligible(
+    ctx: HeatingContext,
+    bounds: ComfortBounds,
+    i: int,
+) -> bool:
+    """Return True if zone i's schedule/step-down state allows cold_keep_open."""
+    if not ctx.schedule_enabled:
+        return True
+    if (not bounds.is_mode_eco_h[0][i]) and (
+        not bounds.has_setback_i[i]
+        or (
+            (
+                ctx.zone_schedule_h[0][i].hrs_to_step_down is None
+                or ctx.zone_schedule_h[0][i].hrs_to_step_down > 1.5
+            )
+            if ctx.use_zone_sched and ctx.zone_schedule_h is not None
+            else bounds.hrs_to_night_h[0] > 1.5
+        )
+    ):
+        return True
+    return ctx.is_heating_now and not bounds.has_setback_i[i]
