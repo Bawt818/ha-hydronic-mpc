@@ -18,7 +18,11 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .coordinator import HydronicMPCCoordinator, CoordinatorData
-from .engine.gain_persistence import blended_survival, effective_tau_h
+from .engine.gain_persistence import (
+    blended_survival,
+    effective_release_tau_s,
+    effective_tau_h,
+)
 from .engine.models import ZoneConfig
 from .engine.observer import (
     SOLAR_MULT_MAX,
@@ -158,6 +162,13 @@ def _zone_internal_gain_attrs(
         has_history = bool(
             prof is not None and prof.n_eff > 0.0 and prof.survival_probs
         )
+        rel_tau_min = round(effective_release_tau_s(gain, prof) / 60.0, 1)
+        if gain.thermal_lag_min is not None:
+            rel_source = "manual"
+        elif prof is not None and prof.learned_tau_release_s is not None:
+            rel_source = "learned"
+        else:
+            rel_source = "default"
         sources[gain.id] = {
             "name": gain.name,
             "live_w": round(live_total * share, 1),
@@ -167,6 +178,8 @@ def _zone_internal_gain_attrs(
             "survival_2h": round(blended_survival(prof, 2.0, p_fallback), 3),
             "survival_4h": round(blended_survival(prof, 4.0, p_fallback), 3),
             "effective_tau_h": round(effective_tau_h(prof, p_fallback), 2),
+            "release_tau_min": rel_tau_min,
+            "release_tau_source": rel_source,
             "n_eff": round(prof.n_eff, 1) if prof is not None else 0.0,
             "predict_habitual": bool(gain.predict_habitual),
             "mode": "history+prior" if has_history else "prior_only",

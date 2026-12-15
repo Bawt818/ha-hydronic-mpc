@@ -479,3 +479,128 @@ def test_radiant_gain_thermal_split_horizon_and_schema():
     )
     assert p_true["is_radiant"] is True
     assert GainConfig.from_dict(p_true).is_radiant is True
+
+
+def test_release_tau_precedence_and_profile_roundtrip():
+    from engine.gain_persistence import (
+        DEFAULT_POWER_GAIN_TAU_S,
+        DEFAULT_RADIANT_GAIN_TAU_S,
+        default_release_tau_s,
+        effective_release_tau_s,
+    )
+
+    g_pow = GainConfig(id="g1", name="Coffee", zone_id="living", entity_id="sensor.coffee")
+    g_rad = GainConfig(
+        id="g2", name="Fire", zone_id="living", entity_id="binary_sensor.fire", is_radiant=True
+    )
+    g_step = GainConfig(
+        id="g3", name="PC", zone_id="kuba", entity_id="binary_sensor.pc", gain_type="state_step"
+    )
+    g_man = GainConfig(
+        id="g4",
+        name="Manual",
+        zone_id="living",
+        entity_id="sensor.man",
+        thermal_lag_min=90.0,
+    )
+    assert default_release_tau_s(g_pow) == DEFAULT_POWER_GAIN_TAU_S
+    assert default_release_tau_s(g_rad) == DEFAULT_RADIANT_GAIN_TAU_S
+    assert default_release_tau_s(g_step) == 0.0
+    assert default_release_tau_s(g_man) == 5400.0
+
+    prof = GainPersistenceProfile(
+        gain_id="g1",
+        entity_id="sensor.coffee",
+        active_threshold_w=20.0,
+        p_active_w=1200.0,
+        n_eff=10.0,
+        days_observed=10.0,
+        duty_cycle=0.05,
+        learned_tau_release_s=4500.0,
+        tau_release_n_events=6,
+    )
+    assert effective_release_tau_s(g_pow, prof) == 4500.0
+    # Manual override wins over learned
+    assert effective_release_tau_s(g_man, prof) == 5400.0
+
+    restored = GainPersistenceProfile.from_dict(prof.to_dict())
+    assert restored.learned_tau_release_s == 4500.0
+    assert restored.tau_release_n_events == 6
+
+
+def test_learn_gain_release_tau_s_slow_fast_flat_and_confounded():
+    from engine.gain_persistence import _ema_series, learn_gain_release_tau_s
+
+    gain = GainConfig(id="coffee", name="Coffee", zone_id="living", entity_id="sensor.coffee")
+    step_s = 300.0
+    n_bins = 6 * 288  # 6 days at 5-min grid
+    ts = [1700000000.0 + i * step_s for i in range(n_bins)]
+    raw = [0.0] * n_bins
+    # 6 isolated 15-min (3-bin) 1200W pulses spaced 1 day apart
+    for day in range(6):
+        start = day * 288 + 40
+        for k in range(3):
+            raw[start + k] = 1200.0
+
+    # Case 1: Slow true release (tau=5400s = 90m) vs default ref (1200s = 20m)
+    true_slow = _ema_series(raw, 5400.0, step_s)
+    ref_20m = _ema_series(raw, 1200.0, step_s)
+    # In EKF, d_bias absorbs (true_room_heat - modeled_heat)
+    dbias_slow = [-100.0 + (true_slow[i] - ref_20m[i]) for i in range(n_bins)]
+    learned_up, n_ev = learn_gain_release_tau_s(
+        gain, ts, raw, dbias_slow, step_s=step_s, active_threshold_w=20.0, prev_tau_s=1200.0
+    )
+    assert n_ev == 6
+    assert learned_up is not None and learned_up > 1800.0
+
+    # Case 2: Flat d_bias when prev_tau already matches truth -> no drift/oscillation
+    learned_flat, n_ev_flat = learn_gain_release_tau_s(
+        gain, ts, raw, [-100.0] * n_bins, step_s=step_s, active_threshold_w=20.0, prev_tau_s=4500.0
+    )
+    assert n_ev_flat == 6
+    assert learned_flat == 4500.0
+
+    # Case 3: Fast true release (tau=300s = 5m) vs prev_tau=1200s -> shifts downward
+    true_fast = _ema_series(raw, 300.0, step_s)
+    dbias_fast = [true_fast[i] - ref_20m[i] for i in range(n_bins)]
+    learned_down, _ = learn_gain_release_tau_s(
+        gain, ts, raw, dbias_fast, step_s=step_s, active_threshold_w=20.0, prev_tau_s=1200.0
+    )
+    assert learned_down is not None and learned_down < 1200.0
+
+    # Case 4: Confounded by another active gain -> events rejected (< 4 events) -> keeps prev_tau
+    other_active = [200.0] * n_bins
+    learned_conf, n_ev_conf = learn_gain_release_tau_s(
+        gain,
+        ts,
+        raw,
+        dbias_slow,
+        other_zone_watts_series=other_active,
+        step_s=step_s,
+        active_threshold_w=20.0,
+        prev_tau_s=1200.0,
+    )
+    assert n_ev_conf == 0
+    assert learned_conf == 1200.0
+
+
+def test_forecast_gain_watts_respects_release_tau_tail():
+    gain = GainConfig(id="coffee", name="Coffee", zone_id="living", entity_id="sensor.coffee")
+    prof = GainPersistenceProfile(
+        gain_id="coffee",
+        entity_id="sensor.coffee",
+        active_threshold_w=20.0,
+        p_active_w=1200.0,
+        n_eff=20.0,
+        days_observed=14.0,
+        duty_cycle=0.03,
+        survival_lags_h=[0.5, 1.0, 2.0, 4.0],
+        survival_probs=[0.10, 0.02, 0.0, 0.0],  # device turns off quickly
+        learned_tau_release_s=5400.0,  # 1.5h thermal release tail
+    )
+    w_1h = forecast_gain_watts(
+        gain, 600.0, prof, 1.0, datetime(2026, 12, 15, 17, 0, tzinfo=timezone.utc)
+    )
+    # Tail floor: 600 * exp(-1.0 / 1.5) ≈ 308 W, much larger than survival (~12 W)
+    assert w_1h > 250.0
+

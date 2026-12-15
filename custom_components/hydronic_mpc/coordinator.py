@@ -5,6 +5,7 @@ import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import logging
+import math
 from typing import Any, Callable
 
 from homeassistant.config_entries import ConfigEntry
@@ -408,6 +409,20 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 if prof.entity_id == gcfg.entity_id:
                     loaded_profiles[gcfg.id] = prof
             self.gain_profiles = loaded_profiles
+        raw_ema = stored.get("power_gain_ema")
+        if isinstance(raw_ema, dict):
+            valid_gids = {g.id for g in self.system_config.gains}
+            loaded_ema: dict[str, float] = {}
+            for gid, val in raw_ema.items():
+                if str(gid) not in valid_gids:
+                    continue
+                try:
+                    fval = float(val)
+                    if math.isfinite(fval) and fval >= 0.0:
+                        loaded_ema[str(gid)] = fval
+                except (TypeError, ValueError):
+                    continue
+            self._power_gain_ema = loaded_ema
         self.duty_learner = DutyCycleLearner.from_dict(
             stored.get("duty_cycle"),
             self.system_config.tuning.heat_source_profile.source_type,
@@ -464,6 +479,11 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 "last_calibration_meta": self.last_calibration_meta,
                 "gain_profiles": {
                     gid: prof.to_dict() for gid, prof in self.gain_profiles.items()
+                },
+                "power_gain_ema": {
+                    gid: round(float(val), 2)
+                    for gid, val in self._power_gain_ema.items()
+                    if math.isfinite(val) and val >= 0.0
                 },
                 "duty_cycle": self.duty_learner.to_dict(),
                 "zone_probes": {
@@ -569,6 +589,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             self.system_config.gains,
             ema_state=self._power_gain_ema,
             dt_s=dt_s,
+            gain_profiles=self.gain_profiles,
         )
 
     def _read_internal_gains_per_source(
@@ -580,6 +601,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             self.system_config.gains,
             ema_state=self._power_gain_ema,
             dt_s=dt_s,
+            gain_profiles=self.gain_profiles,
         )
 
     def _maybe_schedule_gain_profile_refresh(self, now_ts: float) -> None:
@@ -603,6 +625,22 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             return
         self._gain_profiles_last_attempt_ts = now_ts
         local_tz_name = getattr(self.hass.config, "time_zone", None)
+        zone_dbias_eids: dict[str, str] = {}
+        try:
+            from homeassistant.helpers import entity_registry as er
+
+            ent_reg = er.async_get(self.hass)
+            entry_id = getattr(self.entry, "entry_id", None)
+            if ent_reg is not None and entry_id:
+                for z in self.system_config.zones:
+                    eid = ent_reg.async_get_entity_id(
+                        "sensor", DOMAIN, f"{entry_id}_{z.id}_disturbance_bias_w"
+                    )
+                    if eid:
+                        zone_dbias_eids[z.id] = eid
+        except Exception:  # pragma: no cover - optional in mocked unit tests
+            pass
+        existing_profs = dict(self.gain_profiles)
 
         async def _run_refresh() -> None:
             try:
@@ -610,6 +648,8 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                     self.hass,
                     list(self.system_config.gains),
                     local_tz_name=local_tz_name,
+                    zone_dbias_eids=zone_dbias_eids or None,
+                    existing_profiles=existing_profs,
                 )
                 if refreshed:
                     self.gain_profiles = refreshed

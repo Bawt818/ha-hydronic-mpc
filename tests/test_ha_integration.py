@@ -4777,6 +4777,93 @@ def test_config_and_options_flow_catch_invalid_history_start():
     asyncio.run(_run())
 
 
+def test_power_gain_ema_persistence_and_per_source_tau():
+    """Coordinator persists _power_gain_ema and applies per-source learned_tau_release_s."""
+    states_map = {
+        "sensor.t_out": ("2.0", {}),
+        "sensor.t_liv": ("21.5", {}),
+        "switch.liv_1": ("off", {}),
+        "sensor.coffee_w": ("0.0", {"unit_of_measurement": "W"}),
+        "binary_sensor.pc_on": ("on", {}),
+    }
+
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        gp_mod = importlib.import_module("custom_components.hydronic_mpc.engine.gain_persistence")
+        sensor_mod = importlib.import_module("custom_components.hydronic_mpc.sensor")
+
+        hass = HomeAssistant(states_map)
+        hass.data = {}
+        entry = ConfigEntry(
+            "entry_gain_ema",
+            {
+                "hub_name": "Hydronic Coupled MPC",
+                "outdoor_temp_entity": "sensor.t_out",
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.t_liv",
+                        "valve_entities": ["switch.liv_1"],
+                    }
+                ],
+                "gains": [
+                    {
+                        "id": "coffee",
+                        "name": "Coffee",
+                        "zone_id": "living",
+                        "entity_id": "sensor.coffee_w",
+                        "gain_type": "power_sensor",
+                    },
+                    {
+                        "id": "pc",
+                        "name": "PC",
+                        "zone_id": "living",
+                        "entity_id": "binary_sensor.pc_on",
+                        "gain_type": "state_step",
+                        "fixed_watts": 200.0,
+                        "active_states": ["on"],
+                    },
+                ],
+            },
+        )
+        coord1 = coord_mod.HydronicMPCCoordinator(hass, entry)
+        coord1.gain_profiles["coffee"] = gp_mod.GainPersistenceProfile(
+            gain_id="coffee",
+            entity_id="sensor.coffee_w",
+            active_threshold_w=20.0,
+            p_active_w=1200.0,
+            n_eff=10.0,
+            days_observed=10.0,
+            duty_cycle=0.05,
+            learned_tau_release_s=5400.0,
+            tau_release_n_events=6,
+        )
+        coord1._power_gain_ema["coffee"] = 600.0
+
+        q_int, per_gain = coord1._read_internal_gains_per_source(dt_s=300.0)
+        # 600 * exp(-300/5400) ≈ 567.6 W for coffee; 200 W instant for state_step PC
+        assert 560.0 < per_gain["coffee"] < 575.0
+        assert per_gain["pc"] == 200.0
+        assert 760.0 < q_int["living"] < 775.0
+
+        await coord1.async_save_storage()
+        coord2 = coord_mod.HydronicMPCCoordinator(hass, entry)
+        await coord2.async_load_storage()
+        assert abs(coord2._power_gain_ema["coffee"] - per_gain["coffee"]) < 0.05
+
+        coord2._last_gain_watts = per_gain
+        attrs = sensor_mod._zone_internal_gain_attrs(coord2, None, "living")
+        assert attrs["sources"]["coffee"]["release_tau_min"] == 90.0
+        assert attrs["sources"]["coffee"]["release_tau_source"] == "learned"
+        assert attrs["sources"]["pc"]["release_tau_min"] == 0.0
+        assert attrs["sources"]["pc"]["release_tau_source"] == "default"
+
+    asyncio.run(_run())
+
+
+
 
 
 

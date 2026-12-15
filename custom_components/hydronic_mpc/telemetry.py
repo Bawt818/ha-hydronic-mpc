@@ -1,13 +1,14 @@
 """Home Assistant state and telemetry readers for Hydronic Coupled MPC."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 import math
 from typing import Any
 
 from homeassistant.core import HomeAssistant
 
+from .engine.gain_persistence import GainPersistenceProfile, effective_release_tau_s
 from .engine.models import (
     GainConfig,
     SystemConfig,
@@ -202,6 +203,39 @@ def read_shutter_closures(
 RADIANT_GAIN_EMA_TAU_S = 2700.0
 
 
+def _resolve_gain_alpha(
+    gain: GainConfig,
+    gain_profiles: Mapping[str, GainPersistenceProfile] | None,
+    dt_s: float,
+    ema_tau_s: float,
+    radiant_ema_tau_s: float,
+) -> float | None:
+    """Return EMA alpha for a gain, or None when release lag is instantaneous (<60s)."""
+    if gain.thermal_lag_min is not None or (
+        gain_profiles is not None and gain.id in gain_profiles
+    ):
+        tau_s = effective_release_tau_s(
+            gain, gain_profiles.get(gain.id) if gain_profiles else None
+        )
+    elif gain.is_radiant:
+        tau_s = radiant_ema_tau_s
+    elif gain.gain_type == "power_sensor":
+        tau_s = ema_tau_s
+    else:
+        tau_s = 0.0
+    if tau_s < 60.0:
+        return None
+    return 1.0 - math.exp(-max(1.0, dt_s) / tau_s)
+
+
+def _prune_stale_ema(ema_state: dict[str, float], gains: Sequence[GainConfig]) -> None:
+    """Drop EMA entries whose gain IDs are no longer configured."""
+    valid_ids = {g.id for g in gains}
+    for stale_id in list(ema_state):
+        if stale_id not in valid_ids:
+            del ema_state[stale_id]
+
+
 def read_internal_gains_split(
     hass: HomeAssistant,
     zones: Sequence[ZoneConfig],
@@ -211,41 +245,35 @@ def read_internal_gains_split(
     ema_tau_s: float = 1200.0,
     burst_thresh_w: float = 300.0,
     radiant_ema_tau_s: float = RADIANT_GAIN_EMA_TAU_S,
+    gain_profiles: Mapping[str, GainPersistenceProfile] | None = None,
 ) -> tuple[dict[str, float], dict[str, float]]:
     """Return (total_watts, fast_burst_watts) per zone for observer vs. horizon decay.
 
-    Power sensors are low-pass filtered with a 20-minute EMA (when ``ema_state`` is
-    provided) to reflect appliance cavity thermal lag while preserving total Wh, and
-    excess above ``burst_thresh_w`` (300 W) decays quickly (10-min tau) in the MPC horizon.
-    Radiant gains (e.g. fireplaces/stoves) use a 45-minute EMA for warm-up and ember cooldown.
+    Gains with a thermal release lag (>= 60s) are low-pass filtered with a first-order
+    energy-conserving reservoir (when ``ema_state`` is provided), and excess above
+    ``burst_thresh_w`` (300 W) decays quickly (10-min tau) in the MPC horizon.
     """
     q_int: dict[str, float] = {z.id: 0.0 for z in zones}
     q_burst: dict[str, float] = {z.id: 0.0 for z in zones}
     if ema_state is not None:
-        active_ema_ids = {
-            g.id for g in gains if g.gain_type == "power_sensor" or g.is_radiant
-        }
-        for stale_id in list(ema_state):
-            if stale_id not in active_ema_ids:
-                del ema_state[stale_id]
-        alpha_pow = 1.0 - math.exp(-max(1.0, dt_s) / max(60.0, ema_tau_s))
-        alpha_rad = 1.0 - math.exp(-max(1.0, dt_s) / max(60.0, radiant_ema_tau_s))
-    else:
-        alpha_pow = 1.0
-        alpha_rad = 1.0
+        _prune_stale_ema(ema_state, gains)
 
     for gain in gains:
         w = 0.0
         w_burst = 0.0
+        alpha_g = (
+            _resolve_gain_alpha(gain, gain_profiles, dt_s, ema_tau_s, radiant_ema_tau_s)
+            if ema_state is not None
+            else None
+        )
         if gain.gain_type == "power_sensor":
             p = read_float(hass, gain.entity_id)
             raw_w = p * gain.efficiency if (p is not None and p > 0.0) else 0.0
-            if ema_state is not None:
+            if ema_state is not None and alpha_g is not None:
                 if gain.id not in ema_state:
                     w = min(raw_w, burst_thresh_w)
                 else:
                     prev_w = ema_state[gain.id]
-                    alpha_g = alpha_rad if gain.is_radiant else alpha_pow
                     w = prev_w + alpha_g * (raw_w - prev_w)
                 ema_state[gain.id] = w
             else:
@@ -258,12 +286,12 @@ def read_internal_gains_split(
                 if st in [s.lower() for s in gain.active_states]
                 else 0.0
             )
-            if gain.is_radiant and ema_state is not None:
+            if ema_state is not None and alpha_g is not None:
                 if gain.id not in ema_state:
                     w = raw_w
                 else:
                     prev_w = ema_state[gain.id]
-                    w = prev_w + alpha_rad * (raw_w - prev_w)
+                    w = prev_w + alpha_g * (raw_w - prev_w)
                 ema_state[gain.id] = w
             else:
                 w = raw_w
@@ -291,38 +319,24 @@ def read_internal_gains_per_source(
     dt_s: float = 300.0,
     ema_tau_s: float = 1200.0,
     radiant_ema_tau_s: float = RADIANT_GAIN_EMA_TAU_S,
+    gain_profiles: Mapping[str, GainPersistenceProfile] | None = None,
 ) -> tuple[dict[str, float], dict[str, float]]:
-    """Return (q_int_per_zone, per_gain_watts) using 20-min EMA on power sensors and 45-min EMA on radiant gains."""
+    """Return (q_int_per_zone, per_gain_watts) using per-source thermal release EMA."""
     q_int: dict[str, float] = {z.id: 0.0 for z in zones}
     per_gain: dict[str, float] = {}
     if ema_state is not None:
-        active_ema_ids = {
-            g.id for g in gains if g.gain_type == "power_sensor" or g.is_radiant
-        }
-        for stale_id in list(ema_state):
-            if stale_id not in active_ema_ids:
-                del ema_state[stale_id]
-        alpha_pow = 1.0 - math.exp(-max(1.0, dt_s) / max(60.0, ema_tau_s))
-        alpha_rad = 1.0 - math.exp(-max(1.0, dt_s) / max(60.0, radiant_ema_tau_s))
-    else:
-        alpha_pow = 1.0
-        alpha_rad = 1.0
+        _prune_stale_ema(ema_state, gains)
 
     for gain in gains:
         w = 0.0
+        alpha_g = (
+            _resolve_gain_alpha(gain, gain_profiles, dt_s, ema_tau_s, radiant_ema_tau_s)
+            if ema_state is not None
+            else None
+        )
         if gain.gain_type == "power_sensor":
             p = read_float(hass, gain.entity_id)
             raw_w = p * gain.efficiency if (p is not None and p > 0.0) else 0.0
-            if ema_state is not None:
-                if gain.id not in ema_state:
-                    w = raw_w
-                else:
-                    prev_w = ema_state[gain.id]
-                    alpha_g = alpha_rad if gain.is_radiant else alpha_pow
-                    w = prev_w + alpha_g * (raw_w - prev_w)
-                ema_state[gain.id] = w
-            else:
-                w = raw_w
         else:
             st = read_str(hass, gain.entity_id).lower()
             raw_w = (
@@ -330,15 +344,15 @@ def read_internal_gains_per_source(
                 if st in [s.lower() for s in gain.active_states]
                 else 0.0
             )
-            if gain.is_radiant and ema_state is not None:
-                if gain.id not in ema_state:
-                    w = raw_w
-                else:
-                    prev_w = ema_state[gain.id]
-                    w = prev_w + alpha_rad * (raw_w - prev_w)
-                ema_state[gain.id] = w
-            else:
+        if ema_state is not None and alpha_g is not None:
+            if gain.id not in ema_state:
                 w = raw_w
+            else:
+                prev_w = ema_state[gain.id]
+                w = prev_w + alpha_g * (raw_w - prev_w)
+            ema_state[gain.id] = w
+        else:
+            w = raw_w
 
         per_gain[gain.id] = max(0.0, w)
         if w <= 1e-6:

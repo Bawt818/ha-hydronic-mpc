@@ -78,6 +78,7 @@ class GainConfig:
     secondary_fraction: float = 0.0
     predict_habitual: bool = False
     is_radiant: bool = False
+    thermal_lag_min: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -89,6 +90,15 @@ class GainConfig:
             active_states = [s.strip() for s in raw_states.split(",") if s.strip()]
         else:
             active_states = [str(s).strip() for s in raw_states if str(s).strip()]
+        raw_lag = data.get("thermal_lag_min")
+        thermal_lag_min: float | None = None
+        if raw_lag is not None:
+            try:
+                lag_val = float(raw_lag)
+                if lag_val >= 0.0:
+                    thermal_lag_min = lag_val
+            except (TypeError, ValueError):
+                pass
         return cls(
             id=str(data["id"]),
             name=str(data["name"]),
@@ -102,6 +112,7 @@ class GainConfig:
             secondary_fraction=float(data.get("secondary_fraction", 0.0)),
             predict_habitual=bool(data.get("predict_habitual", False)),
             is_radiant=bool(data.get("is_radiant", False)),
+            thermal_lag_min=thermal_lag_min,
         )
 
 
