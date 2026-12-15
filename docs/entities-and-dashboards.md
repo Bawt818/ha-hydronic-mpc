@@ -61,7 +61,7 @@ Hydronic Coupled MPC creates **one central Hub device** and **one Device per con
 | **Operative Temperature** | `°C` | Feels-like comfort temperature combining air, slab, cold wall/window radiant chill, and optional humidity. |
 | **Solar Gain** | `W` | Estimated instantaneous solar heat entering this zone's windows (after shading & shutter attenuation). |
 | **UFH Power** | `W` | Estimated hydronic heat power currently entering this zone's slab (0 W during DHW or idle). |
-| **Internal Gain** | `W` | Total heat from mapped internal gain entities (plus any secondary bleed into this zone). |
+| **Internal Gain** | `W` | Total heat from mapped internal gain entities (plus any secondary bleed into this zone). Per-source `sources` attributes include `live_w`, `p_active_w`, `survival_2h`, `survival_4h`, `effective_tau_h`, `release_tau_min`, `release_tau_source` (`manual` / `learned` / `default`), and `n_eff`. |
 | **Disturbance Bias** | `W` | Unmeasured heat gain/loss tracked by the EKF (e.g., open windows, guests, cooking, unmapped appliances). |
 | **Decision Reason** | string | Short reason code explaining the current valve recommendation (see table below). Attributes include `recommended_valve`, `effective_lower_c`, `effective_upper_c`, `coast_6h_peak_c`, `schedule_phase`, `schedule_source`, `next_schedule_change`, and `zone_probe` (when an active SysID probe is running). |
 | **Envelope Loss Scale** *(diagnostic)* | factor | Numeric `EntityCategory.DIAGNOSTIC` sensor (`u_out_scale`, Long-Term Statistics enabled) tracking online envelope heat-loss adaptation (`[0.65, 1.45]`). Attributes: `base_u_out_wk`, `effective_u_out_wk`, `bounds`, `adaptation_status`, `d_bias_baseline_w`. |
