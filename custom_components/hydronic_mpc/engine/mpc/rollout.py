@@ -8,7 +8,7 @@ from ..thermal import (
     eval_pass_through_weight,
     step_thermal_model_prepared,
 )
-from .bounds import ComfortBounds, HeatingContext
+from .bounds import ComfortBounds, HeatingContext, is_cold_keep_open_eligible
 from .horizon import pad_to_safe_flow
 
 
@@ -235,12 +235,15 @@ def _score_candidate_terminal(
     cand: list[bool],
     peaks: list[float],
     any_open: bool,
+    overheats_6h: list[bool] | None = None,
 ) -> float:
     """Compute candidate-level bonuses and hydraulic/dwell/mid-cycle penalties."""
     config = ctx.config
     tuning = config.tuning
     n = len(config.zones)
     cost = 0.0
+    if overheats_6h is None:
+        overheats_6h = [peaks[i] > bounds.high_h[0][i] for i in range(n)]
 
     # Cold & cloudy keep-open bonus for non-overheating zones
     if ctx.is_cold_cloudy:
@@ -250,24 +253,7 @@ def _score_candidate_terminal(
             if u
             and max(ctx.cur_ops[i], peaks[i]) <= bounds.comfort_h[0][i] + 0.20
             and (ctx.cur_vec[i] or ctx.cur_ops[i] < bounds.comfort_h[0][i])
-            and (
-                not ctx.schedule_enabled
-                or (
-                    (not bounds.is_mode_eco_h[0][i])
-                    and (
-                        not bounds.has_setback_i[i]
-                        or (
-                            (
-                                ctx.zone_schedule_h[0][i].hrs_to_step_down is None
-                                or ctx.zone_schedule_h[0][i].hrs_to_step_down > 1.5
-                            )
-                            if ctx.use_zone_sched and ctx.zone_schedule_h is not None
-                            else bounds.hrs_to_night_h[0] > 1.5
-                        )
-                    )
-                )
-                or (ctx.is_heating_now and not bounds.has_setback_i[i])
-            )
+            and is_cold_keep_open_eligible(ctx, bounds, i)
         )
         cost -= tuning.cold_keep_open_bonus * (non_overheat_open_w / ctx.max_ctrl_w)
 
@@ -341,7 +327,8 @@ def _score_candidate_terminal(
             (ctx.cur_ops[i] <= bounds.high_h[0][i])
             if ctx.cur_vec[i]
             else (
-                max(ctx.cur_ops[i], peaks[i]) <= bounds.high_h[0][i]
+                ctx.cur_ops[i] <= bounds.high_h[0][i]
+                and not overheats_6h[i]
                 and (
                     ctx.cur_ops[i] < bounds.comfort_h[0][i]
                     or (pv_active_0 and z.pv_precharge_max_c > 0.0)
@@ -704,7 +691,7 @@ def evaluate_candidates(
 
             prev_ops = step_ops
 
-        cost += _score_candidate_terminal(ctx, bounds, cand, peaks, any_open)
+        cost += _score_candidate_terminal(ctx, bounds, cand, peaks, any_open, overheats_6h)
 
         if not any_open:
             coast_peaks = peaks[:]

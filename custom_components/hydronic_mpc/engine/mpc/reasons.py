@@ -1,7 +1,7 @@
 """Unhealthy-sensor fallback, per-zone heating reason classifier, and schedule phase summary."""
 from __future__ import annotations
 
-from .bounds import ComfortBounds, HeatingContext
+from .bounds import ComfortBounds, HeatingContext, is_cold_keep_open_eligible
 
 
 def apply_unhealthy_fallback(
@@ -22,29 +22,6 @@ def apply_unhealthy_fallback(
         else:
             final_valves[z.id] = best_vec[i]
     return final_valves
-
-
-def _is_cold_keep_open_eligible(
-    ctx: HeatingContext,
-    bounds: ComfortBounds,
-    i: int,
-) -> bool:
-    """Match rollout cold_keep_open schedule/step-down eligibility for reason classification."""
-    if not ctx.schedule_enabled:
-        return True
-    if (not bounds.is_mode_eco_h[0][i]) and (
-        not bounds.has_setback_i[i]
-        or (
-            (
-                ctx.zone_schedule_h[0][i].hrs_to_step_down is None
-                or ctx.zone_schedule_h[0][i].hrs_to_step_down > 1.5
-            )
-            if ctx.use_zone_sched and ctx.zone_schedule_h is not None
-            else bounds.hrs_to_night_h[0] > 1.5
-        )
-    ):
-        return True
-    return ctx.is_heating_now and not bounds.has_setback_i[i]
 
 
 def classify_zone_reasons(
@@ -132,7 +109,7 @@ def classify_zone_reasons(
                     and not (ctx.post_dhw_frac > 0.0 and not ctx.is_heating_now and not ctx.is_dhw_now)
                     and not (
                         ctx.is_cold_cloudy
-                        and _is_cold_keep_open_eligible(ctx, bounds, i)
+                        and is_cold_keep_open_eligible(ctx, bounds, i)
                         and (ctx.cur_vec[i] or ctx.cur_ops[i] < bounds.comfort_h[0][i])
                         and max(ctx.cur_ops[i], coast_peak_i) <= bounds.comfort_h[0][i] + 0.20
                     )
@@ -157,7 +134,7 @@ def classify_zone_reasons(
                 zone_reasons[z.id] = "post_dhw_align"
             elif (
                 ctx.is_cold_cloudy
-                and _is_cold_keep_open_eligible(ctx, bounds, i)
+                and is_cold_keep_open_eligible(ctx, bounds, i)
                 and (ctx.cur_vec[i] or ctx.cur_ops[i] < bounds.comfort_h[0][i])
                 and max(ctx.cur_ops[i], coast_peak_i) <= bounds.comfort_h[0][i] + 0.20
             ):

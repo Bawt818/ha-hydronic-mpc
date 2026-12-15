@@ -2235,12 +2235,12 @@ def test_closed_zone_above_comfort_not_drafted_as_flow_buddy():
     )
     # Living is closed at cur_op > comfort (22.6) and <= high_h (22.75) with warm slab so it won't need heat in 8h;
     # Office is cold (< low_h 22.15).
-    obs = CoupledThermalObserver(cfg, {"living": 22.85, "office": 21.80})
-    obs.t_slab = [23.25, 21.85]
+    obs = CoupledThermalObserver(cfg, {"living": 22.75, "office": 21.80})
+    obs.t_slab = [23.00, 21.85]
     t0 = datetime(2026, 12, 14, 17, 45, tzinfo=timezone.utc)  # 18:45 CET
     fc = [ForecastStep(t0 + timedelta(hours=h), 4.0, 95.0, "cloudy") for h in range(1, 9)]
-    tel = _make_telemetry(t0, outdoor_temp=4.0, living_temp=22.85, office_temp=21.80)
-    tel.zone_temps = {"living": 22.85, "office": 21.80}
+    tel = _make_telemetry(t0, outdoor_temp=4.0, living_temp=22.75, office_temp=21.80)
+    tel.zone_temps = {"living": 22.75, "office": 21.80}
     sched_h = [
         [
             ZoneScheduleStep(mode="comfort", target_c=22.6, hrs_to_step_down=4.25),
@@ -2264,6 +2264,7 @@ def test_closed_zone_above_comfort_not_drafted_as_flow_buddy():
     )
     assert dec.recommended_valves["living"] is False
     assert dec.recommended_valves["office"] is True
+    assert dec.zone_reasons["living"] != "overheat_guard"
 
 
 def test_morning_eco_co_open_zone_not_closed_mid_cycle_by_allow_night_close():
@@ -2371,9 +2372,9 @@ def test_ramp_mid_cycle_hold_tolerates_small_peak_graze():
         min_active_flow_weight=0.0,
         pv_installed_kwp=0.0,
     )
-    # Living is open mid-cycle in ramp (21.92 < comfort 22.0), with slab warm enough to graze ~22.04 (< 22.08).
+    # Living is open mid-cycle in ramp (< comfort 22.0), with slab warm enough to graze ~22.05 (<= 22.08).
     obs = CoupledThermalObserver(cfg, {"living": 22.02, "office": 22.25})
-    obs.t_slab = [22.45, 22.35]
+    obs.t_slab = [22.95, 22.35]
     t0 = datetime(2026, 12, 14, 11, 0, tzinfo=timezone.utc)  # 12:00 CET
     fc = [ForecastStep(t0 + timedelta(hours=h), 2.0, 95.0, "cloudy") for h in range(1, 9)]
     tel = TelemetrySnapshot(
@@ -2423,6 +2424,7 @@ def test_ramp_mid_cycle_hold_tolerates_small_peak_graze():
         adaptive_cold_setback=False,
     )
     assert abs(dec.effective_upper_target_c["living"] - 22.0) < 0.005
+    assert 22.0 < dec.predicted_6h_peak_c["living"] <= 22.08
     assert dec.recommended_valves["living"] is True
 
 
@@ -2488,6 +2490,50 @@ def test_down_1h_closed_setback_zone_stays_closed_and_reasons_align():
         [False, False],
     )
     assert reasons["office"] != "cold_keep_open"
+
+
+def test_closed_ramp_zone_with_future_comfort_peak_keeps_flow_credit():
+    """Closed zone in ramp->comfort with peaks > high_h[0] and overheats_6h=False keeps flow credit."""
+    from datetime import timedelta
+    from engine.mpc.bounds import build_comfort_bounds, build_heating_context
+    from engine.mpc.rollout import _score_candidate_terminal
+    from engine.schedule import ZoneScheduleStep
+
+    cfg, _ = _make_two_zone_system(
+        deadband_c=0.15,
+        min_active_flow_weight=4.5,
+        min_flow_penalty=0.20,
+        switch_penalty=0.02,
+        pv_installed_kwp=0.0,
+    )
+    # Living (w=4.0) + Office (w=1.0) >= 4.5. Living is closed in ramp at 21.94 (< comfort 22.0, <= high_h[0] 22.0),
+    # and its 6h peak reaches 22.02 during later comfort (high_h[k]=22.15) so overheats_6h[0] is False.
+    obs = CoupledThermalObserver(cfg, {"living": 22.10, "office": 21.50})
+    obs.t_slab = [22.15, 21.55]
+    t0 = datetime(2026, 12, 14, 14, 30, tzinfo=timezone.utc)
+    tel = _make_telemetry(t0, outdoor_temp=2.0, living_temp=22.10, office_temp=21.50)
+    hours = [(t0 + timedelta(minutes=30 * k)).hour + (t0 + timedelta(minutes=30 * k)).minute / 60.0 for k in range(16)]
+    sched_h = [
+        [
+            ZoneScheduleStep(mode="eco" if k < 3 else "comfort", target_c=21.4 if k < 3 else 22.0, hrs_to_step_up=(3 - k) * 0.5 if k < 3 else None, next_up_target_c=22.0),
+            ZoneScheduleStep(mode="eco" if k < 3 else "comfort", target_c=21.4 if k < 3 else 22.0, hrs_to_step_up=(3 - k) * 0.5 if k < 3 else None, next_up_target_c=22.0),
+        ]
+        for k in range(16)
+    ]
+    ctx = build_heating_context(
+        cfg, obs, tel, [2.0] * 16, [[0.0, 0.0]] * 16, [[0.0, 0.0]] * 16, 0.0, hours, [0.0] * 16,
+        True, {"living": False, "office": False}, {"living": t0.timestamp() - 3600.0, "office": t0.timestamp() - 3600.0},
+        t0.timestamp(), zone_schedule_h=sched_h,
+    )
+    b = build_comfort_bounds(ctx)
+    assert ctx.cur_ops[0] < b.comfort_h[0][0]
+    assert b.high_h[0][0] == 22.0
+
+    # With overheats_6h=[False, False], [True, True] earns full flow credit (no min_flow_penalty).
+    # With overheats_6h=[True, False], [True, True] loses Living's flow credit and pays min_flow_penalty.
+    c_ok = _score_candidate_terminal(ctx, b, [True, True], [22.02, 21.80], True, [False, False])
+    c_oh = _score_candidate_terminal(ctx, b, [True, True], [22.02, 21.80], True, [True, False])
+    assert c_ok < c_oh - 0.10
 
 
 
