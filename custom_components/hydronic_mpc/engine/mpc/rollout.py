@@ -682,7 +682,8 @@ def evaluate_candidates(
                 p_frac_k = q_ctrl_k * inv_nom_hp
                 pv_c = pv_cov_h[k] if (schedule_enabled and has_pv_in_horizon) else 0.0
                 pf_k = price_factor_h[k] if has_price_var else 1.0
-                eff_price_k = (1.0 - pv_c) * pf_k + pv_c * 0.80
+                pv_eff_k = 0.80 * min(1.0, pf_k)
+                eff_price_k = (1.0 - pv_c) * pf_k + pv_c * pv_eff_k
                 cop_factor_k = cop_factor_h[k] if cop_factor_h is not None else 1.0
                 energy_w = tuning.price_weight if has_price_var else 0.04
                 cost += energy_w * (cop_factor_k * eff_price_k) * p_frac_k

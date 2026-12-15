@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone, tzinfo
+import math
 from typing import TYPE_CHECKING, Any, Mapping
 
 from .comfort import clamp
@@ -50,14 +51,14 @@ def _parse_float(val: Any) -> float | None:
         return None
     if isinstance(val, (int, float)):
         f = float(val)
-        return f if f == f else None  # guard NaN
+        return f if math.isfinite(f) else None
     if isinstance(val, str):
         s = val.strip()
         if s.lower() in _UNAVAILABLE_STATES:
             return None
         try:
             f = float(s)
-            return f if f == f else None
+            return f if math.isfinite(f) else None
         except ValueError:
             return None
     return None
@@ -133,23 +134,29 @@ def _extract_float_array_points(
     if not isinstance(arr, (list, tuple)) or len(arr) == 0:
         return []
     n = len(arr)
-    if n not in (24, 48, 96):
-        # Support arbitrary even divisions of 24h if >= 12 slots, else skip
-        if n < 12 or 1440 % n != 0:
-            return []
-    slot_minutes = 1440 // n
+    if n in (23, 24, 25):
+        slot_minutes = 60
+    elif n in (46, 48, 50):
+        slot_minutes = 30
+    elif n in (92, 96, 100):
+        slot_minutes = 15
+    elif n >= 12 and 1440 % n == 0:
+        slot_minutes = 1440 // n
+    else:
+        return []
     slot_td = timedelta(minutes=slot_minutes)
+    start_utc_base = day_midnight_local.astimezone(timezone.utc)
     out: list[PricePoint] = []
     for idx, raw in enumerate(arr):
         p = _parse_float(raw)
         if p is None:
             continue
-        start_local = day_midnight_local + idx * slot_td
-        end_local = start_local + slot_td
+        start_utc = start_utc_base + idx * slot_td
+        end_utc = start_utc + slot_td
         out.append(
             PricePoint(
-                start_utc=start_local.astimezone(timezone.utc),
-                end_utc=end_local.astimezone(timezone.utc),
+                start_utc=start_utc,
+                end_utc=end_utc,
                 price=p,
             )
         )

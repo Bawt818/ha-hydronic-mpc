@@ -79,7 +79,7 @@ from .engine.models import (
     ZoneConfig,
     ZoneEstimate,
 )
-from .engine.mpc.horizon import DHW_STATUSES as _DHW_STATUSES
+from .engine.mpc.horizon import DHW_STATUSES as _DHW_STATUSES, resolve_local_tz
 from .engine.observer import CoupledThermalObserver
 from .engine.optimizer import HydronicMPCOptimizer
 from .engine.pricing import PricePoint, parse_price_attributes
@@ -935,7 +935,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 if price_state is None:
                     price_source = "unavailable"
                 else:
-                    local_tz = datetime.now().astimezone().tzinfo
+                    local_tz = resolve_local_tz(getattr(self.hass.config, "time_zone", None))
                     price_current, price_forecast, price_source = parse_price_attributes(
                         price_state.state,
                         price_state.attributes,

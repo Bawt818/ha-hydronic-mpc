@@ -427,3 +427,128 @@ def test_hp_curve_price_boost_and_suppress():
     )
     assert res_suppress.recommended_offset_k == -2.0
     assert res_suppress.reason == "price_peak_suppress"
+
+
+def test_parse_rejects_nonfinite_and_handles_dst_arrays():
+    now_utc = datetime(2026, 3, 29, 10, 0, tzinfo=timezone.utc)
+    # Non-finite floats in state and forecast slots are rejected
+    cur_inf, pts_inf, src_inf = parse_price_attributes(
+        "inf",
+        {
+            "raw_today": [
+                {"start": "2026-03-29T10:00:00Z", "value": float("inf")},
+                {"start": "2026-03-29T11:00:00Z", "value": float("-inf")},
+                {"start": "2026-03-29T12:00:00Z", "value": float("nan")},
+                {"start": "2026-03-29T13:00:00Z", "value": 0.25},
+            ]
+        },
+        now_utc,
+        timezone.utc,
+    )
+    assert cur_inf is None
+    assert src_inf == "forecast"
+    assert len(pts_inf) == 1
+    assert pts_inf[0].price == 0.25
+
+    # DST spring-forward (23h) and fall-back (25h) hourly arrays, plus 92/100 15-min arrays
+    for count, expected_td in (
+        (23, timedelta(hours=1)),
+        (25, timedelta(hours=1)),
+        (92, timedelta(minutes=15)),
+        (100, timedelta(minutes=15)),
+    ):
+        _, pts_dst, src_dst = parse_price_attributes(0.15, {"today": [0.15] * count}, now_utc, timezone.utc)
+        assert src_dst == "forecast"
+        assert len(pts_dst) == count
+        for idx in range(count - 1):
+            assert (pts_dst[idx + 1].start_utc - pts_dst[idx].start_utc) == expected_td
+
+
+def test_pv_blending_with_cheap_and_negative_prices_and_eco_hold_reason():
+    from engine.mpc.bounds import build_comfort_bounds, build_heating_context
+    from engine.mpc.horizon import build_horizon_inputs
+    from engine.mpc.reasons import classify_zone_reasons
+    from engine.mpc.rollout import evaluate_candidates
+    from engine.schedule import ZoneScheduleStep
+
+    now_utc = datetime(2026, 1, 15, 12, 0, tzinfo=timezone.utc)
+    cfg = _make_system_config(price_weight=0.12, price_precharge_max_c=0.4)
+    obs = _make_observer(cfg, t_air=21.7, t_slab=22.1)
+    fc = _make_forecast(now_utc, hours=10, t_out=8.0)
+
+    # Negative price now (pf=0.0) followed by peak (pf>1.5)
+    pts_neg = [
+        PricePoint(now_utc + timedelta(hours=h), now_utc + timedelta(hours=h + 1), -0.05 if h < 2 else 0.40)
+        for h in range(8)
+    ]
+    tel_dark = TelemetrySnapshot(
+        timestamp_utc=now_utc,
+        zone_temps={"living": 21.7, "office": 21.7},
+        zone_humidities={},
+        valve_open={"living": True, "office": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=5000.0,
+        flow_in_temp=33.0,
+        flow_out_temp=29.0,
+        outdoor_temp=8.0,
+        pv_power_w=0.0,
+        price_current=-0.05,
+        price_forecast=pts_neg,
+        price_source="forecast",
+    )
+    tel_sunny = TelemetrySnapshot(
+        **{**tel_dark.__dict__, "pv_power_w": 4500.0}
+    )
+
+    t_out_h, q_sol_h, q_int_h, mean_ghi, hrs, pv_dark = build_horizon_inputs(
+        cfg, obs, tel_dark, fc, {"living": 0.0, "office": 0.0}, {"living": 0.0, "office": 0.0}, now_utc
+    )
+    _, _, _, _, _, pv_sunny = build_horizon_inputs(
+        cfg, obs, tel_sunny, fc, {"living": 0.0, "office": 0.0}, {"living": 0.0, "office": 0.0}, now_utc
+    )
+    ctx_dark = build_heating_context(
+        cfg, obs, tel_dark, t_out_h, q_sol_h, q_int_h, mean_ghi, hrs, pv_dark,
+        schedule_enabled=True,
+        current_valves={"living": True, "office": True},
+        last_change_ts={},
+        now_ts=now_utc.timestamp(),
+    )
+    ctx_sunny = build_heating_context(
+        cfg, obs, tel_sunny, t_out_h, q_sol_h, q_int_h, mean_ghi, hrs, pv_sunny,
+        schedule_enabled=True,
+        current_valves={"living": True, "office": True},
+        last_change_ts={},
+        now_ts=now_utc.timestamp(),
+    )
+    b_dark = build_comfort_bounds(ctx_dark)
+    b_sunny = build_comfort_bounds(ctx_sunny)
+    r_dark = evaluate_candidates(ctx_dark, b_dark, [[True, True]])
+    r_sunny = evaluate_candidates(ctx_sunny, b_sunny, [[True, True]])
+    # Sunny PV coverage during negative spot prices must NOT make heating more expensive than dark
+    assert r_sunny.best_cost <= r_dark.best_cost + 1e-9
+
+    # Eco-hold zone held open during a cheap window must NOT be mislabeled as price_precharge
+    n_steps = ctx_dark.n_steps
+    eco_sched = [
+        [
+            ZoneScheduleStep(mode="eco", target_c=19.5, next_up_target_c=21.5, hrs_to_step_up=6.0),
+            ZoneScheduleStep(mode="comfort", target_c=21.5, next_up_target_c=None, hrs_to_step_up=None),
+        ]
+        for _ in range(n_steps)
+    ]
+    ctx_eco = build_heating_context(
+        cfg, obs, tel_dark, t_out_h, q_sol_h, q_int_h, mean_ghi, hrs, pv_dark,
+        schedule_enabled=True,
+        current_valves={"living": True, "office": True},
+        last_change_ts={},
+        now_ts=now_utc.timestamp(),
+        zone_schedule_h=eco_sched,
+    )
+    b_eco = build_comfort_bounds(ctx_eco)
+    reasons_eco = classify_zone_reasons(
+        ctx_eco, b_eco, {"living": True, "office": True}, {"living": 21.6, "office": 21.6}, [False, False]
+    )
+    assert reasons_eco["living"] != "price_precharge"
+    assert reasons_eco["office"] == "price_precharge"
+

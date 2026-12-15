@@ -3963,9 +3963,6 @@ def test_options_flow_heat_source_switching_and_tailored_tuning():
         opt.async_show_form = lambda **kw: {"type": "form", **kw}
         opt.async_show_menu = lambda **kw: {"type": "menu", **kw}
         opt.async_create_entry = lambda title="", data=None: {"type": "create_entry", "title": title, "data": data}
-        opt.async_show_form = lambda **kw: {"type": "form", **kw}
-        opt.async_show_menu = lambda **kw: {"type": "menu", **kw}
-        opt.async_create_entry = lambda **kw: {"type": "create_entry", **kw}
 
         # Tuning schema removes hp_modulation_type
         tuning_form = await opt.async_step_tuning()

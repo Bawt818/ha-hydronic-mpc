@@ -89,6 +89,7 @@ def classify_zone_reasons(
                 zone_reasons[z.id] = "pv_precharge"
             elif (
                 price_pre_0
+                and not (ctx.schedule_enabled and (bounds.is_eco_hold_h[0][i] or bounds.is_down_1h_h[0][i]))
                 and ctx.cur_ops[i] >= bounds.low_h[0][i]
                 and max(ctx.cur_ops[i], coast_peak_i) <= bounds.high_h[0][i]
             ):
