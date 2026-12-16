@@ -385,6 +385,32 @@ def _hub_effective_duty_attrs(
     }
 
 
+def _hub_golden_episodes_attrs(
+    coordinator: HydronicMPCCoordinator, _data: CoordinatorData
+) -> dict[str, Any]:
+    ep_sum = coordinator.episode_library_summary()
+    drift = coordinator.drift_summary()
+    last_ts = ep_sum.get("last_harvest_ts")
+    last_iso = (
+        datetime.fromtimestamp(float(last_ts), tz=timezone.utc).isoformat()
+        if last_ts is not None
+        else None
+    )
+    return {
+        "compatible_episodes": ep_sum.get("compatible_episodes", 0),
+        "total_episodes": ep_sum.get("total_episodes", 0),
+        "total_hours": ep_sum.get("total_hours", 0.0),
+        "buckets": ep_sum.get("buckets", {}),
+        "ready_for_calibration": ep_sum.get("ready_for_calibration", False),
+        "last_harvest_utc": last_iso,
+        "topology_hash": ep_sum.get("topology_hash"),
+        "drift_status": drift.get("status"),
+        "drift_days": drift.get("drift_days", 0),
+        "drift_reasons": drift.get("reasons", []),
+        "recalibration_recommended": drift.get("recalibration_recommended", False),
+    }
+
+
 ZONE_SENSOR_SPECS: dict[str, _ZoneSensorSpec] = {
     spec.key: spec
     for spec in (
@@ -532,6 +558,14 @@ HUB_SENSOR_SPECS: dict[str, _HubSensorSpec] = {
             suggested_display_precision=1,
             entity_category=EntityCategory.DIAGNOSTIC,
             attrs_fn=_hub_effective_duty_attrs,
+        ),
+        _HubSensorSpec(
+            key="golden_episodes",
+            name="Calibration Library",
+            value_fn=lambda c, _d: c.episode_library_summary().get("compatible_episodes", 0),
+            unit="episodes",
+            entity_category=EntityCategory.DIAGNOSTIC,
+            attrs_fn=_hub_golden_episodes_attrs,
         ),
     )
 }

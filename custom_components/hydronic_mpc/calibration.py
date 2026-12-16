@@ -38,9 +38,15 @@ from .const import (
 )
 from .engine.calibration import (
     CalibrationDataset,
+    CalibrationDiagnostics,
     CalibrationOptions,
     CalibrationResult,
     fit_thermal_model,
+)
+from .engine.episodes import (
+    HarvestSummary,
+    compute_topology_hash,
+    extract_candidate_episodes,
 )
 from .engine.heat_source import is_heating_active
 from .engine.models import SystemConfig, TuningConfig
@@ -873,6 +879,31 @@ def build_system_config_from_dict(
     )
 
 
+async def async_harvest_golden_episodes(
+    hass: HomeAssistant,
+    coordinator: Any,
+    *,
+    days: int = 10,
+) -> HarvestSummary:
+    """Scan HA Recorder history and admit clean 24h Golden Episodes into storage."""
+    config = coordinator.system_config
+    hub_data = coordinator.hub_data_dict()
+    dataset = await async_load_calibration_dataset(
+        hass,
+        config,
+        hub_data,
+        days=max(1, min(30, int(days))),
+    )
+    candidates = await hass.async_add_executor_job(
+        lambda: extract_candidate_episodes(dataset, config)
+    )
+    topo_hash = compute_topology_hash(config, dataset.has_heat_output_sensor)
+    summary = coordinator.episode_library.admit(candidates, topo_hash)
+    coordinator.episode_library.last_harvest_ts = datetime.now(timezone.utc).timestamp()
+    await coordinator.async_save_episodes()
+    return summary
+
+
 async def async_run_calibration(
     hass: HomeAssistant,
     coordinator: Any,
@@ -884,27 +915,76 @@ async def async_run_calibration(
     options: CalibrationOptions | None = None,
     system_config_override: SystemConfig | None = None,
     hub_data_override: dict[str, Any] | None = None,
+    data_source: str = "auto",
 ) -> CalibrationResult:
-    """Load Recorder history and execute pure-Python adjoint model calibration."""
+    """Load Recorder / Golden Episode history and execute pure-Python calibration."""
     config = system_config_override or coordinator.system_config
     hub_data = hub_data_override if hub_data_override is not None else coordinator.hub_data_dict()
     opts = options or CalibrationOptions()
     if zones is not None and not opts.target_zones:
         opts.target_zones = tuple(zones)
-    dataset = await async_load_calibration_dataset(
-        hass,
-        config,
-        hub_data,
-        days=max(2, min(30, int(days))),
-        start_time=start_time,
-        end_time=end_time,
-        exclude_high_watt_gains=opts.exclude_high_watt_gains,
-        high_watt_gain_threshold_w=opts.high_watt_gain_threshold_w,
-        high_watt_gain_cooldown_hours=opts.high_watt_gain_cooldown_hours,
-    )
+
+    src = (data_source or "auto").strip().lower()
+    if start_time is not None or end_time is not None:
+        src = "recorder"
+
+    has_hp_sensor = bool(hub_data.get(CONF_HP_HEAT_OUTPUT_ENTITY))
+    golden_used = 0
+    golden_hours = 0.0
+    dataset: CalibrationDataset | None = None
+
+    if src == "golden":
+        dataset, golden_used, golden_hours = coordinator.episode_library.to_calibration_dataset(
+            config,
+            has_heat_output_sensor=has_hp_sensor,
+            base_dataset=None,
+        )
+        if dataset is None or not dataset.timestamps:
+            diag = CalibrationDiagnostics(
+                total_hours=0.0,
+                usable_hours=0.0,
+                heating_hours=0.0,
+                cooling_excluded_hours=0.0,
+                t_out_min_c=0.0,
+                t_out_max_c=0.0,
+                t_out_span_c=0.0,
+                blocking_errors=[
+                    "No compatible Golden Episodes stored for the current house topology."
+                ],
+            )
+            return CalibrationResult(
+                success=False,
+                improved=False,
+                diagnostics=diag,
+                target_zones=opts.target_zones,
+            )
+    else:
+        recorder_ds = await async_load_calibration_dataset(
+            hass,
+            config,
+            hub_data,
+            days=max(2, min(30, int(days))),
+            start_time=start_time,
+            end_time=end_time,
+            exclude_high_watt_gains=opts.exclude_high_watt_gains,
+            high_watt_gain_threshold_w=opts.high_watt_gain_threshold_w,
+            high_watt_gain_cooldown_hours=opts.high_watt_gain_cooldown_hours,
+        )
+        if src == "auto" and hasattr(coordinator, "episode_library"):
+            merged_ds, golden_used, golden_hours = (
+                coordinator.episode_library.to_calibration_dataset(
+                    config,
+                    has_heat_output_sensor=has_hp_sensor,
+                    base_dataset=recorder_ds,
+                )
+            )
+            dataset = merged_ds if merged_ds is not None else recorder_ds
+        else:
+            dataset = recorder_ds
+
     baseline_u = dict(getattr(coordinator.observer, "u_out_scale", {}) or {})
     baseline_s = dict(getattr(coordinator.observer, "solar_mult", {}) or {})
-    return await hass.async_add_executor_job(
+    result = await hass.async_add_executor_job(
         lambda: fit_thermal_model(
             config,
             dataset,
@@ -913,6 +993,9 @@ async def async_run_calibration(
             baseline_solar_mults=baseline_s,
         )
     )
+    result.diagnostics.golden_episodes_used = golden_used
+    result.diagnostics.golden_episodes_hours = golden_hours
+    return result
 
 
 def build_calibrated_options(
@@ -1104,6 +1187,10 @@ def format_calibration_summary_markdown(result: CalibrationResult) -> str:
     if d.auto_disturbance_excluded_hours > 0.0:
         lines.append(
             f"**Auto-masked disturbances:** {d.auto_disturbance_excluded_hours:.1f} h excluded."
+        )
+    if d.golden_episodes_used > 0:
+        lines.append(
+            f"**Golden Episodes used:** {d.golden_episodes_used} ({d.golden_episodes_hours:.1f} h)."
         )
     if result.baseline_metrics and result.calibrated_metrics:
         b = result.baseline_metrics

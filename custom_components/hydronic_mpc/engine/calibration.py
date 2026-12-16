@@ -111,6 +111,8 @@ class CalibrationDiagnostics:
     auto_disturbance_excluded_hours: float = 0.0
     gain_excluded_names: list[str] = field(default_factory=list)
     bound_hits: list[str] = field(default_factory=list)
+    golden_episodes_used: int = 0
+    golden_episodes_hours: float = 0.0
 
 
 @dataclass
@@ -767,8 +769,19 @@ def _detect_unmodeled_disturbances(
     auto_air_track = [[False] * n for _ in range(n_steps)]
     any_auto = False
 
+    # Precompute consecutive valid_step counts ending at each t so lookbacks
+    # never bleed across Recorder gaps or Golden Episode boundary sentinels.
+    contig_valid = [0] * n_steps
+    run = 0
+    for t in range(n_steps):
+        if dataset.valid_step[t]:
+            run += 1
+        else:
+            run = 0
+        contig_valid[t] = run
+
     for t in range(steps_1h, n_steps):
-        if not dataset.valid_step[t]:
+        if not dataset.valid_step[t] or contig_valid[t] <= steps_1h:
             continue
         hp_on = dataset.hp_heat_w[t] > 0.0
         vo_t = dataset.valve_open[t]
@@ -823,21 +836,30 @@ def _detect_unmodeled_disturbances(
             tm_1h = dataset.t_meas[t - steps_1h][i]
             rise_1h = (tm_now - tm_1h) if (tm_1h is not None and math.isfinite(tm_1h)) else 0.0
             rise_2h = 0.0
-            if t >= steps_2h:
+            if t >= steps_2h and contig_valid[t] > steps_2h:
                 tm_2h = dataset.t_meas[t - steps_2h][i]
                 if tm_2h is not None and math.isfinite(tm_2h):
                     rise_2h = tm_now - tm_2h
 
             if rise_1h >= 1.10 or (
                 (rise_1h >= 0.50 or rise_2h >= 0.75)
+                and contig_valid[t] > ufh_lookback
                 and not any(
                     dataset.valve_open[k][i] and dataset.hp_heat_w[k] > 0.0
                     for k in range(max(0, t - ufh_lookback), t + 1)
                 )
             ):
                 any_auto = True
-                s_idx = max(0, t - steps_1h)
-                e_idx = min(n_steps, t + cooldown_steps + 1)
+                # Walk backward/forward only within the current contiguous valid segment
+                # so cooldowns never bleed across Golden Episode gaps or Recorder breaks.
+                s_min = max(0, t - steps_1h)
+                s_idx = t
+                while s_idx > s_min and dataset.valid_step[s_idx - 1]:
+                    s_idx -= 1
+                e_max = min(n_steps, t + cooldown_steps + 1)
+                e_idx = t + 1
+                while e_idx < e_max and dataset.valid_step[e_idx]:
+                    e_idx += 1
                 for k in range(s_idx, t + 1):
                     auto_air_track[k][i] = True
                 targets = [i, *strong_neighbors[i]]

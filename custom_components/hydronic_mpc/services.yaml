@@ -19,6 +19,18 @@ calibrate_model:
           max: 30
           step: 1
           unit_of_measurement: days
+    data_source:
+      name: Data Source
+      description: >-
+        auto merges stored Golden Episodes with recent Recorder history (uses Recorder only when start_time/end_time is set);
+        recorder uses HA Recorder only; golden uses stored Golden Episodes only.
+      default: auto
+      selector:
+        select:
+          options:
+            - auto
+            - recorder
+            - golden
     zones:
       name: Target Zones (Optional)
       description: Optional zone ID (or comma-separated / list of zone IDs) to fit. Other zones stay frozen while couplings touching selected zones still fit. Omit to calibrate all zones.
@@ -272,6 +284,34 @@ start_guided_probe:
     overnight_only:
       name: Overnight Only (22:00–07:00)
       description: Restrict subset rotation to overnight hours.
+      default: false
+      selector:
+        boolean:
+
+harvest_golden_episodes:
+  name: Harvest Golden Episodes
+  description: >-
+    Scan Home Assistant Recorder history for clean, high-excitation 24h episodes
+    (with a 24h pre-episode quiet margin) and store them in the persistent calibration library.
+  fields:
+    entry_id:
+      name: Config Entry ID
+      description: Optional hub config entry ID (required only when multiple hubs exist).
+      selector:
+        text:
+    days:
+      name: History Window (Days)
+      description: Number of recent days of Recorder history to scan for clean 24h episodes.
+      default: 10
+      selector:
+        number:
+          min: 1
+          max: 30
+          step: 1
+          unit_of_measurement: days
+    clear:
+      name: Clear Library
+      description: If true, clears all stored Golden Episodes instead of scanning.
       default: false
       selector:
         boolean:

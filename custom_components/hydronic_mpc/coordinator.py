@@ -54,6 +54,11 @@ from .const import (
     DEFAULT_MIN_SAFE_FLOW,
     DEFAULT_NOMINAL_HP_POWER_W,
     DOMAIN,
+    DRIFT_CONSECUTIVE_DAYS,
+    DRIFT_MAE_4H_THRESHOLD_C,
+    DRIFT_U_OUT_SCALE_HIGH,
+    DRIFT_U_OUT_SCALE_LOW,
+    EPISODES_STORAGE_KEY_PREFIX,
     MIN_SAFE_FLOW_ALWAYS,
     PRESET_COMFORT,
     PRESET_ECO,
@@ -64,6 +69,7 @@ from .const import (
     UPDATE_INTERVAL_MINUTES,
 )
 from .engine.duty_cycle import DutyCycleLearner
+from .engine.episodes import GoldenEpisodeLibrary, compute_topology_hash
 from .engine.gain_persistence import GainPersistenceProfile
 from .engine.heat_source import (
     estimate_live_heat_output_w,
@@ -224,9 +230,17 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self.last_calibration_meta: dict[str, Any] | None = None
         self.zone_probes: dict[str, ZoneProbeState] = {}
         self.guided_probe: GuidedProbeState | None = None
+        self.episode_library: GoldenEpisodeLibrary = GoldenEpisodeLibrary()
+        self._harvest_in_progress: bool = False
+        self._drift_days: int = 0
+        self._drift_last_check_ts: float | None = None
+        self._drift_reasons: list[str] = []
 
         self._store: Store[dict[str, Any]] = Store(
             hass, STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}_{entry.entry_id}"
+        )
+        self._episodes_store: Store[dict[str, Any]] = Store(
+            hass, STORAGE_VERSION, f"{EPISODES_STORAGE_KEY_PREFIX}_{entry.entry_id}"
         )
 
     def hub_device_info(self) -> DeviceInfo:
@@ -317,6 +331,9 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
 
     async def async_load_storage(self) -> None:
         """Restore persisted observer states, targets, and write budget."""
+        ep_stored = await self._episodes_store.async_load()
+        if isinstance(ep_stored, dict):
+            self.episode_library = GoldenEpisodeLibrary.from_dict(ep_stored)
         stored = await self._store.async_load()
         if not stored:
             return
@@ -398,6 +415,15 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self.calibration_backup = raw_cal_backup if isinstance(raw_cal_backup, dict) else None
         raw_cal_meta = stored.get("last_calibration_meta")
         self.last_calibration_meta = raw_cal_meta if isinstance(raw_cal_meta, dict) else None
+        self._drift_days = max(0, int(stored.get("drift_days", 0)))
+        raw_drift_ts = stored.get("drift_last_check_ts")
+        self._drift_last_check_ts = float(raw_drift_ts) if raw_drift_ts is not None else None
+        raw_drift_reasons = stored.get("drift_reasons")
+        self._drift_reasons = (
+            [str(r) for r in raw_drift_reasons]
+            if isinstance(raw_drift_reasons, list)
+            else []
+        )
         raw_profiles = stored.get("gain_profiles")
         if isinstance(raw_profiles, dict):
             gain_map = {g.id: g for g in self.system_config.gains}
@@ -507,8 +533,91 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 "guided_probe": (
                     self.guided_probe.to_dict() if self.guided_probe is not None else None
                 ),
+                "drift_days": self._drift_days,
+                "drift_last_check_ts": self._drift_last_check_ts,
+                "drift_reasons": self._drift_reasons,
             }
         )
+
+    async def async_save_episodes(self) -> None:
+        """Persist the Golden Episodes library to its dedicated store."""
+        await self._episodes_store.async_save(self.episode_library.to_dict())
+
+    def episode_library_summary(self) -> dict[str, Any]:
+        """Return topology-aware summary metadata for the Golden Episodes library."""
+        has_hp = bool(self._hub_val(CONF_HP_HEAT_OUTPUT_ENTITY))
+        topo_hash = compute_topology_hash(self.system_config, has_hp)
+        return self.episode_library.summary(topo_hash)
+
+    def drift_summary(self) -> dict[str, Any]:
+        """Return read-only drift status and recalibration recommendation."""
+        ep_sum = self.episode_library_summary()
+        mae_4h = self.observer.horizon_mae_c.get("4h")
+        if mae_4h is None and self._drift_last_check_ts is None:
+            status = "insufficient_data"
+        elif self._drift_days >= DRIFT_CONSECUTIVE_DAYS:
+            status = "drift_detected"
+        else:
+            status = "ok"
+        return {
+            "status": status,
+            "drift_days": self._drift_days,
+            "reasons": list(self._drift_reasons),
+            "recalibration_recommended": bool(
+                status == "drift_detected" and ep_sum.get("ready_for_calibration", False)
+            ),
+        }
+
+    def _update_drift_tracker(self, now_ts: float, cooling_active: bool) -> None:
+        """Check daily whether 4h MAE or u_out_scale bounds indicate model drift."""
+        if cooling_active or self.zone_probes or self.guided_probe is not None:
+            return
+        if (
+            self._drift_last_check_ts is not None
+            and (now_ts - self._drift_last_check_ts) < 86400.0
+        ):
+            return
+        mae_4h = self.observer.horizon_mae_c.get("4h")
+        if mae_4h is None:
+            return
+        reasons: list[str] = []
+        if mae_4h >= DRIFT_MAE_4H_THRESHOLD_C:
+            reasons.append(f"4h_mae_{mae_4h:.2f}C")
+        for z in self.system_config.zones:
+            scale = float(self.observer.u_out_scale.get(z.id, 1.0))
+            if scale <= DRIFT_U_OUT_SCALE_LOW or scale >= DRIFT_U_OUT_SCALE_HIGH:
+                reasons.append(f"u_out_scale_pinned:{z.id}={scale:.2f}")
+        self._drift_last_check_ts = now_ts
+        self._drift_reasons = reasons
+        if reasons:
+            self._drift_days += 1
+        else:
+            self._drift_days = 0
+
+    def _maybe_schedule_harvest(self, now_ts: float, cooling_active: bool) -> None:
+        """Schedule a non-blocking background Golden Episode harvest when due."""
+        if self._harvest_in_progress or cooling_active or self._tick_count < 2:
+            return
+        last_ts = self.episode_library.last_harvest_ts
+        if last_ts is None:
+            days = 10
+        elif (now_ts - last_ts) >= 86400.0:
+            days = 2
+        else:
+            return
+        self._harvest_in_progress = True
+
+        async def _run_bg_harvest() -> None:
+            from .calibration import async_harvest_golden_episodes
+
+            try:
+                await async_harvest_golden_episodes(self.hass, self, days=days)
+            except Exception as err:  # pragma: no cover - defensive background log
+                _LOGGER.debug("Background Golden Episode harvest skipped: %s", err)
+            finally:
+                self._harvest_in_progress = False
+
+        self.hass.async_create_task(_run_bg_harvest())
 
     @property
     def cooling_configured(self) -> bool:
@@ -1321,6 +1430,9 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
 
         self._update_shadow_valves(decision, opt_valves, now_ts)
         await self._apply_decision(decision, telemetry, now_ts)
+
+        self._update_drift_tracker(now_ts, telemetry.cooling_active)
+        self._maybe_schedule_harvest(now_ts, telemetry.cooling_active)
 
         self._tick_count += 1
         if self._tick_count % 6 == 0:

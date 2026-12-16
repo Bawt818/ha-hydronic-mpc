@@ -5,7 +5,15 @@ DOMAIN = "hydronic_mpc"
 PLATFORMS = ["climate", "number", "sensor", "binary_sensor", "switch", "select"]
 STORAGE_VERSION = 1
 STORAGE_KEY_PREFIX = f"{DOMAIN}_state"
+EPISODES_STORAGE_KEY_PREFIX = f"{DOMAIN}_episodes"
+SERVICE_HARVEST_GOLDEN_EPISODES = "harvest_golden_episodes"
 UPDATE_INTERVAL_MINUTES = 5
+
+# Read-only drift detection thresholds
+DRIFT_MAE_4H_THRESHOLD_C = 0.50
+DRIFT_U_OUT_SCALE_LOW = 0.55
+DRIFT_U_OUT_SCALE_HIGH = 1.85
+DRIFT_CONSECUTIVE_DAYS = 3
 
 # Hub / Heat Pump configuration keys
 CONF_HUB_NAME = "hub_name"

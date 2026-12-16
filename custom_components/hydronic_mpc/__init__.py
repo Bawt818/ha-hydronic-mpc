@@ -23,10 +23,11 @@ if TYPE_CHECKING:
 
 from .calibration import (
     async_apply_calibration,
+    async_harvest_golden_episodes,
     async_revert_calibration,
     async_run_calibration,
 )
-from .const import DOMAIN, PLATFORMS
+from .const import DOMAIN, PLATFORMS, SERVICE_HARVEST_GOLDEN_EPISODES
 from .coordinator import HydronicMPCCoordinator
 from .engine.calibration import CalibrationOptions
 
@@ -57,10 +58,14 @@ def _build_calibrate_schema() -> Any:
     else:
         days_validator = int
     zones_validator: Any = vol.Any([str], str) if hasattr(vol, "Any") else list
+    data_source_validator: Any = (
+        vol.In(["auto", "recorder", "golden"]) if hasattr(vol, "In") else str
+    )
     return vol.Schema(
         {
             vol.Optional("entry_id"): str,
             vol.Optional("days", default=10): days_validator,
+            vol.Optional("data_source", default="auto"): data_source_validator,
             vol.Optional("zones"): zones_validator,
             vol.Optional("start_time"): str,
             vol.Optional("end_time"): str,
@@ -72,6 +77,20 @@ def _build_calibrate_schema() -> Any:
             vol.Optional("exclude_high_watt_gains", default=True): bool,
             vol.Optional("apply", default=False): bool,
             vol.Optional("force", default=False): bool,
+        }
+    )
+
+
+def _build_harvest_episodes_schema() -> Any:
+    if hasattr(vol, "All") and hasattr(vol, "Coerce") and hasattr(vol, "Range"):
+        days_validator = vol.All(vol.Coerce(int), vol.Range(min=1, max=30))
+    else:
+        days_validator = int
+    return vol.Schema(
+        {
+            vol.Optional("entry_id"): str,
+            vol.Optional("days", default=10): days_validator,
+            vol.Optional("clear", default=False): bool,
         }
     )
 
@@ -182,6 +201,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
                 start_time=data.get("start_time"),
                 end_time=data.get("end_time"),
                 options=opts,
+                data_source=str(data.get("data_source", "auto")),
             )
         except ValueError as err:
             raise HomeAssistantError(str(err)) from err
@@ -296,6 +316,23 @@ def _async_register_services(hass: HomeAssistant) -> None:
         stopped = await coordinator.async_stop_zone_probe(zid)
         return {"entry_id": entry.entry_id, "stopped_zones": stopped}
 
+    async def _handle_harvest_episodes(call: ServiceCall) -> dict[str, Any]:
+        data = dict(call.data)
+        entry = _resolve_target_entry(hass, data.get("entry_id"))
+        coordinator = getattr(entry, "runtime_data", None)
+        if coordinator is None:
+            raise HomeAssistantError("Target config entry coordinator is not ready.")
+        if bool(data.get("clear", False)):
+            removed = coordinator.episode_library.clear()
+            await coordinator.async_save_episodes()
+            return {"entry_id": entry.entry_id, "cleared": removed}
+        summary = await async_harvest_golden_episodes(
+            hass,
+            coordinator,
+            days=int(data.get("days", 10)),
+        )
+        return {"entry_id": entry.entry_id, **summary.to_dict()}
+
     supports_opt = getattr(ha_core, "SupportsResponse", None)
     kwargs_cal: dict[str, Any] = {"schema": _build_calibrate_schema()}
     kwargs_rev: dict[str, Any] = {"schema": _build_revert_schema()}
@@ -303,6 +340,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
     kwargs_sp: dict[str, Any] = {"schema": _build_start_zone_probe_schema()}
     kwargs_gp: dict[str, Any] = {"schema": _build_start_guided_probe_schema()}
     kwargs_xp: dict[str, Any] = {"schema": _build_stop_zone_probe_schema()}
+    kwargs_he: dict[str, Any] = {"schema": _build_harvest_episodes_schema()}
     if supports_opt is not None and hasattr(supports_opt, "OPTIONAL"):
         kwargs_cal["supports_response"] = supports_opt.OPTIONAL
         kwargs_rev["supports_response"] = supports_opt.OPTIONAL
@@ -310,6 +348,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
         kwargs_sp["supports_response"] = supports_opt.OPTIONAL
         kwargs_gp["supports_response"] = supports_opt.OPTIONAL
         kwargs_xp["supports_response"] = supports_opt.OPTIONAL
+        kwargs_he["supports_response"] = supports_opt.OPTIONAL
 
     for name, handler, kw in (
         (SERVICE_CALIBRATE_MODEL, _handle_calibrate, kwargs_cal),
@@ -318,6 +357,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
         (SERVICE_START_ZONE_PROBE, _handle_start_zone_probe, kwargs_sp),
         (SERVICE_START_GUIDED_PROBE, _handle_start_guided_probe, kwargs_gp),
         (SERVICE_STOP_ZONE_PROBE, _handle_stop_zone_probe, kwargs_xp),
+        (SERVICE_HARVEST_GOLDEN_EPISODES, _handle_harvest_episodes, kwargs_he),
     ):
         try:
             hass.services.async_register(DOMAIN, name, handler, **kw)
@@ -347,6 +387,7 @@ def _async_unregister_services_if_unused(hass: HomeAssistant, unloading_entry_id
         hass.services.async_remove(DOMAIN, SERVICE_START_ZONE_PROBE)
         hass.services.async_remove(DOMAIN, SERVICE_START_GUIDED_PROBE)
         hass.services.async_remove(DOMAIN, SERVICE_STOP_ZONE_PROBE)
+        hass.services.async_remove(DOMAIN, SERVICE_HARVEST_GOLDEN_EPISODES)
     domain_data["services_registered"] = False
 
 
