@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import math
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 
 ProbePhase = Literal["heat", "cool"]
 
@@ -164,3 +164,243 @@ def step_zone_probe(
         exclude_from_safe_flow_padding=(phase == "cool"),
     )
     return next_state, action
+
+
+@dataclass(frozen=True)
+class GuidedProbeState:
+    """Persisted state for a multi-zone Guided Subset SysID probe."""
+
+    zone_ids: tuple[str, ...]
+    subsets: tuple[tuple[str, ...], ...]
+    started_ts: float
+    slot_started_ts: float
+    expires_ts: float
+    subset_index: int = 0
+    slot_hours: float = 2.0
+    comfort_band_c: float = 0.5
+    piggyback_only: bool = True
+    overnight_only: bool = False
+    slots_completed: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize guided probe state to JSON-compatible dict."""
+        return {
+            "zone_ids": list(self.zone_ids),
+            "subsets": [list(s) for s in self.subsets],
+            "started_ts": self.started_ts,
+            "slot_started_ts": self.slot_started_ts,
+            "expires_ts": self.expires_ts,
+            "subset_index": self.subset_index,
+            "slot_hours": self.slot_hours,
+            "comfort_band_c": self.comfort_band_c,
+            "piggyback_only": self.piggyback_only,
+            "overnight_only": self.overnight_only,
+            "slots_completed": self.slots_completed,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> GuidedProbeState:
+        """Deserialize guided probe state from a persisted dict."""
+        zone_ids = tuple(str(z) for z in data.get("zone_ids", ()))
+        raw_subsets = data.get("subsets", ())
+        subsets = tuple(tuple(str(z) for z in s) for s in raw_subsets)
+        if not zone_ids or not subsets:
+            raise ValueError("GuidedProbeState requires non-empty zone_ids and subsets.")
+        idx = int(data.get("subset_index", 0)) % len(subsets)
+        return cls(
+            zone_ids=zone_ids,
+            subsets=subsets,
+            started_ts=float(data["started_ts"]),
+            slot_started_ts=float(data["slot_started_ts"]),
+            expires_ts=float(data["expires_ts"]),
+            subset_index=idx,
+            slot_hours=max(0.5, float(data.get("slot_hours", 2.0))),
+            comfort_band_c=max(0.15, float(data.get("comfort_band_c", 0.5))),
+            piggyback_only=bool(data.get("piggyback_only", True)),
+            overnight_only=bool(data.get("overnight_only", False)),
+            slots_completed=max(0, int(data.get("slots_completed", 0))),
+        )
+
+
+def build_probe_subsets(
+    zone_ids: Sequence[str],
+    zone_weights: dict[str, float],
+    *,
+    always_on_weight: float = 0.0,
+    min_flow_weight: float = 0.0,
+) -> tuple[tuple[str, ...], ...]:
+    """Generate linearly independent valve subsets meeting minimum flow requirements."""
+    zids = tuple(dict.fromkeys(str(z) for z in zone_ids if z))
+    n = len(zids)
+    if n == 0:
+        raise ValueError("zone_ids must be non-empty.")
+    if n == 1:
+        return ((zids[0],), ())
+
+    ao_w = max(0.0, float(always_on_weight))
+    req_w = max(0.0, float(min_flow_weight))
+    k = min(2, n)
+    if req_w > 0.0:
+        if ao_w >= req_w:
+            k = 1
+        else:
+            for cand_k in range(1, n + 1):
+                if any(
+                    ao_w + sum(max(0.1, float(zone_weights.get(zids[(i + off) % n], 1.0))) for off in range(cand_k))
+                    >= req_w
+                    for i in range(n)
+                ):
+                    k = cand_k
+                    break
+            else:
+                k = n
+    elif ao_w > 0.0:
+        k = 1
+
+    subsets: list[tuple[str, ...]] = []
+    seen: set[tuple[str, ...]] = set()
+    for i in range(n):
+        sub = tuple(zids[(i + off) % n] for off in range(k))
+        if sub not in seen:
+            seen.add(sub)
+            subsets.append(sub)
+    if k == 2 and n >= 4:
+        for i in range(n):
+            sub = (zids[i], zids[(i + 2) % n])
+            rev = (sub[1], sub[0])
+            if sub not in seen and rev not in seen:
+                seen.add(sub)
+                subsets.append(sub)
+    return tuple(subsets)
+
+
+def create_guided_probe(
+    zone_ids: Sequence[str],
+    zone_weights: dict[str, float],
+    now_ts: float,
+    *,
+    always_on_weight: float = 0.0,
+    min_flow_weight: float = 0.0,
+    duration_hours: float = 168.0,
+    slot_hours: float = 2.0,
+    comfort_band_c: float = 0.5,
+    piggyback_only: bool = True,
+    overnight_only: bool = False,
+) -> GuidedProbeState:
+    """Create and validate a new multi-zone Guided Subset probe."""
+    if duration_hours <= 0.0:
+        raise ValueError("duration_hours must be positive.")
+    if slot_hours < 0.5:
+        raise ValueError("slot_hours must be at least 0.5.")
+    if comfort_band_c < 0.15:
+        raise ValueError("comfort_band_c must be at least 0.15.")
+    zids = tuple(dict.fromkeys(str(z) for z in zone_ids if z))
+    subsets = build_probe_subsets(
+        zids,
+        zone_weights,
+        always_on_weight=always_on_weight,
+        min_flow_weight=min_flow_weight,
+    )
+    return GuidedProbeState(
+        zone_ids=zids,
+        subsets=subsets,
+        started_ts=float(now_ts),
+        slot_started_ts=float(now_ts),
+        expires_ts=float(now_ts) + float(duration_hours) * 3600.0,
+        subset_index=0,
+        slot_hours=float(slot_hours),
+        comfort_band_c=float(comfort_band_c),
+        piggyback_only=bool(piggyback_only),
+        overnight_only=bool(overnight_only),
+        slots_completed=0,
+    )
+
+
+def step_guided_probe(
+    state: GuidedProbeState,
+    now_ts: float,
+    zone_temps: dict[str, float | None],
+    zone_targets: dict[str, float],
+    *,
+    dt_s: float = 0.0,
+    piggyback_heating_active: bool = True,
+    is_night: bool = True,
+) -> tuple[GuidedProbeState | None, dict[str, ZoneProbeAction]]:
+    """Advance multi-zone guided probe by one tick and emit comfort-bounded ZoneProbeActions."""
+    if now_ts >= state.expires_ts:
+        return None, {}
+
+    slot_started_ts = state.slot_started_ts
+    subset_index = state.subset_index % len(state.subsets)
+    slots_completed = state.slots_completed
+
+    if state.overnight_only and not is_night:
+        paused_state = GuidedProbeState(
+            zone_ids=state.zone_ids,
+            subsets=state.subsets,
+            started_ts=state.started_ts,
+            slot_started_ts=min(float(now_ts), slot_started_ts + max(0.0, float(dt_s))),
+            expires_ts=state.expires_ts,
+            subset_index=subset_index,
+            slot_hours=state.slot_hours,
+            comfort_band_c=state.comfort_band_c,
+            piggyback_only=state.piggyback_only,
+            overnight_only=state.overnight_only,
+            slots_completed=slots_completed,
+        )
+        return paused_state, {}
+
+    if state.piggyback_only and not piggyback_heating_active:
+        slot_started_ts = min(float(now_ts), slot_started_ts + max(0.0, float(dt_s)))
+    elif (now_ts - slot_started_ts) >= state.slot_hours * 3600.0:
+        subset_index = (subset_index + 1) % len(state.subsets)
+        slots_completed += 1
+        slot_started_ts = float(now_ts)
+
+    next_state = GuidedProbeState(
+        zone_ids=state.zone_ids,
+        subsets=state.subsets,
+        started_ts=state.started_ts,
+        slot_started_ts=slot_started_ts,
+        expires_ts=state.expires_ts,
+        subset_index=subset_index,
+        slot_hours=state.slot_hours,
+        comfort_band_c=state.comfort_band_c,
+        piggyback_only=state.piggyback_only,
+        overnight_only=state.overnight_only,
+        slots_completed=slots_completed,
+    )
+
+    active_set = set(state.subsets[subset_index])
+    actions: dict[str, ZoneProbeAction] = {}
+    for zid in state.zone_ids:
+        t_air = zone_temps.get(zid)
+        target = float(zone_targets.get(zid, 21.0))
+        if t_air is None or not math.isfinite(t_air):
+            actions[zid] = ZoneProbeAction(
+                zone_id=zid,
+                phase="cool",
+                force_valve=False,
+                piggyback_only=state.piggyback_only,
+                exclude_from_safe_flow_padding=True,
+            )
+            continue
+        if zid in active_set:
+            if t_air < target + state.comfort_band_c:
+                actions[zid] = ZoneProbeAction(
+                    zone_id=zid,
+                    phase="heat",
+                    force_valve=True,
+                    piggyback_only=state.piggyback_only,
+                    exclude_from_safe_flow_padding=False,
+                )
+        else:
+            if t_air > target - state.comfort_band_c:
+                actions[zid] = ZoneProbeAction(
+                    zone_id=zid,
+                    phase="cool",
+                    force_valve=False,
+                    piggyback_only=state.piggyback_only,
+                    exclude_from_safe_flow_padding=True,
+                )
+    return next_state, actions

@@ -5040,6 +5040,125 @@ def test_dynamic_pricing_options_coordinator_and_sensor():
     asyncio.run(_run())
 
 
+def test_slab_and_envelope_mass_presets_selective_recalculation():
+    """Changing slab_type or envelope_mass only updates C_slab/C_air and preserves calibrated U_out/G_sa."""
+    HomeAssistant, ConfigEntry = _install_ha_mocks({})
+    schemas_mod = importlib.import_module("custom_components.hydronic_mpc.config_schemas")
+
+    existing_zone = {
+        "id": "attic",
+        "name": "Attic",
+        "temp_entity": "sensor.t_attic",
+        "valve_entities": ["switch.v_attic"],
+        "floor_area_m2": 20.0,
+        "floor_type": "hardwood",
+        "covered_floor_pct": 0.0,
+        "envelope_loss_factor": 1.3,
+        "slab_type": "standard_screed",
+        "envelope_mass": "standard",
+        "c_slab_mj_k": 8.4,
+        "c_air_mj_k": 2.8,
+        "g_sa_wk": 175.5,
+        "u_out_wk": 11.2,
+        "operative_alpha": 0.74,
+        "hydraulic_weight": 2.1,
+    }
+    schema = schemas_mod.zone_form_schema(existing_zone)
+    assert schema is not None
+
+    # Change ONLY slab_type -> dry_timber and envelope_mass -> lightweight_attic
+    user_input = {
+        "name": "Attic",
+        "temp_entity": "sensor.t_attic",
+        "valve_entities": ["switch.v_attic"],
+        "floor_area_m2": 20.0,
+        "floor_type": "hardwood",
+        "thermal_hydraulic": {
+            "hydraulic_weight": 2.1,
+            "normally_closed": True,
+            "covered_floor_pct": 0.0,
+            "envelope_exposure": "exposed",
+            "slab_type": "dry_timber",
+            "envelope_mass": "lightweight_attic",
+        },
+        "schedule_cooling_pv": {},
+    }
+    updated = schemas_mod.zone_payload_from_input("attic", user_input, existing=existing_zone)
+    assert updated["slab_type"] == "dry_timber"
+    assert updated["envelope_mass"] == "lightweight_attic"
+    assert updated["c_slab_mj_k"] == 2.4   # 20 * 0.12
+    assert updated["c_air_mj_k"] == 1.6    # 20 * 0.08
+    # Calibrated U_out and G_sa are preserved!
+    assert updated["u_out_wk"] == 11.2
+    assert updated["g_sa_wk"] == 175.5
+
+
+def test_guided_probe_service_start_persist_and_stop():
+    """Coordinator starts, persists, and stops multi-zone guided probes cleanly."""
+    states_map = {
+        "sensor.t_out": ("3.0", {}),
+        "sensor.t_liv": ("21.0", {}),
+        "sensor.t_bed": ("20.0", {}),
+        "switch.v_liv": ("off", {}),
+        "switch.v_bed": ("off", {}),
+    }
+
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        hass = HomeAssistant(states_map)
+        hass.data = {}
+        entry = ConfigEntry(
+            "entry_guided",
+            data={
+                "hub_name": "Test Hub",
+                "outdoor_temp_entity": "sensor.t_out",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.t_liv",
+                        "valve_entities": ["switch.v_liv"],
+                        "hydraulic_weight": 3.0,
+                    },
+                    {
+                        "id": "bedroom",
+                        "name": "Bedroom",
+                        "temp_entity": "sensor.t_bed",
+                        "valve_entities": ["switch.v_bed"],
+                        "hydraulic_weight": 2.0,
+                    },
+                ],
+                "tuning": {"always_on_weight": 0.0, "min_safe_flow_weight": 2.5},
+            },
+            options={},
+        )
+        async def _noop() -> None:
+            return None
+
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        coord.async_request_refresh = _noop
+        res = await coord.async_start_guided_probe(
+            duration_hours=72.0, slot_hours=2.0, comfort_band_c=0.5, piggyback_only=True
+        )
+        assert res["zone_ids"] == ["living", "bedroom"]
+        assert len(res["subsets"]) == 2
+        assert coord.guided_probe is not None
+
+        coord2 = coord_mod.HydronicMPCCoordinator(hass, entry)
+        await coord2.async_load_storage()
+        assert coord2.guided_probe is not None
+        assert coord2.guided_probe.zone_ids == ("living", "bedroom")
+
+        stopped = await coord2.async_stop_zone_probe(None)
+        assert set(stopped) == {"living", "bedroom"}
+        assert coord2.guided_probe is None
+
+    asyncio.run(_run())
+
+
 
 
 

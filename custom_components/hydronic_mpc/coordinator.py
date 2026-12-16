@@ -84,9 +84,12 @@ from .engine.observer import CoupledThermalObserver
 from .engine.optimizer import HydronicMPCOptimizer
 from .engine.pricing import PricePoint, parse_price_attributes
 from .engine.probe import (
+    GuidedProbeState,
     ZoneProbeAction,
     ZoneProbeState,
+    create_guided_probe,
     create_zone_probe,
+    step_guided_probe,
     step_zone_probe,
 )
 from .engine.schedule import ZoneScheduleStep
@@ -220,6 +223,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self.calibration_backup: dict[str, Any] | None = None
         self.last_calibration_meta: dict[str, Any] | None = None
         self.zone_probes: dict[str, ZoneProbeState] = {}
+        self.guided_probe: GuidedProbeState | None = None
 
         self._store: Store[dict[str, Any]] = Store(
             hass, STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}_{entry.entry_id}"
@@ -441,6 +445,15 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 except (KeyError, TypeError, ValueError):
                     continue
             self.zone_probes = loaded_probes
+        raw_guided = stored.get("guided_probe")
+        if isinstance(raw_guided, dict):
+            try:
+                loaded_guided = GuidedProbeState.from_dict(raw_guided)
+                valid_zids = {z.id for z in self.system_config.zones}
+                if all(zid in valid_zids for zid in loaded_guided.zone_ids):
+                    self.guided_probe = loaded_guided
+            except (KeyError, TypeError, ValueError):
+                self.guided_probe = None
         self._apply_runtime_zone_overrides()
 
     async def async_save_storage(self) -> None:
@@ -491,6 +504,9 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 "zone_probes": {
                     zid: st.to_dict() for zid, st in self.zone_probes.items()
                 },
+                "guided_probe": (
+                    self.guided_probe.to_dict() if self.guided_probe is not None else None
+                ),
             }
         )
 
@@ -1131,6 +1147,46 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                         self.zone_probes[zid] = next_state
                         probes_dirty = True
                     probe_actions[zid] = action
+        if self.guided_probe is not None and resolved_season != "cooling":
+            zone_map = {z.id: z for z in self.system_config.zones}
+            if not all(
+                (zid in zone_map and zone_map[zid].hvac_mode == "heat")
+                for zid in self.guided_probe.zone_ids
+            ):
+                self.guided_probe = None
+                probes_dirty = True
+                _LOGGER.info("Guided probe cancelled (zone missing or hvac_mode != heat)")
+            else:
+                local_tz = resolve_local_tz(getattr(self.hass.config, "time_zone", None))
+                local_hour = datetime.now(local_tz).hour
+                is_night_now = local_hour >= 22 or local_hour < 7
+                zone_targets = {
+                    zid: self.zone_targets_heat.get(zid, zone_map[zid].target_heat_c)
+                    for zid in self.guided_probe.zone_ids
+                }
+                next_guided, guided_actions = step_guided_probe(
+                    self.guided_probe,
+                    now_ts,
+                    telemetry.zone_temps,
+                    zone_targets,
+                    dt_s=dt_s,
+                    piggyback_heating_active=bool(is_heating_now),
+                    is_night=is_night_now,
+                )
+                if next_guided is None:
+                    _LOGGER.info(
+                        "Guided probe completed/expired after %d slot(s)",
+                        self.guided_probe.slots_completed,
+                    )
+                    self.guided_probe = None
+                    probes_dirty = True
+                else:
+                    if next_guided != self.guided_probe:
+                        self.guided_probe = next_guided
+                        probes_dirty = True
+                    for zid, g_act in guided_actions.items():
+                        if zid not in probe_actions:
+                            probe_actions[zid] = g_act
         if probes_dirty:
             await self.async_save_storage()
 
@@ -1482,11 +1538,73 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             "piggyback_only": state.piggyback_only,
         }
 
+    async def async_start_guided_probe(
+        self,
+        zone_ids: list[str] | None = None,
+        *,
+        duration_hours: float = 168.0,
+        slot_hours: float = 2.0,
+        comfort_band_c: float = 0.5,
+        piggyback_only: bool = True,
+        overnight_only: bool = False,
+    ) -> dict[str, Any]:
+        """Start (or replace) a multi-zone Guided Subset SysID probe."""
+        zone_map = {z.id: z for z in self.system_config.zones}
+        if zone_ids:
+            target_ids = [str(z).strip() for z in zone_ids if str(z).strip()]
+            unknown = [zid for zid in target_ids if zid not in zone_map]
+            if unknown:
+                raise ValueError(f"Unknown zone_id(s): {', '.join(unknown)}.")
+        else:
+            target_ids = [z.id for z in self.system_config.zones if z.hvac_mode == "heat"]
+        if not target_ids:
+            raise ValueError("No heat-mode zones available for guided probing.")
+        for zid in target_ids:
+            if zone_map[zid].hvac_mode != "heat":
+                raise ValueError(
+                    f"Zone '{zid}' has hvac_mode='{zone_map[zid].hvac_mode}'; set it to 'heat' before probing."
+                )
+
+        now_ts = datetime.now(timezone.utc).timestamp()
+        weights = {zid: zone_map[zid].hydraulic_weight for zid in target_ids}
+        tuning = self.system_config.tuning
+        min_flow = max(float(tuning.min_safe_flow_weight), float(tuning.min_active_flow_weight))
+        state = create_guided_probe(
+            target_ids,
+            weights,
+            now_ts,
+            always_on_weight=float(tuning.always_on_weight),
+            min_flow_weight=min_flow,
+            duration_hours=duration_hours,
+            slot_hours=slot_hours,
+            comfort_band_c=comfort_band_c,
+            piggyback_only=piggyback_only,
+            overnight_only=overnight_only,
+        )
+        self.guided_probe = state
+        await self.async_save_storage()
+        await self.async_request_refresh()
+        return {
+            "zone_ids": list(state.zone_ids),
+            "subsets": [list(s) for s in state.subsets],
+            "started_at": datetime.fromtimestamp(state.started_ts, tz=timezone.utc).isoformat(),
+            "expires_at": datetime.fromtimestamp(state.expires_ts, tz=timezone.utc).isoformat(),
+            "slot_hours": state.slot_hours,
+            "comfort_band_c": state.comfort_band_c,
+            "piggyback_only": state.piggyback_only,
+            "overnight_only": state.overnight_only,
+        }
+
     async def async_stop_zone_probe(self, zone_id: str | None = None) -> list[str]:
-        """Stop an active zone probe (or all probes if zone_id is None)."""
+        """Stop an active zone probe (or all probes including guided probe if zone_id is None)."""
         if zone_id is None:
             stopped = list(self.zone_probes.keys())
             self.zone_probes.clear()
+            if self.guided_probe is not None:
+                for zid in self.guided_probe.zone_ids:
+                    if zid not in stopped:
+                        stopped.append(zid)
+                self.guided_probe = None
         else:
             if zone_id not in self.zone_probes:
                 return []

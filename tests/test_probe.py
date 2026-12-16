@@ -11,7 +11,15 @@ if str(COMP_ROOT) not in sys.path:
 
 import pytest
 
-from engine.probe import ZoneProbeState, create_zone_probe, step_zone_probe
+from engine.probe import (
+    GuidedProbeState,
+    ZoneProbeState,
+    build_probe_subsets,
+    create_guided_probe,
+    create_zone_probe,
+    step_guided_probe,
+    step_zone_probe,
+)
 
 
 def test_create_probe_initial_phase_and_validation() -> None:
@@ -121,4 +129,84 @@ def test_piggyback_probe_pauses_heat_timer_while_waiting_closed() -> None:
         st, now + 6.0 * 3600.0, 20.0, dt_s=300.0, piggyback_heating_active=True
     )
     assert st_active is not None and st_active.phase == "cool"
+
+
+def test_build_probe_subsets_respects_min_flow_and_full_rank() -> None:
+    zids = ["a", "b", "c", "d"]
+    weights = {"a": 2.0, "b": 2.0, "c": 2.0, "d": 2.0}
+    # With min_flow_weight=3.5 and always_on=0, subsets must have size >= 2
+    subs = build_probe_subsets(zids, weights, always_on_weight=0.0, min_flow_weight=3.5)
+    assert all(len(s) >= 2 for s in subs)
+    assert len(subs) >= 4
+    # With always_on_weight=4.0 >= min_flow_weight, singletons are allowed
+    subs_single = build_probe_subsets(zids, weights, always_on_weight=4.0, min_flow_weight=3.5)
+    assert subs_single == (("a",), ("b",), ("c",), ("d",))
+
+
+def test_guided_probe_rotation_comfort_gates_and_roundtrip() -> None:
+    st = create_guided_probe(
+        ["living", "kitchen", "bedroom"],
+        {"living": 3.0, "kitchen": 2.0, "bedroom": 2.0},
+        1000.0,
+        min_flow_weight=3.5,
+        duration_hours=48.0,
+        slot_hours=2.0,
+        comfort_band_c=0.5,
+        piggyback_only=True,
+        overnight_only=True,
+    )
+    restored = GuidedProbeState.from_dict(st.to_dict())
+    assert restored == st
+
+    temps = {"living": 21.0, "kitchen": 21.0, "bedroom": 20.0}
+    targets = {"living": 21.0, "kitchen": 21.0, "bedroom": 20.0}
+
+    # Daytime with overnight_only=True -> paused, no overrides emitted
+    st_day, act_day = step_guided_probe(
+        st, 1300.0, temps, targets, dt_s=300.0, piggyback_heating_active=True, is_night=False
+    )
+    assert st_day is not None
+    assert act_day == {}
+
+    # Nighttime + piggyback active -> active subset forced open, inactive forced closed
+    st_n1, act_n1 = step_guided_probe(
+        st_day, 1600.0, temps, targets, dt_s=300.0, piggyback_heating_active=True, is_night=True
+    )
+    assert st_n1 is not None
+    assert act_n1["living"].force_valve is True
+    assert act_n1["kitchen"].force_valve is True
+    assert act_n1["bedroom"].force_valve is False
+
+    # Comfort band protection: if inactive bedroom drops <= target - 0.5, omit force-close override
+    st_cold, act_cold = step_guided_probe(
+        st_n1,
+        1900.0,
+        {"living": 21.0, "kitchen": 21.0, "bedroom": 19.4},
+        targets,
+        dt_s=300.0,
+        piggyback_heating_active=True,
+        is_night=True,
+    )
+    assert "bedroom" not in act_cold
+
+    # After slot_hours=2h of active heating, subset rotates
+    assert st_cold is not None
+    st_rot, _ = step_guided_probe(
+        st_cold,
+        st_cold.slot_started_ts + 2.0 * 3600.0 + 10.0,
+        temps,
+        targets,
+        dt_s=300.0,
+        piggyback_heating_active=True,
+        is_night=True,
+    )
+    assert st_rot is not None
+    assert st_rot.subset_index == 1
+    assert st_rot.slots_completed == 1
+
+    # Expiry returns (None, {})
+    st_exp, act_exp = step_guided_probe(
+        st_rot, st_rot.expires_ts + 1.0, temps, targets, is_night=True
+    )
+    assert st_exp is None and act_exp == {}
 
