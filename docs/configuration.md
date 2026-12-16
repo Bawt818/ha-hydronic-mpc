@@ -80,6 +80,8 @@ Add, edit, or remove controlled UFH zones, or open **Manage Uncontrolled Zones**
 | **Pass-Through Pipes** *(Manage Zones → Manage Pass-Through Pipes)* | `pass_through_links` | `[]` | Configure transit pipe heat gain in a zone triggered by flow to a specific source (**Always-Open Zones**, another controlled zone, or an uncontrolled zone)—works even with `0` AOZ. |
 | **Floor Covered by Rugs / Furniture (%)** | `covered_floor_pct` | `0` | `0–90%`. Reduces slab-to-air conductance and shifts operative temperature slightly more toward air temperature. |
 | **Room Envelope Exposure** | `envelope_exposure` (`envelope_loss_factor`) | `normal` (`1.0`) | Preset for initial heat-loss prior: `interior` (`0.75`), `normal` (`1.0`), `exposed` (`1.3` — attic, skylight, 3+ exterior walls), or `poorly_insulated` (`1.6` — conservatory). |
+| **Slab Construction** | `slab_type` | `standard_screed` (`0.42 MJ/K/m²`) | Sets initial slab thermal mass (`c_slab_mj_k`): `standard_screed` (5–7 cm), `heavy_screed` (`0.60`), `thin_screed` (`0.25`), or `dry_timber` (`0.12`). Changing this only updates `c_slab_mj_k` and preserves calibrated `u_out_wk` / `g_sa_wk`. |
+| **Room Wall / Ceiling Mass** | `envelope_mass` | `standard` (`0.14 MJ/K/m²`) | Sets initial fast thermal mass (`c_air_mj_k`): `standard`, `heavy_masonry` (`0.22`), or `lightweight_attic` (`0.08` — drywall/attic). Changing this only updates `c_air_mj_k`. |
 | **Calibration History Cutoff** | `history_start` | `null` | Optional ISO-8601 date/datetime (e.g., `2026-12-14` or `2026-12-14T18:00:00`). Offline calibration masks temperature samples before this timestamp for this zone only (useful when relocating a sensor from another room). |
 
 ### Schedule, Cooling & PV (Optional)
@@ -251,6 +253,7 @@ Open **Configure → Auto-Calibrate Model from History** to fit your installatio
 - `hydronic_mpc.calibrate_model`: Supports `days`, optional `zones` (fit only selected zone(s) + touching couplings while keeping other zones frozen), `start_time` / `end_time` (ISO-8601 window overriding `days`), fit toggles, `apply` (default `false` for safe dry-run comparisons), and `force` (default `false` to prevent applying non-improving fits). Returns full diagnostics, validation metrics, and parameter diffs as response data.
 - `hydronic_mpc.revert_calibration`: Restores the pre-calibration backup snapshot.
 - `hydronic_mpc.start_zone_probe` / `hydronic_mpc.stop_zone_probe`: Runs or stops a temporary Bounded Hysteresis excitation cycle on a single zone (`duration_hours`, `min_temp`, `max_temp`, `max_heat_hours`, `max_cool_hours`, `piggyback_only`) to generate clean transients for calibration.
+- `hydronic_mpc.start_guided_probe`: Rotates linearly independent valve subsets across multiple zones (`zone_ids`, `duration_hours`, `slot_hours`, `comfort_band_c`, `piggyback_only`, `overnight_only`) within comfort bounds to break hydraulic collinearity before whole-house calibration.
 
 ---
 
