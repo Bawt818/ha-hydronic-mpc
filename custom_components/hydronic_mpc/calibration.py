@@ -312,7 +312,7 @@ async def async_load_calibration_dataset(
     end_time: datetime | str | None = None,
     exclude_high_watt_gains: bool = True,
     high_watt_gain_threshold_w: float = 1500.0,
-    high_watt_gain_cooldown_hours: float = 6.0,
+    high_watt_gain_cooldown_hours: float = 18.0,
 ) -> CalibrationDataset:
     """Fetch Recorder history for all configured entities and align onto a 5-min UTC grid."""
     try:
@@ -763,8 +763,9 @@ async def async_load_calibration_dataset(
                     for nb in strong_neighbors.get(zi, ()):
                         if nb not in masked_zones:
                             masked_zones.append(nb)
-                if si is not None and si not in masked_zones:
-                    masked_zones.append(si)
+                if si is not None:
+                    if si not in masked_zones:
+                        masked_zones.append(si)
                     for nb in strong_neighbors.get(si, ()):
                         if nb not in masked_zones:
                             masked_zones.append(nb)
@@ -1100,6 +1101,10 @@ def format_calibration_summary_markdown(result: CalibrationResult) -> str:
         f"outdoor {d.t_out_min_c:.1f}–{d.t_out_max_c:.1f} °C) in {result.elapsed_s:.1f}s "
         f"({result.iterations_run} steps).",
     ]
+    if d.auto_disturbance_excluded_hours > 0.0:
+        lines.append(
+            f"**Auto-masked disturbances:** {d.auto_disturbance_excluded_hours:.1f} h excluded."
+        )
     if result.baseline_metrics and result.calibrated_metrics:
         b = result.baseline_metrics
         c = result.calibrated_metrics

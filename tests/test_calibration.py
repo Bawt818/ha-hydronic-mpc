@@ -15,7 +15,9 @@ from engine.calibration import (  # noqa: E402
     CalibrationOptions,
     _build_model_spec,
     _build_windows,
+    _estimate_whole_house_u_out,
     _loss_and_adjoint,
+    analyze_dataset,
     fit_thermal_model,
 )
 from engine.models import (  # noqa: E402
@@ -741,6 +743,60 @@ def test_per_zone_masking_preserves_other_zones():
     assert math.isfinite(loss)
     # Zone 1 u_out gradient must still be non-zero even though zone 0 is fully masked
     assert abs(grad[spec.u_out_idx[1]]) > 0.0
+
+
+def test_analyze_dataset_freezes_heavily_masked_zone():
+    cfg = _make_synthetic_system(aoz=6.0, with_windows=False, with_uncontrolled=False)
+    ds = _simulate_synthetic_dataset(cfg, days=4, noise_std=0.01, seed=9)
+    n_steps = len(ds.timestamps)
+    # Mask >85% of zone 0 observations via zone_loss_mask while keeping zone 1 unmasked
+    ds.zone_loss_mask = [[(t < int(n_steps * 0.10)), True] for t in range(n_steps)]
+    diag, frozen = analyze_dataset(cfg, ds)
+    assert 0 in frozen
+    assert 1 not in frozen
+    assert diag.zone_stats[0].frozen_due_to_missing_data is True
+    assert diag.zone_stats[0].valid_temp_fraction < 0.20
+
+
+def test_staged_fitting_respects_n_iters_and_pure_cauchy():
+    cfg = _make_synthetic_system(aoz=6.0, with_windows=False, with_uncontrolled=False)
+    ds = _simulate_synthetic_dataset(cfg, days=4, noise_std=0.02, seed=10)
+    guess_cfg = _make_synthetic_system(aoz=6.0, with_windows=False, with_uncontrolled=False)
+    guess_cfg.zones[0].u_out_wk = 38.0
+
+    res_annealed = fit_thermal_model(
+        guess_cfg,
+        ds,
+        CalibrationOptions(n_iters=40, staged_fitting=True, robust_loss="annealed_cauchy"),
+    )
+    assert res_annealed.success is True
+    assert res_annealed.iterations_run <= 40
+
+    res_cauchy = fit_thermal_model(
+        guess_cfg,
+        ds,
+        CalibrationOptions(n_iters=35, staged_fitting=True, robust_loss="cauchy"),
+    )
+    assert res_cauchy.success is True
+    assert res_cauchy.iterations_run <= 35
+
+
+def test_estimate_whole_house_u_out_scales_by_controlled_share():
+    cfg = _make_synthetic_system(aoz=6.0, with_windows=False, with_uncontrolled=False)
+    ds = _simulate_synthetic_dataset(cfg, days=4, noise_std=0.01, seed=12)
+    # Make dataset uniformly cold and low-solar with clean measurements
+    for t in range(len(ds.timestamps)):
+        ds.ghi_eff[t] = 0.0
+        ds.t_out[t] = 0.0
+        ds.t_meas[t] = [20.0, 20.0]
+        ds.valve_open[t] = [True, False]
+        ds.hp_heat_w[t] = 4000.0
+        ds.q_int[t] = [0.0, 0.0]
+    u_est = _estimate_whole_house_u_out(cfg, ds, None)
+    assert u_est is not None
+    # With aoz=6.0 and living hydraulic_weight=5.0, controlled share is 5/11 of 4000W (~1818W)
+    # Plus base_gain_w (120 + 60 = 180W) => ~2000W / 20K = ~100 W/K (much less than 4180/20 = 209 W/K)
+    assert u_est < 115.0
 
 
 

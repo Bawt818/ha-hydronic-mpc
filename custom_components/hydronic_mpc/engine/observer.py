@@ -425,9 +425,7 @@ class CoupledThermalObserver:
             if prev_qi is not None and abs(q_int_list[i] - prev_qi) > 100.0:
                 self._last_q_int_burst_ts[z.id] = now_ts
             self._last_q_int[z.id] = q_int_list[i]
-            if q_int_list[i] >= ADAPT_HIGH_Q_INT_W or (
-                self.d_bias[i] >= ADAPT_DBIAS_SPIKE_W and q_sol_list[i] < 40.0
-            ):
+            if q_int_list[i] >= ADAPT_HIGH_Q_INT_W:
                 self._last_heat_spike_ts[z.id] = now_ts
 
         source_active = telemetry.compressor_on or is_heating or defrost_now
@@ -493,6 +491,11 @@ class CoupledThermalObserver:
                 q_int_quiet = (
                     now_ts - self._last_q_int_burst_ts.get(z.id, -1e9)
                 ) >= ADAPT_Q_INT_COOLDOWN_S
+                if (
+                    q_sol_list[i] < 40.0
+                    and (self.d_bias[i] - self.d_bias_base.get(z.id, 0.0)) >= ADAPT_DBIAS_SPIKE_W
+                ):
+                    self._last_heat_spike_ts[z.id] = now_ts
                 heat_spike_quiet = (
                     now_ts - self._last_heat_spike_ts.get(z.id, -1e9)
                 ) >= ADAPT_HEAT_SPIKE_COOLDOWN_S
@@ -561,6 +564,8 @@ class CoupledThermalObserver:
                     self.solar_adapt_status[z.id] = "low_solar"
                 elif not q_int_quiet:
                     self.solar_adapt_status[z.id] = "q_int_burst"
+                elif not heat_spike_quiet:
+                    self.solar_adapt_status[z.id] = "heat_spike_cooldown"
                 elif q_int_list[i] > 0.25 * q_sol_raw:
                     self.solar_adapt_status[z.id] = "q_int_too_high"
                 elif (

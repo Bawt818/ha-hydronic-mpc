@@ -3517,7 +3517,13 @@ def test_calibration_excludes_high_watt_step_gain_cooldown_and_renders_full_summ
         # 1. Default exclude_high_watt_gains=True masks fireplace (10h..12h) + 6h cooldown (..18h)
         # in loss_mask while keeping valid_step continuous and tracking air only during active burn
         ds_masked = await cal_mod.async_load_calibration_dataset(
-            hass, sys_cfg, entry_data, days=4, now_utc=now_utc, exclude_high_watt_gains=True
+            hass,
+            sys_cfg,
+            entry_data,
+            days=4,
+            now_utc=now_utc,
+            exclude_high_watt_gains=True,
+            high_watt_gain_cooldown_hours=6.0,
         )
         assert ds_masked.gain_excluded_names == ["Fireplace"]
         assert ds_masked.gain_excluded_steps == 8 * 12  # 2h active + 6h cooldown

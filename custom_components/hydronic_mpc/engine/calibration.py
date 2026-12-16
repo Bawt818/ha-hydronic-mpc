@@ -211,7 +211,9 @@ class _ModelSpec:
 
 
 def analyze_dataset(
-    config: SystemConfig, dataset: CalibrationDataset
+    config: SystemConfig,
+    dataset: CalibrationDataset,
+    zone_loss_mask: list[list[bool]] | None = None,
 ) -> tuple[CalibrationDiagnostics, set[int]]:
     """Inspect dataset coverage, identify bad sensors, and return diagnostics + frozen zones."""
     t_len = len(dataset.timestamps)
@@ -253,6 +255,7 @@ def analyze_dataset(
         )
 
     n_valid_zones = 0
+    eff_zm = zone_loss_mask if zone_loss_mask is not None else dataset.zone_loss_mask
     for zi, z in enumerate(config.zones):
         if not valid_steps:
             cov = 0.0
@@ -262,7 +265,9 @@ def analyze_dataset(
             valid_cnt = sum(
                 1
                 for t in valid_steps
-                if dataset.t_meas[t][zi] is not None and math.isfinite(dataset.t_meas[t][zi])  # type: ignore[arg-type]
+                if (eff_zm is None or eff_zm[t][zi])
+                and dataset.t_meas[t][zi] is not None
+                and math.isfinite(dataset.t_meas[t][zi])  # type: ignore[arg-type]
             )
             cov = valid_cnt / len(valid_steps)
             open_cnt = sum(1 for t in valid_steps if dataset.valve_open[t][zi])
@@ -771,32 +776,43 @@ def _detect_unmodeled_disturbances(
         for i, z in enumerate(config.zones):
             if vo_t[i]:
                 continue
-            if dataset.q_int[t][i] >= 500.0:
+            win_s = t - steps_1h
+            if any(dataset.q_int[k][i] >= 500.0 for k in range(win_s, t + 1)):
                 continue
-            sol_w = dataset.q_sol_base[t][i] if z.id in windowed_set else dataset.ghi_eff[t]
-            if sol_w >= 80.0:
+            is_win = z.id in windowed_set
+            if any(
+                (dataset.q_sol_base[k][i] if is_win else dataset.ghi_eff[k]) >= 80.0
+                for k in range(win_s, t + 1)
+            ):
                 continue
-            # Skip if an active pass-through link could be heating this zone's slab
+            # Skip if an active pass-through link could be heating this zone's slab in the 1h window
             pt_active = False
-            if hp_on and z.pass_through_links:
-                for lk in z.pass_through_links:
-                    if lk.weight <= 0.0:
+            if z.pass_through_links:
+                for k in range(win_s, t + 1):
+                    if dataset.hp_heat_w[k] <= 0.0:
                         continue
-                    if lk.source == "__aoz__" and aoz_active:
-                        pt_active = True
-                        break
-                    if lk.source == "__any__" and (
-                        aoz_active or any(uo_t) or any(vo_t[j] for j in range(n) if j != i)
-                    ):
-                        pt_active = True
-                        break
-                    sc = z_idx.get(lk.source)
-                    if sc is not None and vo_t[sc]:
-                        pt_active = True
-                        break
-                    su = u_idx.get(lk.source)
-                    if su is not None and su < len(uo_t) and uo_t[su]:
-                        pt_active = True
+                    vo_k = dataset.valve_open[k]
+                    uo_k = dataset.uncontrolled_open[k]
+                    for lk in z.pass_through_links:
+                        if lk.weight <= 0.0:
+                            continue
+                        if lk.source == "__aoz__" and aoz_active:
+                            pt_active = True
+                            break
+                        if lk.source == "__any__" and (
+                            aoz_active or any(uo_k) or any(vo_k[j] for j in range(n) if j != i)
+                        ):
+                            pt_active = True
+                            break
+                        sc = z_idx.get(lk.source)
+                        if sc is not None and vo_k[sc]:
+                            pt_active = True
+                            break
+                        su = u_idx.get(lk.source)
+                        if su is not None and su < len(uo_k) and uo_k[su]:
+                            pt_active = True
+                            break
+                    if pt_active:
                         break
             if pt_active:
                 continue
@@ -812,7 +828,7 @@ def _detect_unmodeled_disturbances(
                 if tm_2h is not None and math.isfinite(tm_2h):
                     rise_2h = tm_now - tm_2h
 
-            if rise_1h >= 0.85 or (
+            if rise_1h >= 1.10 or (
                 (rise_1h >= 0.50 or rise_2h >= 0.75)
                 and not any(
                     dataset.valve_open[k][i] and dataset.hp_heat_w[k] > 0.0
@@ -926,15 +942,29 @@ def _estimate_whole_house_u_out(
     e_net_j = 0.0
     dt_deg_s = 0.0
     dt_s = dataset.dt_s
+    ao_w = max(0.0, float(config.tuning.always_on_weight))
+    z_weights = [max(0.1, float(z.hydraulic_weight)) for z in config.zones]
+    u_weights = [max(0.1, float(uz.hydraulic_weight)) for uz in config.uncontrolled_zones]
     for sa, sb in segments:
         t_start = clean_t_mean[sa]
         t_end = clean_t_mean[sb - 1]
         assert t_start is not None and t_end is not None
         seg_e_in = 0.0
-        for t in range(sa, sb):
+        for t in range(sa, sb - 1):
             t_m = clean_t_mean[t]
             assert t_m is not None
-            q_in_t = dataset.hp_heat_w[t] + sum(dataset.q_int[t]) + b_int_sum
+            hp_ctrl_w = 0.0
+            if dataset.hp_heat_w[t] > 0.0:
+                vo_t = dataset.valve_open[t]
+                uo_t = dataset.uncontrolled_open[t]
+                open_ctrl = sum(z_weights[i] for i in range(n) if vo_t[i])
+                open_unctrl = sum(
+                    u_weights[u] for u in range(len(u_weights)) if u < len(uo_t) and uo_t[u]
+                )
+                denom = ao_w + open_ctrl + open_unctrl
+                if denom > 1e-6:
+                    hp_ctrl_w = dataset.hp_heat_w[t] * (open_ctrl / denom)
+            q_in_t = hp_ctrl_w + sum(dataset.q_int[t]) + b_int_sum
             seg_e_in += q_in_t * dt_s
             dt_deg_s += (t_m - dataset.t_out[t]) * dt_s
         e_net_j += seg_e_in - c_total_j_k * (t_end - t_start)
@@ -2223,7 +2253,21 @@ def fit_thermal_model(
         if unknown:
             raise ValueError(f"Unknown target zone(s): {', '.join(unknown)}")
 
-    diag, missing_data_frozen = analyze_dataset(config, dataset)
+    if opts.auto_detect_disturbances:
+        eff_zone_mask, eff_air_track, auto_excl_h = _detect_unmodeled_disturbances(
+            config,
+            dataset,
+            cooldown_hours=opts.high_watt_gain_cooldown_hours,
+        )
+    else:
+        eff_zone_mask = dataset.zone_loss_mask
+        eff_air_track = dataset.air_track_zones
+        auto_excl_h = 0.0
+
+    diag, missing_data_frozen = analyze_dataset(
+        config, dataset, zone_loss_mask=eff_zone_mask
+    )
+    diag.auto_disturbance_excluded_hours = round(auto_excl_h, 2)
     if target_zones_tuple:
         target_set = set(target_zones_tuple)
         user_frozen = {i for i, z in enumerate(config.zones) if z.id not in target_set}
@@ -2324,17 +2368,6 @@ def fit_thermal_model(
         user_frozen=user_frozen,
     )
 
-    if opts.auto_detect_disturbances:
-        eff_zone_mask, eff_air_track, auto_excl_h = _detect_unmodeled_disturbances(
-            config,
-            dataset,
-            cooldown_hours=opts.high_watt_gain_cooldown_hours,
-        )
-        diag.auto_disturbance_excluded_hours = round(auto_excl_h, 2)
-    else:
-        eff_zone_mask = dataset.zone_loss_mask
-        eff_air_track = dataset.air_track_zones
-
     whole_house_u_target = (
         _estimate_whole_house_u_out(config, dataset, eff_zone_mask)
         if (not frozen_zones and opts.whole_house_u_anchor_weight > 0.0)
@@ -2355,16 +2388,11 @@ def fit_thermal_model(
     best_theta = theta0[:]
     iters_run = 0
     hit_budget = False
-    stage2_loss_mode = (
-        "cauchy" if opts.robust_loss in ("cauchy", "annealed_cauchy") else "huber"
-    )
-    stage2_scale = (
-        opts.cauchy_scale_c if stage2_loss_mode == "cauchy" else opts.huber_delta_c
-    )
 
-    if opts.staged_fitting:
+    if opts.staged_fitting and opts.robust_loss == "annealed_cauchy":
         # Stage 1 (Huber warm-start): enter the right physical basin from perturbed priors
-        use_cauchy_s2 = opts.robust_loss in ("cauchy", "annealed_cauchy")
+        s1_iters = min(65, max(1, int(round(opts.n_iters * 0.4))))
+        s2_iters = max(0, opts.n_iters - s1_iters)
         best_theta, _, it1, hit_budget = _run_adam_stage(
             spec,
             dataset,
@@ -2375,7 +2403,7 @@ def fit_thermal_model(
             active_override=None,
             loss_mode="huber",
             loss_scale=opts.huber_delta_c,
-            n_iters=min(65 if use_cauchy_s2 else opts.n_iters, opts.n_iters),
+            n_iters=s1_iters,
             lr=opts.learning_rate,
             t_start_wall=t_start_wall,
             max_elapsed_s=opts.max_elapsed_s,
@@ -2387,7 +2415,7 @@ def fit_thermal_model(
         iters_run += it1
 
         # Stage 2 (Cauchy refinement): suppress residual outlier tails (e.g. unmodeled wall heat)
-        if use_cauchy_s2 and not hit_budget:
+        if s2_iters > 0 and not hit_budget:
             best_theta, _, it2, hit_budget = _run_adam_stage(
                 spec,
                 dataset,
@@ -2398,7 +2426,7 @@ def fit_thermal_model(
                 active_override=None,
                 loss_mode="cauchy",
                 loss_scale=opts.cauchy_scale_c,
-                n_iters=min(95, opts.n_iters),
+                n_iters=s2_iters,
                 lr=opts.learning_rate,
                 t_start_wall=t_start_wall,
                 max_elapsed_s=opts.max_elapsed_s,
@@ -2409,7 +2437,9 @@ def fit_thermal_model(
             )
             iters_run += it2
     else:
-        single_mode = "cauchy" if opts.robust_loss == "cauchy" else "huber"
+        single_mode = (
+            "cauchy" if opts.robust_loss in ("cauchy", "annealed_cauchy") else "huber"
+        )
         single_scale = opts.cauchy_scale_c if single_mode == "cauchy" else opts.huber_delta_c
         best_theta, _, iters_run, hit_budget = _run_adam_stage(
             spec,
