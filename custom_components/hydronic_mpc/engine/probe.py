@@ -222,6 +222,38 @@ class GuidedProbeState:
         )
 
 
+def _indicator_rank(subsets: Sequence[tuple[str, ...]], zids: tuple[str, ...]) -> int:
+    """Compute column rank of the binary subset indicator matrix over GF(R)."""
+    n = len(zids)
+    idx_map = {z: i for i, z in enumerate(zids)}
+    rows: list[list[float]] = []
+    for sub in subsets:
+        row = [0.0] * n
+        for z in sub:
+            row[idx_map[z]] = 1.0
+        rows.append(row)
+    rank = 0
+    for col in range(n):
+        piv = None
+        for r in range(rank, len(rows)):
+            if abs(rows[r][col]) > 1e-9:
+                piv = r
+                break
+        if piv is None:
+            continue
+        rows[rank], rows[piv] = rows[piv], rows[rank]
+        inv_p = 1.0 / rows[rank][col]
+        for c in range(col, n):
+            rows[rank][c] *= inv_p
+        for r in range(len(rows)):
+            if r != rank and abs(rows[r][col]) > 1e-9:
+                factor = rows[r][col]
+                for c in range(col, n):
+                    rows[r][c] -= factor * rows[rank][c]
+        rank += 1
+    return rank
+
+
 def build_probe_subsets(
     zone_ids: Sequence[str],
     zone_weights: dict[str, float],
@@ -229,7 +261,7 @@ def build_probe_subsets(
     always_on_weight: float = 0.0,
     min_flow_weight: float = 0.0,
 ) -> tuple[tuple[str, ...], ...]:
-    """Generate linearly independent valve subsets meeting minimum flow requirements."""
+    """Generate linearly independent valve subsets where every subset meets min_flow_weight."""
     zids = tuple(dict.fromkeys(str(z) for z in zone_ids if z))
     n = len(zids)
     if n == 0:
@@ -237,40 +269,63 @@ def build_probe_subsets(
     if n == 1:
         return ((zids[0],), ())
 
+    idx_map = {z: i for i, z in enumerate(zids)}
     ao_w = max(0.0, float(always_on_weight))
     req_w = max(0.0, float(min_flow_weight))
-    k = min(2, n)
+
+    def _sub_w(sub: Sequence[str]) -> float:
+        return ao_w + sum(max(0.1, float(zone_weights.get(z, 1.0))) for z in sub)
+
+    def _canon(sub: Sequence[str]) -> tuple[str, ...]:
+        return tuple(sorted(dict.fromkeys(sub), key=lambda z: idx_map[z]))
+
     if req_w > 0.0:
         if ao_w >= req_w:
             k = 1
         else:
+            k = n
             for cand_k in range(1, n + 1):
-                if any(
-                    ao_w + sum(max(0.1, float(zone_weights.get(zids[(i + off) % n], 1.0))) for off in range(cand_k))
-                    >= req_w
+                if all(
+                    _sub_w([zids[(i + off) % n] for off in range(cand_k)]) >= req_w
                     for i in range(n)
                 ):
                     k = cand_k
                     break
-            else:
-                k = n
     elif ao_w > 0.0:
         k = 1
+    else:
+        k = min(2, n)
 
     subsets: list[tuple[str, ...]] = []
-    seen: set[tuple[str, ...]] = set()
+    seen: set[frozenset[str]] = set()
+
+    def _try_add(raw: Sequence[str]) -> None:
+        sub = _canon(raw)
+        if not sub:
+            return
+        key = frozenset(sub)
+        if key in seen:
+            return
+        if req_w > 0.0 and _sub_w(sub) < req_w:
+            return
+        seen.add(key)
+        subsets.append(sub)
+
     for i in range(n):
-        sub = tuple(zids[(i + off) % n] for off in range(k))
-        if sub not in seen:
-            seen.add(sub)
-            subsets.append(sub)
-    if k == 2 and n >= 4:
-        for i in range(n):
-            sub = (zids[i], zids[(i + 2) % n])
-            rev = (sub[1], sub[0])
-            if sub not in seen and rev not in seen:
-                seen.add(sub)
-                subsets.append(sub)
+        _try_add([zids[(i + off) % n] for off in range(k)])
+
+    if 1 < k < n and _indicator_rank(subsets, zids) < n:
+        for shift in range(1, n - k + 1):
+            for i in range(n):
+                cand = [zids[(i + off) % n] for off in range(k - 1)]
+                cand.append(zids[(i + k - 1 + shift) % n])
+                if len(set(cand)) == k:
+                    _try_add(cand)
+            if _indicator_rank(subsets, zids) >= n:
+                break
+
+    if not subsets:
+        subsets.append(zids)
     return tuple(subsets)
 
 
@@ -351,8 +406,22 @@ def step_guided_probe(
         return paused_state, {}
 
     if state.piggyback_only and not piggyback_heating_active:
-        slot_started_ts = min(float(now_ts), slot_started_ts + max(0.0, float(dt_s)))
-    elif (now_ts - slot_started_ts) >= state.slot_hours * 3600.0:
+        paused_state = GuidedProbeState(
+            zone_ids=state.zone_ids,
+            subsets=state.subsets,
+            started_ts=state.started_ts,
+            slot_started_ts=min(float(now_ts), slot_started_ts + max(0.0, float(dt_s))),
+            expires_ts=state.expires_ts,
+            subset_index=subset_index,
+            slot_hours=state.slot_hours,
+            comfort_band_c=state.comfort_band_c,
+            piggyback_only=state.piggyback_only,
+            overnight_only=state.overnight_only,
+            slots_completed=slots_completed,
+        )
+        return paused_state, {}
+
+    if (now_ts - slot_started_ts) >= state.slot_hours * 3600.0:
         subset_index = (subset_index + 1) % len(state.subsets)
         slots_completed += 1
         slot_started_ts = float(now_ts)
@@ -381,17 +450,19 @@ def step_guided_probe(
                 zone_id=zid,
                 phase="cool",
                 force_valve=False,
-                piggyback_only=state.piggyback_only,
+                piggyback_only=False,
                 exclude_from_safe_flow_padding=True,
             )
             continue
         if zid in active_set:
             if t_air < target + state.comfort_band_c:
+                # Piggyback gating (if enabled) was already satisfied above; emit direct force_valve
+                # so all-zone guided probing never deadlocks waiting on unprobed zones.
                 actions[zid] = ZoneProbeAction(
                     zone_id=zid,
                     phase="heat",
                     force_valve=True,
-                    piggyback_only=state.piggyback_only,
+                    piggyback_only=False,
                     exclude_from_safe_flow_padding=False,
                 )
         else:
@@ -400,7 +471,7 @@ def step_guided_probe(
                     zone_id=zid,
                     phase="cool",
                     force_valve=False,
-                    piggyback_only=state.piggyback_only,
+                    piggyback_only=False,
                     exclude_from_safe_flow_padding=True,
                 )
     return next_state, actions

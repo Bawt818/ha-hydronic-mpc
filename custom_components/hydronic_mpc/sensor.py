@@ -105,6 +105,18 @@ def _zone_decision_reason_attrs(
             "min_temp": probe.min_temp,
             "max_temp": probe.max_temp,
         }
+    guided = getattr(coordinator, "guided_probe", None)
+    if guided is not None and zone_id in guided.zone_ids:
+        active_sub = guided.subsets[guided.subset_index % len(guided.subsets)]
+        attrs["guided_probe"] = {
+            "active_in_slot": zone_id in active_sub,
+            "subset_index": guided.subset_index,
+            "total_subsets": len(guided.subsets),
+            "slots_completed": guided.slots_completed,
+            "piggyback_only": guided.piggyback_only,
+            "overnight_only": guided.overnight_only,
+            "expires_at": datetime.fromtimestamp(guided.expires_ts, tz=timezone.utc).isoformat(),
+        }
     return attrs
 
 

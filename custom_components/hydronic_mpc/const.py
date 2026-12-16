@@ -188,8 +188,8 @@ def compute_zone_thermal_params(
     c_air_per_m2 = ENVELOPE_C_AIR_MJ_K_PER_M2.get(
         envelope_mass, ENVELOPE_C_AIR_MJ_K_PER_M2["standard"]
     )
-    min_c_slab = 2.0 if slab_type == "standard_screed" else 1.0
-    min_c_air = 1.0 if envelope_mass == "standard" else 0.5
+    min_c_slab = 2.0 if slab_type in ("standard_screed", "heavy_screed") else 1.0
+    min_c_air = 1.0 if envelope_mass in ("standard", "heavy_masonry") else 0.5
     return {
         "c_slab_mj_k": round(max(min_c_slab, area * c_slab_per_m2), 2),
         "c_air_mj_k": round(max(min_c_air, area * c_air_per_m2), 2),

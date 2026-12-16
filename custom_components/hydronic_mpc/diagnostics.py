@@ -82,6 +82,11 @@ async def async_get_config_entry_diagnostics(
                 zid: st.to_dict()
                 for zid, st in getattr(coordinator, "zone_probes", {}).items()
             },
+            "guided_probe": (
+                coordinator.guided_probe.to_dict()
+                if getattr(coordinator, "guided_probe", None) is not None
+                else None
+            ),
         }
     )
     payload["heat_source_profile"] = _json_safe(

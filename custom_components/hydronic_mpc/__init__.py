@@ -344,6 +344,9 @@ def _async_unregister_services_if_unused(hass: HomeAssistant, unloading_entry_id
         hass.services.async_remove(DOMAIN, SERVICE_CALIBRATE_MODEL)
         hass.services.async_remove(DOMAIN, SERVICE_REVERT_CALIBRATION)
         hass.services.async_remove(DOMAIN, SERVICE_RESET_ONLINE_ADAPTATION)
+        hass.services.async_remove(DOMAIN, SERVICE_START_ZONE_PROBE)
+        hass.services.async_remove(DOMAIN, SERVICE_START_GUIDED_PROBE)
+        hass.services.async_remove(DOMAIN, SERVICE_STOP_ZONE_PROBE)
     domain_data["services_registered"] = False
 
 

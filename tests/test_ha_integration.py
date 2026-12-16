@@ -5092,6 +5092,13 @@ def test_slab_and_envelope_mass_presets_selective_recalculation():
     assert updated["u_out_wk"] == 11.2
     assert updated["g_sa_wk"] == 175.5
 
+    # Small 3 m^2 room: heavy presets must be >= standard presets (no floor inversion)
+    const_mod = importlib.import_module("custom_components.hydronic_mpc.const")
+    std_small = const_mod.compute_zone_thermal_params(3.0, slab_type="standard_screed", envelope_mass="standard")
+    hvy_small = const_mod.compute_zone_thermal_params(3.0, slab_type="heavy_screed", envelope_mass="heavy_masonry")
+    assert hvy_small["c_slab_mj_k"] >= std_small["c_slab_mj_k"]
+    assert hvy_small["c_air_mj_k"] >= std_small["c_air_mj_k"]
+
 
 def test_guided_probe_service_start_persist_and_stop():
     """Coordinator starts, persists, and stops multi-zone guided probes cleanly."""
@@ -5105,7 +5112,10 @@ def test_guided_probe_service_start_persist_and_stop():
 
     async def _run():
         HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        init_mod = importlib.import_module("custom_components.hydronic_mpc")
         coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        diag_mod = importlib.import_module("custom_components.hydronic_mpc.diagnostics")
+        sensor_mod = importlib.import_module("custom_components.hydronic_mpc.sensor")
         hass = HomeAssistant(states_map)
         hass.data = {}
         entry = ConfigEntry(
@@ -5135,17 +5145,50 @@ def test_guided_probe_service_start_persist_and_stop():
             },
             options={},
         )
+        hass.config_entries = type(
+            "_CfgEntries",
+            (),
+            {"async_entries": staticmethod(lambda _dom: [entry])},
+        )()
         async def _noop() -> None:
             return None
 
         coord = coord_mod.HydronicMPCCoordinator(hass, entry)
         coord.async_request_refresh = _noop
-        res = await coord.async_start_guided_probe(
-            duration_hours=72.0, slot_hours=2.0, comfort_band_c=0.5, piggyback_only=True
+        entry.runtime_data = coord
+
+        # Register services and invoke start_guided_probe handler
+        registered: dict[tuple[str, str], Any] = {}
+        hass.services.async_register = lambda dom, name, fn, **_kw: registered.__setitem__((dom, name), fn)
+        init_mod._async_register_services(hass)
+        gp_handler = registered[(init_mod.DOMAIN, init_mod.SERVICE_START_GUIDED_PROBE)]
+        res = await gp_handler(
+            type("_Call", (), {"data": {"duration_hours": 72.0, "slot_hours": 2.0, "comfort_band_c": 0.5, "piggyback_only": True}})()
         )
         assert res["zone_ids"] == ["living", "bedroom"]
-        assert len(res["subsets"]) == 2
+        assert res["subsets"] == [["living", "bedroom"]]
         assert coord.guided_probe is not None
+
+        # Diagnostics & zone sensor attributes expose guided_probe
+        diag_payload = await diag_mod.async_get_config_entry_diagnostics(hass, entry)
+        assert diag_payload["runtime_state"]["guided_probe"] is not None
+        assert diag_payload["runtime_state"]["guided_probe"]["zone_ids"] == ["living", "bedroom"]
+        from datetime import datetime, timezone
+
+        gp_attrs = sensor_mod._zone_decision_reason_attrs(
+            coord,
+            coord_mod.CoordinatorData(
+                timestamp_utc=datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc),
+                decision=type("_Dec", (), {"recommended_valves": {"living": True}, "effective_lower_target_c": {}, "effective_upper_target_c": {}, "coast_6h_peak_c": {}, "schedule_phase": "day"})(),
+                estimates={},
+                telemetry=None,
+                weather=None,
+                hp_writes_today=0,
+            ),
+            "living",
+        )
+        assert "guided_probe" in gp_attrs
+        assert gp_attrs["guided_probe"]["active_in_slot"] is True
 
         coord2 = coord_mod.HydronicMPCCoordinator(hass, entry)
         await coord2.async_load_storage()
@@ -5155,6 +5198,14 @@ def test_guided_probe_service_start_persist_and_stop():
         stopped = await coord2.async_stop_zone_probe(None)
         assert set(stopped) == {"living", "bedroom"}
         assert coord2.guided_probe is None
+
+        # Unregister removes all probe services when last entry unloads
+        removed: list[str] = []
+        hass.services.async_remove = lambda _dom, name: removed.append(name)
+        init_mod._async_unregister_services_if_unused(hass, entry.entry_id)
+        assert init_mod.SERVICE_START_ZONE_PROBE in removed
+        assert init_mod.SERVICE_START_GUIDED_PROBE in removed
+        assert init_mod.SERVICE_STOP_ZONE_PROBE in removed
 
     asyncio.run(_run())
 

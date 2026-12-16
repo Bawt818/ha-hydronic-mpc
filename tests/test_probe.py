@@ -14,6 +14,7 @@ import pytest
 from engine.probe import (
     GuidedProbeState,
     ZoneProbeState,
+    _indicator_rank,
     build_probe_subsets,
     create_guided_probe,
     create_zone_probe,
@@ -134,10 +135,28 @@ def test_piggyback_probe_pauses_heat_timer_while_waiting_closed() -> None:
 def test_build_probe_subsets_respects_min_flow_and_full_rank() -> None:
     zids = ["a", "b", "c", "d"]
     weights = {"a": 2.0, "b": 2.0, "c": 2.0, "d": 2.0}
-    # With min_flow_weight=3.5 and always_on=0, subsets must have size >= 2
+    # With min_flow_weight=3.5 and always_on=0, subsets must have size >= 2 and full rank 4
     subs = build_probe_subsets(zids, weights, always_on_weight=0.0, min_flow_weight=3.5)
     assert all(len(s) >= 2 for s in subs)
-    assert len(subs) >= 4
+    assert _indicator_rank(subs, tuple(zids)) == 4
+
+    # Unequal weights: living=3.0, bedroom=2.0, min_flow=2.5 -> bedroom alone (2.0 < 2.5) must NOT be emitted,
+    # and k==n must not emit duplicate permutations
+    subs_unequal = build_probe_subsets(
+        ["living", "bedroom"],
+        {"living": 3.0, "bedroom": 2.0},
+        always_on_weight=0.0,
+        min_flow_weight=2.5,
+    )
+    assert subs_unequal == (("living", "bedroom"),)
+
+    # n=6, k=3 (gcd(3, 6) = 3): cyclic triples alone have rank 4; strided subsets must bring rank to 6
+    zids6 = ["z0", "z1", "z2", "z3", "z4", "z5"]
+    w6 = {z: 1.5 for z in zids6}
+    subs6 = build_probe_subsets(zids6, w6, always_on_weight=0.0, min_flow_weight=4.0)
+    assert all(sum(w6[z] for z in s) >= 4.0 for s in subs6)
+    assert _indicator_rank(subs6, tuple(zids6)) == 6
+
     # With always_on_weight=4.0 >= min_flow_weight, singletons are allowed
     subs_single = build_probe_subsets(zids, weights, always_on_weight=4.0, min_flow_weight=3.5)
     assert subs_single == (("a",), ("b",), ("c",), ("d",))
@@ -168,9 +187,16 @@ def test_guided_probe_rotation_comfort_gates_and_roundtrip() -> None:
     assert st_day is not None
     assert act_day == {}
 
+    # Piggyback_only=True with HP idle -> returns {} so normal MPC runs unhindered (no deadlock)
+    st_idle, act_idle = step_guided_probe(
+        st_day, 1450.0, temps, targets, dt_s=300.0, piggyback_heating_active=False, is_night=True
+    )
+    assert st_idle is not None
+    assert act_idle == {}
+
     # Nighttime + piggyback active -> active subset forced open, inactive forced closed
     st_n1, act_n1 = step_guided_probe(
-        st_day, 1600.0, temps, targets, dt_s=300.0, piggyback_heating_active=True, is_night=True
+        st_idle, 1600.0, temps, targets, dt_s=300.0, piggyback_heating_active=True, is_night=True
     )
     assert st_n1 is not None
     assert act_n1["living"].force_valve is True
