@@ -714,11 +714,20 @@ async def async_load_calibration_dataset(
     q_int = [[0.0] * n_z for _ in range(n_steps)]
     q_int_rad = [[0.0] * n_z for _ in range(n_steps)]
     z_idx = config.zone_index()
-    gain_excluded_mask = [False] * n_steps
+    gain_excluded_zone_mask = [[False] * n_z for _ in range(n_steps)]
     air_track_zones = [[False] * n_z for _ in range(n_steps)]
     any_air_track = False
+    any_zone_excluded = False
     gain_excluded_names: list[str] = []
     cooldown_steps = max(0, int(round(high_watt_gain_cooldown_hours * 3600.0 / _DT_S)))
+    strong_neighbors: dict[int, list[int]] = {i: [] for i in range(n_z)}
+    for c in config.couplings:
+        if c.conductance_wk >= 15.0:
+            ia = z_idx.get(c.zone_a)
+            ib = z_idx.get(c.zone_b)
+            if ia is not None and ib is not None and ia != ib:
+                strong_neighbors[ia].append(ib)
+                strong_neighbors[ib].append(ia)
     for gain in config.gains:
         if not gain.entity_id:
             continue
@@ -748,10 +757,23 @@ async def async_load_calibration_dataset(
                 label = gain.name or gain.entity_id
                 if label not in gain_excluded_names:
                     gain_excluded_names.append(label)
+                masked_zones: list[int] = []
+                if zi is not None:
+                    masked_zones.append(zi)
+                    for nb in strong_neighbors.get(zi, ()):
+                        if nb not in masked_zones:
+                            masked_zones.append(nb)
+                if si is not None and si not in masked_zones:
+                    masked_zones.append(si)
+                    for nb in strong_neighbors.get(si, ()):
+                        if nb not in masked_zones:
+                            masked_zones.append(nb)
                 cooldown_rem = 0
                 for t in range(n_steps):
                     if active_flags[t]:
-                        gain_excluded_mask[t] = True
+                        for mz in masked_zones:
+                            gain_excluded_zone_mask[t][mz] = True
+                            any_zone_excluded = True
                         cooldown_rem = cooldown_steps
                         if zi is not None:
                             air_track_zones[t][zi] = True
@@ -760,7 +782,9 @@ async def async_load_calibration_dataset(
                             air_track_zones[t][si] = True
                             any_air_track = True
                     elif cooldown_rem > 0:
-                        gain_excluded_mask[t] = True
+                        for mz in masked_zones:
+                            gain_excluded_zone_mask[t][mz] = True
+                            any_zone_excluded = True
                         cooldown_rem -= 1
         if gain.is_radiant and w_series:
             alpha_rad = 1.0 - math.exp(-_DT_S / 2700.0)
@@ -789,13 +813,15 @@ async def async_load_calibration_dataset(
                 if gain.is_radiant:
                     q_int_rad[t][zi] += wt
 
-    loss_mask: list[bool] | None = None
+    zone_loss_mask: list[list[bool]] | None = None
     gain_excluded_steps = 0
-    if any(gain_excluded_mask):
-        loss_mask = valid_step[:]
+    if any_zone_excluded:
+        zone_loss_mask = [
+            [valid_step[t] and not gain_excluded_zone_mask[t][i] for i in range(n_z)]
+            for t in range(n_steps)
+        ]
         for t in range(n_steps):
-            if gain_excluded_mask[t] and valid_step[t]:
-                loss_mask[t] = False
+            if valid_step[t] and any(gain_excluded_zone_mask[t]):
                 gain_excluded_steps += 1
 
     return CalibrationDataset(
@@ -815,7 +841,8 @@ async def async_load_calibration_dataset(
         cooling_excluded_steps=cooling_excluded_steps,
         gain_excluded_steps=gain_excluded_steps,
         gain_excluded_names=gain_excluded_names,
-        loss_mask=loss_mask,
+        loss_mask=None,
+        zone_loss_mask=zone_loss_mask,
         air_track_zones=air_track_zones if any_air_track else None,
     )
 

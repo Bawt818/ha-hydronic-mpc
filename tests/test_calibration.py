@@ -316,7 +316,12 @@ def test_parameter_recovery_with_perturbed_priors_and_outlier():
     res = fit_thermal_model(
         guess_cfg,
         ds,
-        CalibrationOptions(n_iters=160, learning_rate=0.06),
+        CalibrationOptions(
+            n_iters=160,
+            learning_rate=0.06,
+            window_hours=96,
+            window_stride_hours=48,
+        ),
     )
     assert res.success is True
     assert res.improved is True
@@ -592,6 +597,151 @@ def test_target_zones_fits_hydraulic_weight_when_always_on_weight_is_zero():
     assert abs(res.fitted_zones[1].hydraulic_weight - cfg.zones[1].hydraulic_weight) < abs(
         guess_cfg.zones[1].hydraulic_weight - cfg.zones[1].hydraulic_weight
     )
+
+
+def test_cauchy_and_anchor_adjoint_gradients_match_finite_differences():
+    cfg = _make_synthetic_system(aoz=0.0, with_windows=True, with_uncontrolled=False)
+    ds = _simulate_synthetic_dataset(cfg, days=4, noise_std=0.03, seed=13)
+    spec, theta0 = _build_model_spec(
+        cfg,
+        CalibrationOptions(fit_thermal_mass=True),
+        frozen_zones=set(),
+        zone_transitions=[10, 10],
+        unctrl_active_varies=[],
+        t_out_span_c=8.0,
+    )
+    theta = [v + 0.04 * ((i % 3) - 1) for i, v in enumerate(theta0)]
+    windows = _build_windows(ds.valid_step, 0, 200, 100, 100)
+    n_steps = len(ds.timestamps)
+    zone_mask = [[(t % 17 != 0) or (i != 0) for i in range(2)] for t in range(n_steps)]
+
+    _, grad = _loss_and_adjoint(
+        spec,
+        ds,
+        windows,
+        warmup_steps=4,
+        huber_delta=0.5,
+        theta=theta,
+        loss_mode="cauchy",
+        loss_scale=0.30,
+        zone_loss_mask=zone_mask,
+        whole_house_u_target=45.0,
+        whole_house_u_weight=0.05,
+    )
+
+    eps = 1e-5
+    for j, slot in enumerate(spec.slots):
+        if not slot.active:
+            continue
+        t_plus = theta[:]
+        t_minus = theta[:]
+        t_plus[j] += eps
+        t_minus[j] -= eps
+        l_plus, _ = _loss_and_adjoint(
+            spec,
+            ds,
+            windows,
+            warmup_steps=4,
+            huber_delta=0.5,
+            theta=t_plus,
+            loss_mode="cauchy",
+            loss_scale=0.30,
+            zone_loss_mask=zone_mask,
+            whole_house_u_target=45.0,
+            whole_house_u_weight=0.05,
+        )
+        l_minus, _ = _loss_and_adjoint(
+            spec,
+            ds,
+            windows,
+            warmup_steps=4,
+            huber_delta=0.5,
+            theta=t_minus,
+            loss_mode="cauchy",
+            loss_scale=0.30,
+            zone_loss_mask=zone_mask,
+            whole_house_u_target=45.0,
+            whole_house_u_weight=0.05,
+        )
+        fd = (l_plus - l_minus) / (2.0 * eps)
+        assert abs(grad[j] - fd) < 1e-4 * max(1.0, abs(fd))
+
+
+def test_sensorless_disturbance_detection_protects_u_out():
+    true_cfg = _make_synthetic_system(aoz=6.0, with_windows=False, with_uncontrolled=False)
+    true_cfg.couplings = []
+    true_cfg.zones[1].pass_through_links = []
+    ds = _simulate_synthetic_dataset(true_cfg, days=8, noise_std=0.02, seed=21)
+
+    # Inject 3 unmonitored evening fireplace spikes (+1.4C rise over 1h + 12h wall tail) in zone 0
+    for day in (1, 3, 5):
+        base_t = day * 288 + 216  # 18:00
+        for t in range(base_t, min(len(ds.timestamps), base_t + 160)):
+            ds.valve_open[t][0] = False
+            offset = t - base_t
+            bump = 1.4 * min(1.0, offset / 12.0) * math.exp(-max(0, offset - 12) / 144.0)
+            if ds.t_meas[t][0] is not None:
+                ds.t_meas[t][0] = float(ds.t_meas[t][0]) + bump
+
+    guess_cfg = _make_synthetic_system(aoz=6.0, with_windows=False, with_uncontrolled=False)
+    guess_cfg.couplings = []
+    guess_cfg.zones[1].pass_through_links = []
+    guess_cfg.zones[0].u_out_wk = 38.0  # true 28.0
+
+    res_auto = fit_thermal_model(
+        guess_cfg,
+        ds,
+        CalibrationOptions(
+            n_iters=140,
+            learning_rate=0.06,
+            robust_loss="huber",
+            auto_detect_disturbances=True,
+        ),
+    )
+    res_no_auto = fit_thermal_model(
+        guess_cfg,
+        ds,
+        CalibrationOptions(
+            n_iters=140,
+            learning_rate=0.06,
+            robust_loss="huber",
+            auto_detect_disturbances=False,
+        ),
+    )
+    assert res_auto.success is True
+    assert res_auto.diagnostics.auto_disturbance_excluded_hours > 10.0
+    assert abs(res_auto.fitted_zones[0].u_out_wk - 28.0) < abs(
+        res_no_auto.fitted_zones[0].u_out_wk - 28.0
+    )
+
+
+def test_per_zone_masking_preserves_other_zones():
+    cfg = _make_synthetic_system(aoz=6.0, with_windows=False, with_uncontrolled=False)
+    ds = _simulate_synthetic_dataset(cfg, days=4, noise_std=0.01, seed=5)
+    spec, theta0 = _build_model_spec(
+        cfg,
+        CalibrationOptions(),
+        frozen_zones=set(),
+        zone_transitions=[10, 10],
+        unctrl_active_varies=[],
+        t_out_span_c=8.0,
+    )
+    windows = _build_windows(ds.valid_step, 0, 200, 100, 100)
+    # Mask zone 0 everywhere, keep zone 1 unmasked everywhere
+    mask_z0_only = [[False, True] for _ in range(len(ds.timestamps))]
+    loss, grad = _loss_and_adjoint(
+        spec,
+        ds,
+        windows,
+        warmup_steps=4,
+        huber_delta=0.5,
+        theta=theta0,
+        zone_loss_mask=mask_z0_only,
+    )
+    assert math.isfinite(loss)
+    # Zone 1 u_out gradient must still be non-zero even though zone 0 is fully masked
+    assert abs(grad[spec.u_out_idx[1]]) > 0.0
+
 
 
 

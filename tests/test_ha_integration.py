@@ -3522,11 +3522,11 @@ def test_calibration_excludes_high_watt_step_gain_cooldown_and_renders_full_summ
         assert ds_masked.gain_excluded_names == ["Fireplace"]
         assert ds_masked.gain_excluded_steps == 8 * 12  # 2h active + 6h cooldown
         assert ds_masked.valid_step[10 * 12] is True  # rollout stays continuous!
-        assert ds_masked.loss_mask is not None
-        assert ds_masked.loss_mask[10 * 12] is False  # active start excluded from loss
-        assert ds_masked.loss_mask[17 * 12] is False  # inside 6h cooldown excluded from loss
-        assert ds_masked.loss_mask[18 * 12] is True   # after 6h cooldown scored again
-        assert ds_masked.loss_mask[30 * 12] is True   # 800W oven is NOT excluded
+        assert ds_masked.zone_loss_mask is not None
+        assert ds_masked.zone_loss_mask[10 * 12][0] is False  # active start excluded from loss
+        assert ds_masked.zone_loss_mask[17 * 12][0] is False  # inside 6h cooldown excluded from loss
+        assert ds_masked.zone_loss_mask[18 * 12][0] is True   # after 6h cooldown scored again
+        assert ds_masked.zone_loss_mask[30 * 12][0] is True   # 800W oven is NOT excluded
         assert ds_masked.air_track_zones is not None
         assert ds_masked.air_track_zones[10 * 12][0] is True   # active burn tracks air
         assert ds_masked.air_track_zones[13 * 12][0] is False  # cooldown is pure open-loop
