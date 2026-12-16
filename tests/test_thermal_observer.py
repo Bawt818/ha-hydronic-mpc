@@ -1368,4 +1368,72 @@ def test_observer_last_zone_ufh_ts_persistence_and_legacy_fallback():
     assert restored_legacy._last_zone_ufh_ts["bedroom"] == 1700000500.0
 
 
+def test_observer_heat_spike_cooldown_freezes_u_out_scale_for_18h():
+    from datetime import datetime, timedelta, timezone
+
+    cfg = _two_zone_cfg()
+    obs = CoupledThermalObserver(cfg, {"living": 21.0, "bedroom": 20.0})
+    obs.t_slab = [21.0, 20.0]
+    obs.d_bias = [300.0, 0.0]
+    t0 = datetime(2026, 12, 15, 22, 0, tzinfo=timezone.utc)
+    obs._last_zone_ufh_ts = {
+        "living": t0.timestamp() - 3600.0,
+        "bedroom": t0.timestamp() - 3600.0,
+    }
+
+    def _tel(ts: datetime) -> TelemetrySnapshot:
+        return TelemetrySnapshot(
+            timestamp_utc=ts,
+            zone_temps={"living": 21.0, "bedroom": 20.0},
+            zone_humidities={},
+            valve_open={"living": False, "bedroom": False},
+            compressor_on=False,
+            hp_status="idle",
+            hp_heat_output_w=0.0,
+            flow_in_temp=22.0,
+            flow_out_temp=22.0,
+            outdoor_temp=2.0,
+        )
+
+    # Step 1h after UFH: d_bias >= 250W at low solar triggers 18h cooldown
+    obs.predict_and_update(
+        300.0, _tel(t0), {"living": 0.0, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0}
+    )
+    assert obs.u_out_adapt_status["living"] == "heat_spike_cooldown"
+    assert obs.u_out_scale["living"] == 1.0
+
+    # 10 hours later, even if d_bias is still +120W, u_out_scale stays frozen
+    obs.d_bias[0] = 120.0
+    obs.predict_and_update(
+        300.0,
+        _tel(t0 + timedelta(hours=10)),
+        {"living": 0.0, "bedroom": 0.0},
+        {"living": 0.0, "bedroom": 0.0},
+    )
+    assert obs.u_out_adapt_status["living"] == "heat_spike_cooldown"
+    assert obs.u_out_scale["living"] == 1.0
+
+    # After 18h+10s cooldown expires, adaptation resumes
+    obs.predict_and_update(
+        300.0,
+        _tel(t0 + timedelta(hours=18, seconds=10)),
+        {"living": 0.0, "bedroom": 0.0},
+        {"living": 0.0, "bedroom": 0.0},
+    )
+    assert obs.u_out_adapt_status["living"] == "adapting"
+    assert obs.u_out_scale["living"] < 1.0
+
+
+def test_observer_last_heat_spike_ts_persistence():
+    cfg = _two_zone_cfg()
+    obs = CoupledThermalObserver(cfg, {"living": 21.0, "bedroom": 20.0})
+    obs._last_heat_spike_ts["living"] = 1700001234.0
+    saved = obs.to_dict()
+    assert saved["last_heat_spike_ts"]["living"] == 1700001234.0
+    restored = CoupledThermalObserver.from_dict(cfg, saved)
+    assert restored._last_heat_spike_ts["living"] == 1700001234.0
+    assert restored._last_heat_spike_ts["bedroom"] < -1e8
+
+
+
 
