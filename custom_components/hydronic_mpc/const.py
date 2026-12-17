@@ -28,6 +28,8 @@ CONF_HP_MODULATION_ENTITY = "hp_modulation_entity"
 CONF_FLOW_IN_ENTITY = "flow_in_entity"
 CONF_FLOW_OUT_ENTITY = "flow_out_entity"
 CONF_OUTDOOR_TEMP_ENTITY = "outdoor_temp_entity"
+CONF_AMBIENT_TEMP_ENTITY = "ambient_temp_entity"
+CONF_AMBIENT_TEMP_C = "ambient_temp_c"
 CONF_HP_OFFSET_ENTITY = "hp_offset_entity"
 CONF_LEGACY_LUXTRONIK_CORRECTION_ENTITY = "luxtronik_correction_entity"
 CONF_COOLING_ACTIVE_ENTITY = "cooling_active_entity"
@@ -62,6 +64,8 @@ PASS_THROUGH_SOURCE_ANY = "__any__"
 
 # Defaults
 DEFAULT_HUB_NAME = "Hydronic Coupled MPC"
+DEFAULT_AMBIENT_TEMP_C = 21.0
+DEFAULT_AMBIENT_COUPLING_WK = 0.0
 DEFAULT_ALWAYS_ON_WEIGHT = 6.0
 DEFAULT_NOMINAL_HP_POWER_W = 10500.0
 DEFAULT_OPERATIVE_ALPHA = 0.72

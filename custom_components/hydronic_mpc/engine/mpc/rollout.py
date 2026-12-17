@@ -627,6 +627,7 @@ def evaluate_candidates(
                 q_int_h[k],
                 t_out_k,
                 q_int_rad=q_rad_k,
+                t_amb=ctx.t_amb,
             )
 
             disc = disc_h[k]
@@ -773,6 +774,7 @@ def run_coast_rollout(
             ctx.q_int_h[k],
             t_out_k,
             q_int_rad=q_rad_k,
+            t_amb=ctx.t_amb,
         )
         high_k = bounds.high_h[k]
         for i in range(n):

@@ -103,6 +103,7 @@ class HeatingContext:
     is_defrost_now: bool = False
     cop_h: tuple[float, ...] = ()
     cop_ref: float = 1.0
+    t_amb: float = 21.0
     has_cop_variation: bool = False
     is_modulating: bool = False
     min_hp_power_w: float = 0.0
@@ -326,10 +327,21 @@ def build_heating_context(
         max(0.0, u_house_per_w * (t_curve_ref - t_out_h[k]))
         for k in range(n_steps)
     )
+    t_amb = (
+        float(telemetry.ambient_temp)
+        if telemetry.ambient_temp is not None and math.isfinite(telemetry.ambient_temp)
+        else config.ambient_temp_c
+    )
     inv_g_sa = tuple(1.0 / max(10.0, z.g_sa_wk) for z in config.zones)
     ts_eq_h = tuple(
         tuple(
-            t_curve_ref + max(0.0, u_ctrl_eff[i] * (t_curve_ref - t_out_h[k])) * inv_g_sa[i]
+            t_curve_ref
+            + max(
+                0.0,
+                u_ctrl_eff[i] * (t_curve_ref - t_out_h[k])
+                + max(0.0, config.zones[i].ambient_coupling_wk) * (t_curve_ref - t_amb),
+            )
+            * inv_g_sa[i]
             for i in range(n)
         )
         for k in range(n_steps)
@@ -464,6 +476,7 @@ def build_heating_context(
         is_defrost_now=is_defrost_now,
         cop_h=cop_h,
         cop_ref=cop_ref,
+        t_amb=t_amb,
         has_cop_variation=has_cop_variation,
         is_modulating=is_modulating,
         min_hp_power_w=min_hp_power_w,
@@ -529,7 +542,12 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
             if z.night_setback_c <= 0.0:
                 continue
             ramp_target = z.target_heat_c
-        q_loss_i = max(0.0, ctx.u_ctrl_eff[i] * max(0.0, ramp_target - t_out_mean) - z.base_gain_w)
+        q_loss_i = max(
+            0.0,
+            ctx.u_ctrl_eff[i] * max(0.0, ramp_target - t_out_mean)
+            + max(0.0, z.ambient_coupling_wk) * (ramp_target - ctx.t_amb)
+            - z.base_gain_w,
+        )
         t_slab_target_i = ramp_target + 0.5 * (q_loss_i / max(20.0, z.g_sa_wk))
         e_slab_air_j = (
             z.c_slab_mj_k * max(0.0, t_slab_target_i - ctx.observer.t_slab[i])
@@ -579,7 +597,11 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
     for i, z in enumerate(config.zones):
         eq_slab_delta = max(
             0.30,
-            ctx.u_ctrl_eff[i] * max(0.0, ctx.cur_ops[i] - t_out_mean) / max(30.0, z.g_sa_wk),
+            (
+                ctx.u_ctrl_eff[i] * max(0.0, ctx.cur_ops[i] - t_out_mean)
+                + max(0.0, z.ambient_coupling_wk) * (ctx.cur_ops[i] - ctx.t_amb)
+            )
+            / max(30.0, z.g_sa_wk),
         )
         excess_slab_i.append(
             max(0.0, (ctx.observer.t_slab[i] - ctx.observer.t_air[i]) - eq_slab_delta)

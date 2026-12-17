@@ -174,6 +174,7 @@ class ZoneConfig:
     c_air_mj_k: float = 1.2
     g_sa_wk: float = 190.0
     u_out_wk: float = 15.0
+    ambient_coupling_wk: float = 0.0
     base_gain_w: float = 30.0
     fallback_solar_area_m2: float = 0.0
     operative_alpha: float = 0.72
@@ -220,6 +221,7 @@ class ZoneConfig:
             c_air_mj_k=max(0.1, float(data.get("c_air_mj_k", 1.2))),
             g_sa_wk=max(10.0, float(data.get("g_sa_wk", 190.0))),
             u_out_wk=max(1.0, float(data.get("u_out_wk", 15.0))),
+            ambient_coupling_wk=max(0.0, float(data.get("ambient_coupling_wk", 0.0))),
             base_gain_w=float(data.get("base_gain_w", 30.0)),
             fallback_solar_area_m2=min(
                 20.0, max(0.0, float(data.get("fallback_solar_area_m2", 0.0)))
@@ -444,6 +446,7 @@ class SystemConfig:
     gains: list[GainConfig] = field(default_factory=list)
     couplings: list[CouplingConfig] = field(default_factory=list)
     tuning: TuningConfig = field(default_factory=TuningConfig)
+    ambient_temp_c: float = 21.0
 
     def zone_index(self) -> dict[str, int]:
         return {z.id: idx for idx, z in enumerate(self.zones)}
@@ -458,6 +461,7 @@ class SystemConfig:
             "gains": [g.to_dict() for g in self.gains],
             "couplings": [c.to_dict() for c in self.couplings],
             "tuning": self.tuning.to_dict(),
+            "ambient_temp_c": self.ambient_temp_c,
         }
 
     @classmethod
@@ -474,6 +478,7 @@ class SystemConfig:
             gains=[GainConfig.from_dict(g) for g in data.get("gains", [])],
             couplings=[CouplingConfig.from_dict(c) for c in data.get("couplings", [])],
             tuning=TuningConfig.from_dict(data.get("tuning")),
+            ambient_temp_c=float(data.get("ambient_temp_c", 21.0)),
         )
 
 
@@ -491,6 +496,7 @@ class TelemetrySnapshot:
     flow_in_temp: float | None
     flow_out_temp: float | None
     outdoor_temp: float
+    ambient_temp: float | None = None
     cooling_active: bool = False
     shutter_closures: dict[str, float] = field(default_factory=dict)  # cover entity -> [0..1]
     cloud_coverage_pct: float | None = None

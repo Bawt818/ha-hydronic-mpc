@@ -202,7 +202,7 @@ class CoupledThermalObserver:
             u_eff = z.u_out_wk * u_scales[i]
 
             # dT_air_i / d(...)
-            F[i][i] -= step_s * (z.g_sa_wk + u_eff + sum_g[i]) / ca
+            F[i][i] -= step_s * (z.g_sa_wk + u_eff + max(0.0, z.ambient_coupling_wk) + sum_g[i]) / ca
             F[i][n + i] += step_s * z.g_sa_wk / ca
             F[i][2 * n + i] += step_s / ca
 
@@ -337,6 +337,11 @@ class CoupledThermalObserver:
             else None
         )
         u_scales = [self.u_out_scale.get(z.id, 1.0) for z in self.config.zones]
+        t_amb = (
+            float(telemetry.ambient_temp)
+            if telemetry.ambient_temp is not None and math.isfinite(telemetry.ambient_temp)
+            else self.config.ambient_temp_c
+        )
 
         # 1. State prediction
         ta_pred, ts_pred, db_pred = step_thermal_model(
@@ -351,6 +356,7 @@ class CoupledThermalObserver:
             telemetry.outdoor_temp,
             u_out_scales=u_scales,
             q_int_rad=q_int_rad_list,
+            t_amb=t_amb,
         )
 
         # Covariance prediction: P = F P F^T + Q
@@ -617,6 +623,7 @@ class CoupledThermalObserver:
             q_int_list,
             telemetry.outdoor_temp,
             q_int_rad=q_int_rad_list,
+            t_amb=t_amb,
         )
 
         # 5. Update 6h outdoor wall lag and build diagnostic zone estimates
@@ -811,10 +818,12 @@ class CoupledThermalObserver:
         q_int: list[float],
         t_out: float,
         q_int_rad: list[float] | None = None,
+        t_amb: float | None = None,
     ) -> None:
         """Roll forward stored past states open-loop (no EKF updates) to measure multi-horizon MAE."""
         if self.n == 0:
             return
+        eff_t_amb = self.config.ambient_temp_c if t_amb is None else float(t_amb)
         if not self._ol_history or now_ts > float(self._ol_history[-1]["ts"]):
             self._ol_history.append(
                 {
@@ -828,6 +837,7 @@ class CoupledThermalObserver:
                     "q_int": list(q_int),
                     "q_int_rad": list(q_int_rad) if q_int_rad is not None else None,
                     "t_out": float(t_out),
+                    "t_amb": eff_t_amb,
                 }
             )
         while self._ol_history and (now_ts - float(self._ol_history[0]["ts"])) > 17100.0:
@@ -880,6 +890,7 @@ class CoupledThermalObserver:
                     hist[j]["t_out"],
                     u_out_scales=u_scales,
                     q_int_rad=hist[j].get("q_int_rad"),
+                    t_amb=float(hist[j].get("t_amb", self.config.ambient_temp_c)),
                 )
 
             errs: list[float] = []

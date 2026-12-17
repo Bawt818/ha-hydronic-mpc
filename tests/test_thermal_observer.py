@@ -1534,5 +1534,59 @@ def test_observer_heat_spike_cooldown_also_gates_solar_mult():
     assert obs.solar_mult["living"] == 1.0
 
 
+def test_ambient_coupling_equilibrium_and_jacobian():
+    from engine.thermal import step_thermal_model
+
+    z_gym = ZoneConfig(
+        id="gym",
+        name="Gym",
+        temp_entity="sensor.gym_t",
+        valve_entities=["switch.gym_v"],
+        c_slab_mj_k=6.0,
+        c_air_mj_k=1.0,
+        g_sa_wk=150.0,
+        u_out_wk=10.0,
+        ambient_coupling_wk=70.0,
+        base_gain_w=0.0,
+    )
+    z_zero = ZoneConfig(
+        id="living",
+        name="Living",
+        temp_entity="sensor.living_t",
+        valve_entities=["switch.living_v"],
+        c_slab_mj_k=6.0,
+        c_air_mj_k=1.0,
+        g_sa_wk=150.0,
+        u_out_wk=10.0,
+        ambient_coupling_wk=0.0,
+        base_gain_w=0.0,
+    )
+    cfg = SystemConfig(
+        latitude=52.23,
+        longitude=21.01,
+        zones=[z_gym, z_zero],
+        ambient_temp_c=21.0,
+    )
+    ta = [18.0, 18.0]
+    ts = [18.0, 18.0]
+    db = [0.0, 0.0]
+    # Unheated steady state against t_out=0.0, t_amb=21.0
+    for _ in range(1500):
+        ta, ts, db = step_thermal_model(
+            cfg, ta, ts, db, 300.0, [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], 0.0, t_amb=21.0
+        )
+    # Gym floats to (10*0 + 70*21)/(10 + 70) = 18.375 C; Living (g_amb=0) cools steadily toward t_out
+    assert abs(ta[0] - 18.375) < 0.02
+    assert ta[1] < 12.0
+
+    # EKF Jacobian F[0][0] includes ambient_coupling_wk
+    obs = CoupledThermalObserver(cfg)
+    F = obs._build_jacobian(300.0)
+    ca = z_gym.c_air_mj_k * 1e6
+    expected_f00 = 1.0 - 300.0 * (z_gym.g_sa_wk + z_gym.u_out_wk + z_gym.ambient_coupling_wk) / ca
+    assert abs(F[0][0] - expected_f00) < 1e-9
+
+
+
 
 
