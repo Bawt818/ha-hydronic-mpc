@@ -5285,6 +5285,14 @@ def test_golden_episodes_harvest_persist_clear_and_unregister(monkeypatch: Any) 
 
         hass = HomeAssistant({})
         hass.data = {}
+
+        def _update_entry(ent, *, options=None):
+            if options is not None:
+                ent.options = options
+
+        hass.config_entries = type(
+            "_CE", (), {"async_update_entry": staticmethod(_update_entry)}
+        )()
         async def _exec(fn: Any, *args: Any) -> Any:
             return fn(*args)
 
@@ -5386,6 +5394,14 @@ def test_calibrate_model_data_source_golden_auto_and_recorder(monkeypatch: Any) 
 
         hass = HomeAssistant({})
         hass.data = {}
+
+        def _update_entry(ent, *, options=None):
+            if options is not None:
+                ent.options = options
+
+        hass.config_entries = type(
+            "_CE", (), {"async_update_entry": staticmethod(_update_entry)}
+        )()
         async def _exec(fn: Any, *args: Any) -> Any:
             return fn(*args)
 
@@ -5470,6 +5486,14 @@ def test_drift_tracker_increments_and_resets() -> None:
 
         hass = HomeAssistant({})
         hass.data = {}
+
+        def _update_entry(ent, *, options=None):
+            if options is not None:
+                ent.options = options
+
+        hass.config_entries = type(
+            "_CE", (), {"async_update_entry": staticmethod(_update_entry)}
+        )()
         entry = ConfigEntry(
             "entry_drift_1",
             data={
@@ -5604,6 +5628,100 @@ def test_ambient_coupling_schema_and_coordinator_fallback():
         assert coord._read_ambient_temp() == 20.7
         coord._last_valid_ambient_temp = None
         assert coord._read_ambient_temp() == 21.0
+
+    asyncio.run(_run())
+
+
+def test_calibration_apply_revert_and_summary_ambient_coupling():
+    async def _run() -> None:
+        HomeAssistant, ConfigEntry = _install_ha_mocks({})
+        cal_mod = importlib.import_module("custom_components.hydronic_mpc.calibration")
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        cal_eng = importlib.import_module("custom_components.hydronic_mpc.engine.calibration")
+        models_mod = importlib.import_module("custom_components.hydronic_mpc.engine.models")
+
+        ZoneConfig = models_mod.ZoneConfig
+        CalibrationResult = cal_eng.CalibrationResult
+
+        zone_prior = {
+            "id": "gym",
+            "name": "Gym",
+            "temp_entity": "sensor.gym_t",
+            "valve_entities": ["switch.gym_v"],
+            "hydraulic_weight": 2.1,
+            "u_out_wk": 12.0,
+            "ambient_coupling_wk": 35.0,
+            "base_gain_w": 0.0,
+        }
+        hass = HomeAssistant({})
+        hass.data = {}
+
+        def _update_entry(ent, *, options=None):
+            if options is not None:
+                ent.options = options
+
+        hass.config_entries = type(
+            "_CE", (), {"async_update_entry": staticmethod(_update_entry)}
+        )()
+        entry = ConfigEntry(
+            "entry_cal_amb_1",
+            data={"hub_name": "Test Hub", "outdoor_temp_entity": "sensor.out", "zones": [zone_prior]},
+            options={},
+        )
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+
+        fz = ZoneConfig.from_dict({**zone_prior, "ambient_coupling_wk": 68.5, "u_out_wk": 10.2})
+        diag = cal_eng.CalibrationDiagnostics(
+            total_hours=24.0,
+            usable_hours=24.0,
+            heating_hours=8.0,
+            cooling_excluded_hours=0.0,
+            t_out_min_c=0.0,
+            t_out_max_c=5.0,
+            t_out_span_c=5.0,
+        )
+        res = CalibrationResult(
+            success=True,
+            improved=True,
+            diagnostics=diag,
+            fitted_zones=[fz],
+            fitted_uncontrolled_zones=[],
+            fitted_couplings=[],
+            fitted_solar_mults={},
+            param_diffs={
+                "zones": [
+                    {
+                        "id": "gym",
+                        "name": "Gym",
+                        "hydraulic_weight": [2.1, 2.1],
+                        "u_out_wk": [12.0, 10.2],
+                        "ambient_coupling_wk": [35.0, 68.5],
+                        "base_gain_w": [0.0, 0.0],
+                    }
+                ],
+                "uncontrolled_zones": [],
+                "couplings": [],
+            },
+        )
+        # Summary markdown includes G_amb when non-zero
+        md = cal_mod.format_calibration_summary_markdown(res)
+        assert "House-Core Coupling" in md
+        assert "35.0 → 68.5" in md
+
+        # Apply updates ambient_coupling_wk in merged options
+        merged_opts = cal_mod.build_calibrated_options(entry.data, entry.options, res)
+        assert merged_opts["zones"][0]["ambient_coupling_wk"] == 68.5
+
+        # Revert restores ambient_coupling_wk from backup
+        coord.calibration_backup = {
+            "zones": [dict(zone_prior)],
+            "uncontrolled_zones": [],
+            "couplings": [],
+            "tuning": {},
+        }
+        entry.options = merged_opts
+        await cal_mod.async_revert_calibration(hass, entry, coord)
+        assert entry.options["zones"][0]["ambient_coupling_wk"] == 35.0
 
     asyncio.run(_run())
 

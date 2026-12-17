@@ -2536,6 +2536,32 @@ def test_closed_ramp_zone_with_future_comfort_peak_keeps_flow_credit():
     assert c_ok < c_oh - 0.10
 
 
+def test_zone_steady_heat_w_includes_ambient_coupling():
+    from engine.mpc.hp_control import _zone_steady_heat_w
+
+    z_gym = ZoneConfig(
+        id="gym",
+        name="Gym",
+        temp_entity="sensor.gym",
+        valve_entities=["switch.gym"],
+        u_out_wk=10.0,
+        ambient_coupling_wk=70.0,
+    )
+    cfg = SystemConfig(latitude=52.23, longitude=21.01, zones=[z_gym], ambient_temp_c=21.0)
+    obs = CoupledThermalObserver(cfg)
+    obs.d_bias = [0.0]
+
+    # Cool gym (18.5 C) vs warmer house core (21.0 C) at t_out=0.0:
+    # 10*(18.5 - 0) + 70*(18.5 - 21.0) = 185 - 175 = 10 W
+    q_cool = _zone_steady_heat_w(z_gym, 0, 18.5, 0.0, 0.0, 0.0, obs, t_amb=21.0)
+    assert abs(q_cool - 10.0) < 1e-9
+
+    # Warm target (22.0 C) vs house core (21.0 C) at t_out=0.0:
+    # 10*(22.0 - 0) + 70*(22.0 - 21.0) = 220 + 70 = 290 W
+    q_warm = _zone_steady_heat_w(z_gym, 0, 22.0, 0.0, 0.0, 0.0, obs, t_amb=21.0)
+    assert abs(q_warm - 290.0) < 1e-9
+
+
 
 
 

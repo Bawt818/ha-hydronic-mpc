@@ -464,6 +464,14 @@ async def async_load_calibration_dataset(
     sparse_stats_eids: list[str] = []
     if isinstance(outdoor_eid, str) and outdoor_eid and any(v is None for v in t_out_raw):
         sparse_stats_eids.append(outdoor_eid)
+    if (
+        isinstance(ambient_eid, str)
+        and ambient_eid
+        and t_amb_raw is not None
+        and any(v is None for v in t_amb_raw)
+        and ambient_eid not in sparse_stats_eids
+    ):
+        sparse_stats_eids.append(ambient_eid)
     if isinstance(heat_out_eid, str) and heat_out_eid and any(v is None for v in hp_heat_raw):
         sparse_stats_eids.append(heat_out_eid)
     for eid, series in sorted(power_gain_series.items()):
@@ -490,6 +498,8 @@ async def async_load_calibration_dataset(
 
     if outdoor_eid and outdoor_eid in stats_data:
         t_out_raw = _merge_statistics_fallback(t_out_raw, stats_data[outdoor_eid], grid)
+    if ambient_eid and t_amb_raw is not None and ambient_eid in stats_data:
+        t_amb_raw = _merge_statistics_fallback(t_amb_raw, stats_data[ambient_eid], grid)
     if heat_out_eid and heat_out_eid in stats_data:
         hp_heat_raw = _merge_statistics_fallback(
             hp_heat_raw,
@@ -1044,6 +1054,7 @@ def build_calibrated_options(
         z_dict["c_air_mj_k"] = fz.c_air_mj_k
         z_dict["g_sa_wk"] = fz.g_sa_wk
         z_dict["u_out_wk"] = fz.u_out_wk
+        z_dict["ambient_coupling_wk"] = fz.ambient_coupling_wk
         z_dict["base_gain_w"] = fz.base_gain_w
         z_dict["fallback_solar_area_m2"] = fz.fallback_solar_area_m2
 
@@ -1163,6 +1174,7 @@ async def async_revert_calibration(
             "c_air_mj_k",
             "g_sa_wk",
             "u_out_wk",
+            "ambient_coupling_wk",
             "base_gain_w",
             "fallback_solar_area_m2",
         ):
@@ -1229,6 +1241,7 @@ def format_calibration_summary_markdown(result: CalibrationResult) -> str:
 
     zones_diffs = result.param_diffs.get("zones", [])
     z_rows: list[str] = []
+    amb_rows: list[str] = []
     tm_rows: list[str] = []
     pt_rows: list[str] = []
     for zd in zones_diffs:
@@ -1246,6 +1259,9 @@ def format_calibration_summary_markdown(result: CalibrationResult) -> str:
         z_rows.append(
             f"| **{zd['name']}** | {w0} → {w1} | {u0} → {u1} | {b0} → {b1} | {sol_cell} |"
         )
+        amb = zd.get("ambient_coupling_wk")
+        if amb and (amb[0] > 0.0 or amb[1] > 0.0):
+            amb_rows.append(f"| **{zd['name']}** | {amb[0]} → {amb[1]} |")
         cs = zd.get("c_slab_mj_k")
         ca = zd.get("c_air_mj_k")
         gsa = zd.get("g_sa_wk")
@@ -1263,6 +1279,13 @@ def format_calibration_summary_markdown(result: CalibrationResult) -> str:
             "| Zone | w | U_out (W/K) | Base (W) | Solar |\n"
             "| :--- | :---: | :---: | :---: | :---: |\n"
             + "\n".join(z_rows)
+        )
+    if amb_rows:
+        lines.append(
+            "**House-Core Coupling (W/K):**\n"
+            "| Zone | G_amb (W/K) |\n"
+            "| :--- | :---: |\n"
+            + "\n".join(amb_rows)
         )
     if tm_rows:
         lines.append(
