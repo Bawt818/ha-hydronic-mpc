@@ -5766,6 +5766,56 @@ def test_gain_history_power_normalization_skips_kw_guessing():
     assert bins_stat_kw == [250.0, 250.0, None]
 
 
+def test_coordinator_discards_legacy_v1_gain_profiles_on_load():
+    """async_load_storage drops unversioned (v1) gain profiles and keeps v2 profiles."""
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks({})
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        gp_mod = importlib.import_module("custom_components.hydronic_mpc.engine.gain_persistence")
+        hass = HomeAssistant({})
+        entry = ConfigEntry(
+            "entry_gp_v2",
+            data={
+                "hub_name": "Test Hub",
+                "outdoor_temp_entity": "sensor.t_out",
+                "zones": [{"id": "living", "name": "Living", "temp_entity": "sensor.t_liv", "valve_entities": ["switch.v_liv"]}],
+                "gains": [
+                    {"id": "pc_old", "name": "PC Old", "zone_id": "living", "entity_id": "sensor.pc_old"},
+                    {"id": "pc_new", "name": "PC New", "zone_id": "living", "entity_id": "sensor.pc_new"},
+                ],
+            },
+        )
+        coord1 = coord_mod.HydronicMPCCoordinator(hass, entry)
+        prof_old = gp_mod.GainPersistenceProfile(
+            gain_id="pc_old",
+            entity_id="sensor.pc_old",
+            active_threshold_w=20.0,
+            p_active_w=200.0,
+            n_eff=10.0,
+            days_observed=14.0,
+            duty_cycle=0.3,
+        ).to_dict()
+        prof_old.pop("schema_version")  # Simulate legacy unversioned (v1) cache
+        prof_new = gp_mod.GainPersistenceProfile(
+            gain_id="pc_new",
+            entity_id="sensor.pc_new",
+            active_threshold_w=20.0,
+            p_active_w=200.0,
+            n_eff=10.0,
+            days_observed=14.0,
+            duty_cycle=0.3,
+        ).to_dict()
+
+        await coord1._store.async_save({"gain_profiles": {"pc_old": prof_old, "pc_new": prof_new}})
+        coord2 = coord_mod.HydronicMPCCoordinator(hass, entry)
+        await coord2.async_load_storage()
+        assert "pc_old" not in coord2.gain_profiles
+        assert "pc_new" in coord2.gain_profiles
+        assert coord2.gain_profiles["pc_new"].schema_version == gp_mod.GAIN_PROFILE_SCHEMA_VERSION
+
+    asyncio.run(_run())
+
+
 
 
 

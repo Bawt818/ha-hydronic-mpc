@@ -73,7 +73,10 @@ from .const import (
 )
 from .engine.duty_cycle import DutyCycleLearner
 from .engine.episodes import GoldenEpisodeLibrary, compute_topology_hash
-from .engine.gain_persistence import GainPersistenceProfile
+from .engine.gain_persistence import (
+    GAIN_PROFILE_SCHEMA_VERSION,
+    GainPersistenceProfile,
+)
 from .engine.heat_source import (
     estimate_live_heat_output_w,
     is_defrost_active,
@@ -435,6 +438,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         if isinstance(raw_profiles, dict):
             gain_map = {g.id: g for g in self.system_config.gains}
             loaded_profiles: dict[str, GainPersistenceProfile] = {}
+            discarded_outdated = 0
             for gid, pdata in raw_profiles.items():
                 if not isinstance(pdata, dict):
                     continue
@@ -445,8 +449,18 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                     prof = GainPersistenceProfile.from_dict(pdata)
                 except (KeyError, TypeError, ValueError):
                     continue
-                if prof.entity_id == gcfg.entity_id:
-                    loaded_profiles[gcfg.id] = prof
+                if prof.entity_id != gcfg.entity_id:
+                    continue
+                if prof.schema_version < GAIN_PROFILE_SCHEMA_VERSION:
+                    discarded_outdated += 1
+                    continue
+                loaded_profiles[gcfg.id] = prof
+            if discarded_outdated > 0:
+                _LOGGER.info(
+                    "Discarding %d outdated gain persistence profile(s) (schema < %d) for immediate refresh",
+                    discarded_outdated,
+                    GAIN_PROFILE_SCHEMA_VERSION,
+                )
             self.gain_profiles = loaded_profiles
         raw_ema = stored.get("power_gain_ema")
         if isinstance(raw_ema, dict):
@@ -752,6 +766,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         needs_refresh = any(
             (g.id not in self.gain_profiles)
             or (self.gain_profiles[g.id].entity_id != g.entity_id)
+            or (self.gain_profiles[g.id].schema_version < GAIN_PROFILE_SCHEMA_VERSION)
             or ((now_ts - self.gain_profiles[g.id].updated_ts) >= 86400.0)
             for g in gains
         )

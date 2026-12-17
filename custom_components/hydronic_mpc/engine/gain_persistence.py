@@ -10,6 +10,9 @@ from typing import Any
 from .comfort import clamp
 from .models import GainConfig
 
+# v2 invalidates pre-fix profiles potentially scaled by the legacy kW-guessing heuristic.
+GAIN_PROFILE_SCHEMA_VERSION = 2
+
 PRIOR_TAU_MIN_H = 0.35
 PRIOR_TAU_MAX_H = 4.0
 PRIOR_P_REF_W = 150.0
@@ -77,6 +80,7 @@ class GainPersistenceProfile:
     updated_ts: float = 0.0
     learned_tau_release_s: float | None = None
     tau_release_n_events: int = 0
+    schema_version: int = GAIN_PROFILE_SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -104,6 +108,7 @@ class GainPersistenceProfile:
                 else None
             ),
             "tau_release_n_events": int(self.tau_release_n_events),
+            "schema_version": int(self.schema_version),
         }
 
     @classmethod
@@ -148,6 +153,7 @@ class GainPersistenceProfile:
             updated_ts=float(data.get("updated_ts", 0.0)),
             learned_tau_release_s=learned_tau,
             tau_release_n_events=max(0, int(data.get("tau_release_n_events", 0))),
+            schema_version=int(data.get("schema_version", 1)),
         )
 
 

@@ -17,6 +17,7 @@ for p in (str(ROOT), str(ENGINE_PARENT), str(TESTS_DIR)):
 
 from engine.gain_persistence import (  # noqa: E402
     EXCESS_RELAX_TAU_H,
+    GAIN_PROFILE_SCHEMA_VERSION,
     HABITUAL_CONSERVATIVE_SCALE,
     HABITUAL_OFF_RAMP_TAU_H,
     PRIOR_TAU_MAX_H,
@@ -603,4 +604,24 @@ def test_forecast_gain_watts_respects_release_tau_tail():
     )
     # Tail floor: 600 * exp(-1.0 / 1.5) ≈ 308 W, much larger than survival (~12 W)
     assert w_1h > 250.0
+
+
+def test_gain_profile_schema_version_round_trip():
+    prof = GainPersistenceProfile(
+        gain_id="pc",
+        entity_id="sensor.pc_w",
+        active_threshold_w=20.0,
+        p_active_w=200.0,
+        n_eff=10.0,
+        days_observed=10.0,
+        duty_cycle=0.3,
+    )
+    d = prof.to_dict()
+    assert d["schema_version"] == GAIN_PROFILE_SCHEMA_VERSION
+    assert GainPersistenceProfile.from_dict(d).schema_version == GAIN_PROFILE_SCHEMA_VERSION
+
+    # Legacy stored dict without schema_version deserializes as v1
+    legacy = dict(d)
+    legacy.pop("schema_version")
+    assert GainPersistenceProfile.from_dict(legacy).schema_version == 1
 
