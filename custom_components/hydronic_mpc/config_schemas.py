@@ -22,6 +22,8 @@ from homeassistant.helpers.selector import (
 )
 
 from .const import (
+    CONF_AMBIENT_TEMP_C,
+    CONF_AMBIENT_TEMP_ENTITY,
     CONF_BRINE_IN_ENTITY,
     CONF_CLOUD_COVERAGE_ENTITY,
     CONF_COMPRESSOR_ENTITY,
@@ -51,11 +53,14 @@ from .const import (
     CONF_WEATHER_ENTITY,
     CONF_ZONES,
     DEFAULT_ALWAYS_ON_WEIGHT,
+    DEFAULT_AMBIENT_COUPLING_WK,
+    DEFAULT_AMBIENT_TEMP_C,
     DEFAULT_HEAT_SOURCE_TYPE,
     DEFAULT_HUB_NAME,
     DEFAULT_MIN_SAFE_FLOW,
     DEFAULT_NOMINAL_HP_POWER_W,
     ENVELOPE_EXPOSURE_PRESETS,
+    ENVELOPE_MASS_TYPES,
     FLOOR_TYPES,
     HEAT_SOURCE_TYPES,
     HP_TARGET_REF_MODES,
@@ -65,6 +70,7 @@ from .const import (
     MIN_SAFE_FLOW_MODES,
     PASS_THROUGH_SOURCE_AOZ,
     SHUTTER_TYPE_PRESETS,
+    SLAB_TYPES,
     compute_zone_thermal_params,
     envelope_preset_from_factor,
     shutter_preset_from_attenuation,
@@ -319,7 +325,8 @@ def _hub_section_entities(profile: HeatSourceProfile) -> tuple[tuple[str, tuple[
 
 def visible_optional_hub_keys(profile: HeatSourceProfile) -> tuple[str, ...]:
     """Return all optional entity keys rendered on the tailored hub form."""
-    keys: list[str] = [k for k, _ in _HUB_TOP_OPTIONAL_ENTITIES]
+    keys: list[str] = [CONF_AMBIENT_TEMP_ENTITY]
+    keys.extend(k for k, _ in _HUB_TOP_OPTIONAL_ENTITIES)
     if not profile.requires_active_entity:
         keys.append(CONF_COMPRESSOR_ENTITY)
     if not profile.requires_status_entity and profile.family != "shared":
@@ -403,6 +410,15 @@ def hub_form_schema(
     fields[req_entity_key(CONF_OUTDOOR_TEMP_ENTITY, c.get(CONF_OUTDOOR_TEMP_ENTITY))] = (
         entity_selector("sensor")
     )
+    fields[opt_entity_key(CONF_AMBIENT_TEMP_ENTITY, c.get(CONF_AMBIENT_TEMP_ENTITY))] = (
+        entity_selector("sensor")
+    )
+    fields[
+        vol.Required(
+            CONF_AMBIENT_TEMP_C,
+            default=float(c.get(CONF_AMBIENT_TEMP_C, DEFAULT_AMBIENT_TEMP_C)),
+        )
+    ] = num_selector(10.0, 28.0, 0.5)
     for k, domain in _HUB_TOP_OPTIONAL_ENTITIES:
         fields[opt_entity_key(k, c.get(k))] = entity_selector(domain)
 
@@ -481,6 +497,18 @@ def zone_form_schema(
                 ): select_selector(
                     list(ENVELOPE_EXPOSURE_PRESETS), translation_key="envelope_exposure"
                 ),
+                vol.Required(
+                    "slab_type",
+                    default=d.get("slab_type", "standard_screed"),
+                ): select_selector(list(SLAB_TYPES), translation_key="slab_type"),
+                vol.Required(
+                    "envelope_mass",
+                    default=d.get("envelope_mass", "standard"),
+                ): select_selector(list(ENVELOPE_MASS_TYPES), translation_key="envelope_mass"),
+                vol.Required(
+                    "ambient_coupling_wk",
+                    default=float(d.get("ambient_coupling_wk", DEFAULT_AMBIENT_COUPLING_WK)),
+                ): num_selector(0.0, 200.0, 1.0),
                 vol.Optional(
                     CONF_HISTORY_START,
                     default=str(d.get(CONF_HISTORY_START) or ""),
@@ -530,36 +558,58 @@ def zone_payload_from_input(
         env_factor = float(flat.get("envelope_loss_factor", 1.0))
 
     base = dict(existing or {})
-    geometry_unchanged = False
-    if existing:
-        old_area = existing.get("floor_area_m2")
-        old_type = existing.get("floor_type")
-        old_cov = existing.get("covered_floor_pct", 0.0)
-        old_env = existing.get("envelope_loss_factor", 1.0)
-        geometry_unchanged = (
-            old_area is not None
-            and abs(float(old_area) - floor_area) < 1e-6
-            and old_type == floor_type
-            and abs(float(old_cov) - covered_pct) < 1e-6
-            and abs(float(old_env) - env_factor) < 1e-6
-            and all(
-                k in existing
-                for k in ("c_slab_mj_k", "c_air_mj_k", "g_sa_wk", "u_out_wk", "operative_alpha")
-            )
+    slab_type = str(flat.get("slab_type", base.get("slab_type", "standard_screed")))
+    envelope_mass = str(flat.get("envelope_mass", base.get("envelope_mass", "standard")))
+    fresh = compute_zone_thermal_params(
+        floor_area,
+        floor_type,
+        covered_pct,
+        envelope_loss_factor=env_factor,
+        slab_type=slab_type,
+        envelope_mass=envelope_mass,
+    )
+    has_existing_thermal = bool(
+        existing
+        and existing.get("floor_area_m2") is not None
+        and all(
+            k in existing
+            for k in ("c_slab_mj_k", "c_air_mj_k", "g_sa_wk", "u_out_wk", "operative_alpha")
         )
-
-    if geometry_unchanged:
+    )
+    if has_existing_thermal:
+        assert existing is not None
+        area_changed = abs(float(existing["floor_area_m2"]) - floor_area) >= 1e-6
+        floor_changed = (
+            area_changed
+            or existing.get("floor_type") != floor_type
+            or abs(float(existing.get("covered_floor_pct", 0.0)) - covered_pct) >= 1e-6
+        )
+        env_changed = area_changed or (
+            abs(float(existing.get("envelope_loss_factor", 1.0)) - env_factor) >= 1e-6
+        )
+        slab_changed = area_changed or (
+            existing.get("slab_type", "standard_screed") != slab_type
+        )
+        mass_changed = area_changed or (
+            existing.get("envelope_mass", "standard") != envelope_mass
+        )
         thermal = {
-            "c_slab_mj_k": float(existing["c_slab_mj_k"]),
-            "c_air_mj_k": float(existing["c_air_mj_k"]),
-            "g_sa_wk": float(existing["g_sa_wk"]),
-            "u_out_wk": float(existing["u_out_wk"]),
-            "operative_alpha": float(existing["operative_alpha"]),
+            "c_slab_mj_k": (
+                fresh["c_slab_mj_k"] if slab_changed else float(existing["c_slab_mj_k"])
+            ),
+            "c_air_mj_k": (
+                fresh["c_air_mj_k"] if mass_changed else float(existing["c_air_mj_k"])
+            ),
+            "g_sa_wk": fresh["g_sa_wk"] if floor_changed else float(existing["g_sa_wk"]),
+            "u_out_wk": fresh["u_out_wk"] if env_changed else float(existing["u_out_wk"]),
+            "operative_alpha": (
+                fresh["operative_alpha"]
+                if floor_changed
+                else float(existing["operative_alpha"])
+            ),
         }
     else:
-        thermal = compute_zone_thermal_params(
-            floor_area, floor_type, covered_pct, envelope_loss_factor=env_factor
-        )
+        thermal = fresh
 
     raw_hw = flat.get("hydraulic_weight")
     if raw_hw is None or raw_hw == "":
@@ -599,10 +649,24 @@ def zone_payload_from_input(
             "floor_type": floor_type,
             "covered_floor_pct": covered_pct,
             "envelope_loss_factor": env_factor,
+            "slab_type": slab_type,
+            "envelope_mass": envelope_mass,
             "c_slab_mj_k": thermal["c_slab_mj_k"],
             "c_air_mj_k": thermal["c_air_mj_k"],
             "g_sa_wk": thermal["g_sa_wk"],
             "u_out_wk": thermal["u_out_wk"],
+            "ambient_coupling_wk": round(
+                max(
+                    0.0,
+                    float(
+                        flat.get(
+                            "ambient_coupling_wk",
+                            base.get("ambient_coupling_wk", DEFAULT_AMBIENT_COUPLING_WK),
+                        )
+                    ),
+                ),
+                2,
+            ),
             "base_gain_w": float(base.get("base_gain_w", 30.0)),
             "fallback_solar_area_m2": float(base.get("fallback_solar_area_m2", 0.0)),
             "operative_alpha": thermal["operative_alpha"],

@@ -18,6 +18,8 @@ except ImportError:  # pragma: no cover - lightweight test stubs
         pass
 
 from .const import (
+    CONF_AMBIENT_TEMP_C,
+    CONF_AMBIENT_TEMP_ENTITY,
     CONF_CLOUD_COVERAGE_ENTITY,
     CONF_COMPRESSOR_ENTITY,
     CONF_COOLING_ACTIVE_ENTITY,
@@ -35,12 +37,19 @@ from .const import (
     CONF_WEATHER_ENTITY,
     CONF_WINDOWS,
     CONF_ZONES,
+    DEFAULT_AMBIENT_TEMP_C,
 )
 from .engine.calibration import (
     CalibrationDataset,
+    CalibrationDiagnostics,
     CalibrationOptions,
     CalibrationResult,
     fit_thermal_model,
+)
+from .engine.episodes import (
+    HarvestSummary,
+    compute_topology_hash,
+    extract_candidate_episodes,
 )
 from .engine.heat_source import is_heating_active
 from .engine.models import SystemConfig, TuningConfig
@@ -312,7 +321,7 @@ async def async_load_calibration_dataset(
     end_time: datetime | str | None = None,
     exclude_high_watt_gains: bool = True,
     high_watt_gain_threshold_w: float = 1500.0,
-    high_watt_gain_cooldown_hours: float = 6.0,
+    high_watt_gain_cooldown_hours: float = 18.0,
 ) -> CalibrationDataset:
     """Fetch Recorder history for all configured entities and align onto a 5-min UTC grid."""
     try:
@@ -366,6 +375,7 @@ async def async_load_calibration_dataset(
         CONF_COMPRESSOR_ENTITY,
         CONF_HP_STATUS_ENTITY,
         CONF_OUTDOOR_TEMP_ENTITY,
+        CONF_AMBIENT_TEMP_ENTITY,
         CONF_HP_HEAT_OUTPUT_ENTITY,
         CONF_COOLING_ACTIVE_ENTITY,
         CONF_WEATHER_ENTITY,
@@ -423,12 +433,18 @@ async def async_load_calibration_dataset(
 
     # Numeric sensors with optional long-term statistics fallback when grid has gaps
     outdoor_eid = hub_data.get(CONF_OUTDOOR_TEMP_ENTITY)
+    ambient_eid = hub_data.get(CONF_AMBIENT_TEMP_ENTITY)
     heat_out_eid = hub_data.get(CONF_HP_HEAT_OUTPUT_ENTITY)
 
     t_out_raw = (
         _resample_numeric_zoh(points_by_entity.get(outdoor_eid, []), grid)
         if outdoor_eid
         else [None] * n_steps
+    )
+    t_amb_raw = (
+        _resample_numeric_zoh(points_by_entity.get(ambient_eid, []), grid)
+        if ambient_eid
+        else None
     )
     heat_pts = points_by_entity.get(heat_out_eid, []) if heat_out_eid else []
     heat_is_kw = _entity_is_kw(hass, heat_out_eid, heat_pts) if heat_out_eid else False
@@ -448,6 +464,14 @@ async def async_load_calibration_dataset(
     sparse_stats_eids: list[str] = []
     if isinstance(outdoor_eid, str) and outdoor_eid and any(v is None for v in t_out_raw):
         sparse_stats_eids.append(outdoor_eid)
+    if (
+        isinstance(ambient_eid, str)
+        and ambient_eid
+        and t_amb_raw is not None
+        and any(v is None for v in t_amb_raw)
+        and ambient_eid not in sparse_stats_eids
+    ):
+        sparse_stats_eids.append(ambient_eid)
     if isinstance(heat_out_eid, str) and heat_out_eid and any(v is None for v in hp_heat_raw):
         sparse_stats_eids.append(heat_out_eid)
     for eid, series in sorted(power_gain_series.items()):
@@ -474,6 +498,8 @@ async def async_load_calibration_dataset(
 
     if outdoor_eid and outdoor_eid in stats_data:
         t_out_raw = _merge_statistics_fallback(t_out_raw, stats_data[outdoor_eid], grid)
+    if ambient_eid and t_amb_raw is not None and ambient_eid in stats_data:
+        t_amb_raw = _merge_statistics_fallback(t_amb_raw, stats_data[ambient_eid], grid)
     if heat_out_eid and heat_out_eid in stats_data:
         hp_heat_raw = _merge_statistics_fallback(
             hp_heat_raw,
@@ -714,11 +740,20 @@ async def async_load_calibration_dataset(
     q_int = [[0.0] * n_z for _ in range(n_steps)]
     q_int_rad = [[0.0] * n_z for _ in range(n_steps)]
     z_idx = config.zone_index()
-    gain_excluded_mask = [False] * n_steps
+    gain_excluded_zone_mask = [[False] * n_z for _ in range(n_steps)]
     air_track_zones = [[False] * n_z for _ in range(n_steps)]
     any_air_track = False
+    any_zone_excluded = False
     gain_excluded_names: list[str] = []
     cooldown_steps = max(0, int(round(high_watt_gain_cooldown_hours * 3600.0 / _DT_S)))
+    strong_neighbors: dict[int, list[int]] = {i: [] for i in range(n_z)}
+    for c in config.couplings:
+        if c.conductance_wk >= 15.0:
+            ia = z_idx.get(c.zone_a)
+            ib = z_idx.get(c.zone_b)
+            if ia is not None and ib is not None and ia != ib:
+                strong_neighbors[ia].append(ib)
+                strong_neighbors[ib].append(ia)
     for gain in config.gains:
         if not gain.entity_id:
             continue
@@ -748,10 +783,24 @@ async def async_load_calibration_dataset(
                 label = gain.name or gain.entity_id
                 if label not in gain_excluded_names:
                     gain_excluded_names.append(label)
+                masked_zones: list[int] = []
+                if zi is not None:
+                    masked_zones.append(zi)
+                    for nb in strong_neighbors.get(zi, ()):
+                        if nb not in masked_zones:
+                            masked_zones.append(nb)
+                if si is not None:
+                    if si not in masked_zones:
+                        masked_zones.append(si)
+                    for nb in strong_neighbors.get(si, ()):
+                        if nb not in masked_zones:
+                            masked_zones.append(nb)
                 cooldown_rem = 0
                 for t in range(n_steps):
                     if active_flags[t]:
-                        gain_excluded_mask[t] = True
+                        for mz in masked_zones:
+                            gain_excluded_zone_mask[t][mz] = True
+                            any_zone_excluded = True
                         cooldown_rem = cooldown_steps
                         if zi is not None:
                             air_track_zones[t][zi] = True
@@ -760,7 +809,9 @@ async def async_load_calibration_dataset(
                             air_track_zones[t][si] = True
                             any_air_track = True
                     elif cooldown_rem > 0:
-                        gain_excluded_mask[t] = True
+                        for mz in masked_zones:
+                            gain_excluded_zone_mask[t][mz] = True
+                            any_zone_excluded = True
                         cooldown_rem -= 1
         if gain.is_radiant and w_series:
             alpha_rad = 1.0 - math.exp(-_DT_S / 2700.0)
@@ -789,14 +840,26 @@ async def async_load_calibration_dataset(
                 if gain.is_radiant:
                     q_int_rad[t][zi] += wt
 
-    loss_mask: list[bool] | None = None
+    zone_loss_mask: list[list[bool]] | None = None
     gain_excluded_steps = 0
-    if any(gain_excluded_mask):
-        loss_mask = valid_step[:]
+    if any_zone_excluded:
+        zone_loss_mask = [
+            [valid_step[t] and not gain_excluded_zone_mask[t][i] for i in range(n_z)]
+            for t in range(n_steps)
+        ]
         for t in range(n_steps):
-            if gain_excluded_mask[t] and valid_step[t]:
-                loss_mask[t] = False
+            if valid_step[t] and any(gain_excluded_zone_mask[t]):
                 gain_excluded_steps += 1
+
+    t_amb_series: list[float] | None = None
+    if t_amb_raw is not None and any(v is not None for v in t_amb_raw):
+        fallback_amb = float(config.ambient_temp_c)
+        t_amb_series = []
+        last_amb = fallback_amb
+        for v in t_amb_raw:
+            if v is not None and math.isfinite(v) and -10.0 <= v <= 50.0:
+                last_amb = float(v)
+            t_amb_series.append(last_amb)
 
     return CalibrationDataset(
         dt_s=_DT_S,
@@ -815,8 +878,10 @@ async def async_load_calibration_dataset(
         cooling_excluded_steps=cooling_excluded_steps,
         gain_excluded_steps=gain_excluded_steps,
         gain_excluded_names=gain_excluded_names,
-        loss_mask=loss_mask,
+        loss_mask=None,
+        zone_loss_mask=zone_loss_mask,
         air_track_zones=air_track_zones if any_air_track else None,
+        t_amb=t_amb_series,
     )
 
 
@@ -841,8 +906,34 @@ def build_system_config_from_dict(
             "gains": raw.get(CONF_GAINS, []),
             "couplings": raw.get(CONF_COUPLINGS, []),
             "tuning": tuning,
+            "ambient_temp_c": float(hub_data.get(CONF_AMBIENT_TEMP_C, DEFAULT_AMBIENT_TEMP_C)),
         }
     )
+
+
+async def async_harvest_golden_episodes(
+    hass: HomeAssistant,
+    coordinator: Any,
+    *,
+    days: int = 10,
+) -> HarvestSummary:
+    """Scan HA Recorder history and admit clean 24h Golden Episodes into storage."""
+    config = coordinator.system_config
+    hub_data = coordinator.hub_data_dict()
+    dataset = await async_load_calibration_dataset(
+        hass,
+        config,
+        hub_data,
+        days=max(1, min(30, int(days))),
+    )
+    candidates = await hass.async_add_executor_job(
+        lambda: extract_candidate_episodes(dataset, config)
+    )
+    topo_hash = compute_topology_hash(config, dataset.has_heat_output_sensor)
+    summary = coordinator.episode_library.admit(candidates, topo_hash)
+    coordinator.episode_library.last_harvest_ts = datetime.now(timezone.utc).timestamp()
+    await coordinator.async_save_episodes()
+    return summary
 
 
 async def async_run_calibration(
@@ -856,27 +947,76 @@ async def async_run_calibration(
     options: CalibrationOptions | None = None,
     system_config_override: SystemConfig | None = None,
     hub_data_override: dict[str, Any] | None = None,
+    data_source: str = "auto",
 ) -> CalibrationResult:
-    """Load Recorder history and execute pure-Python adjoint model calibration."""
+    """Load Recorder / Golden Episode history and execute pure-Python calibration."""
     config = system_config_override or coordinator.system_config
     hub_data = hub_data_override if hub_data_override is not None else coordinator.hub_data_dict()
     opts = options or CalibrationOptions()
     if zones is not None and not opts.target_zones:
         opts.target_zones = tuple(zones)
-    dataset = await async_load_calibration_dataset(
-        hass,
-        config,
-        hub_data,
-        days=max(2, min(30, int(days))),
-        start_time=start_time,
-        end_time=end_time,
-        exclude_high_watt_gains=opts.exclude_high_watt_gains,
-        high_watt_gain_threshold_w=opts.high_watt_gain_threshold_w,
-        high_watt_gain_cooldown_hours=opts.high_watt_gain_cooldown_hours,
-    )
+
+    src = (data_source or "auto").strip().lower()
+    if start_time is not None or end_time is not None:
+        src = "recorder"
+
+    has_hp_sensor = bool(hub_data.get(CONF_HP_HEAT_OUTPUT_ENTITY))
+    golden_used = 0
+    golden_hours = 0.0
+    dataset: CalibrationDataset | None = None
+
+    if src == "golden":
+        dataset, golden_used, golden_hours = coordinator.episode_library.to_calibration_dataset(
+            config,
+            has_heat_output_sensor=has_hp_sensor,
+            base_dataset=None,
+        )
+        if dataset is None or not dataset.timestamps:
+            diag = CalibrationDiagnostics(
+                total_hours=0.0,
+                usable_hours=0.0,
+                heating_hours=0.0,
+                cooling_excluded_hours=0.0,
+                t_out_min_c=0.0,
+                t_out_max_c=0.0,
+                t_out_span_c=0.0,
+                blocking_errors=[
+                    "No compatible Golden Episodes stored for the current house topology."
+                ],
+            )
+            return CalibrationResult(
+                success=False,
+                improved=False,
+                diagnostics=diag,
+                target_zones=opts.target_zones,
+            )
+    else:
+        recorder_ds = await async_load_calibration_dataset(
+            hass,
+            config,
+            hub_data,
+            days=max(2, min(30, int(days))),
+            start_time=start_time,
+            end_time=end_time,
+            exclude_high_watt_gains=opts.exclude_high_watt_gains,
+            high_watt_gain_threshold_w=opts.high_watt_gain_threshold_w,
+            high_watt_gain_cooldown_hours=opts.high_watt_gain_cooldown_hours,
+        )
+        if src == "auto" and hasattr(coordinator, "episode_library"):
+            merged_ds, golden_used, golden_hours = (
+                coordinator.episode_library.to_calibration_dataset(
+                    config,
+                    has_heat_output_sensor=has_hp_sensor,
+                    base_dataset=recorder_ds,
+                )
+            )
+            dataset = merged_ds if merged_ds is not None else recorder_ds
+        else:
+            dataset = recorder_ds
+
     baseline_u = dict(getattr(coordinator.observer, "u_out_scale", {}) or {})
     baseline_s = dict(getattr(coordinator.observer, "solar_mult", {}) or {})
-    return await hass.async_add_executor_job(
+    result = await hass.async_add_executor_job(
         lambda: fit_thermal_model(
             config,
             dataset,
@@ -885,6 +1025,9 @@ async def async_run_calibration(
             baseline_solar_mults=baseline_s,
         )
     )
+    result.diagnostics.golden_episodes_used = golden_used
+    result.diagnostics.golden_episodes_hours = golden_hours
+    return result
 
 
 def build_calibrated_options(
@@ -911,6 +1054,7 @@ def build_calibrated_options(
         z_dict["c_air_mj_k"] = fz.c_air_mj_k
         z_dict["g_sa_wk"] = fz.g_sa_wk
         z_dict["u_out_wk"] = fz.u_out_wk
+        z_dict["ambient_coupling_wk"] = fz.ambient_coupling_wk
         z_dict["base_gain_w"] = fz.base_gain_w
         z_dict["fallback_solar_area_m2"] = fz.fallback_solar_area_m2
 
@@ -1030,6 +1174,7 @@ async def async_revert_calibration(
             "c_air_mj_k",
             "g_sa_wk",
             "u_out_wk",
+            "ambient_coupling_wk",
             "base_gain_w",
             "fallback_solar_area_m2",
         ):
@@ -1073,6 +1218,14 @@ def format_calibration_summary_markdown(result: CalibrationResult) -> str:
         f"outdoor {d.t_out_min_c:.1f}–{d.t_out_max_c:.1f} °C) in {result.elapsed_s:.1f}s "
         f"({result.iterations_run} steps).",
     ]
+    if d.auto_disturbance_excluded_hours > 0.0:
+        lines.append(
+            f"**Auto-masked disturbances:** {d.auto_disturbance_excluded_hours:.1f} h excluded."
+        )
+    if d.golden_episodes_used > 0:
+        lines.append(
+            f"**Golden Episodes used:** {d.golden_episodes_used} ({d.golden_episodes_hours:.1f} h)."
+        )
     if result.baseline_metrics and result.calibrated_metrics:
         b = result.baseline_metrics
         c = result.calibrated_metrics
@@ -1088,6 +1241,7 @@ def format_calibration_summary_markdown(result: CalibrationResult) -> str:
 
     zones_diffs = result.param_diffs.get("zones", [])
     z_rows: list[str] = []
+    amb_rows: list[str] = []
     tm_rows: list[str] = []
     pt_rows: list[str] = []
     for zd in zones_diffs:
@@ -1105,6 +1259,9 @@ def format_calibration_summary_markdown(result: CalibrationResult) -> str:
         z_rows.append(
             f"| **{zd['name']}** | {w0} → {w1} | {u0} → {u1} | {b0} → {b1} | {sol_cell} |"
         )
+        amb = zd.get("ambient_coupling_wk")
+        if amb and (amb[0] > 0.0 or amb[1] > 0.0):
+            amb_rows.append(f"| **{zd['name']}** | {amb[0]} → {amb[1]} |")
         cs = zd.get("c_slab_mj_k")
         ca = zd.get("c_air_mj_k")
         gsa = zd.get("g_sa_wk")
@@ -1122,6 +1279,13 @@ def format_calibration_summary_markdown(result: CalibrationResult) -> str:
             "| Zone | w | U_out (W/K) | Base (W) | Solar |\n"
             "| :--- | :---: | :---: | :---: | :---: |\n"
             + "\n".join(z_rows)
+        )
+    if amb_rows:
+        lines.append(
+            "**House-Core Coupling (W/K):**\n"
+            "| Zone | G_amb (W/K) |\n"
+            "| :--- | :---: |\n"
+            + "\n".join(amb_rows)
         )
     if tm_rows:
         lines.append(

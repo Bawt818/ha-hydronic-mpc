@@ -1,6 +1,7 @@
 """Heat-pump required water temperature and two-layer curve-offset / cycle-shaper control."""
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from ..comfort import clamp
@@ -29,14 +30,17 @@ def _zone_steady_heat_w(
     q_sol_4h: float,
     q_int_4h: float,
     observer: CoupledThermalObserver,
+    t_amb: float = 21.0,
 ) -> float:
     """Compute steady-state zone heat demand (W) with bounded negative d_bias."""
     u_eff = z.u_out_wk * observer.u_out_scale.get(z.id, 1.0)
-    base_loss_w = u_eff * max(0.0, target_i - t_out_4h)
+    g_amb = max(0.0, z.ambient_coupling_wk)
+    raw_loss_w = u_eff * (target_i - t_out_4h) + g_amb * (target_i - t_amb)
+    base_loss_w = max(0.0, raw_loss_w)
     bias_adj = -0.5 * observer.d_bias[i]
     if bias_adj > 0.0:
         bias_adj = min(bias_adj, 0.5 * max(100.0, base_loss_w))
-    return u_eff * (target_i - t_out_4h) - q_sol_4h - q_int_4h + bias_adj
+    return raw_loss_w - q_sol_4h - q_int_4h + bias_adj
 
 
 def _zone_water_req_c(
@@ -106,6 +110,13 @@ def compute_required_water_temp(
         return None
     steps_4h = min(n_steps, max(1, 240 // max(10, tuning.step_minutes)))
     t_out_4h = sum(t_out_h[:steps_4h]) / steps_4h
+    t_amb = (
+        float(telemetry.ambient_temp)
+        if telemetry is not None
+        and telemetry.ambient_temp is not None
+        and math.isfinite(telemetry.ambient_temp)
+        else config.ambient_temp_c
+    )
 
     open_indices = [
         i
@@ -200,7 +211,9 @@ def compute_required_water_temp(
 
             w_steps = [float(steps_4h - k) for k in range(steps_4h)]
             target_i = sum(w * t for w, t in zip(w_steps, step_targets)) / sum(w_steps)
-            q_steady_w = _zone_steady_heat_w(z, i, target_i, t_out_4h, q_sol_4h, q_int_4h, observer)
+            q_steady_w = _zone_steady_heat_w(
+                z, i, target_i, t_out_4h, q_sol_4h, q_int_4h, observer, t_amb=t_amb
+            )
 
             c_tot_j_k = (z.c_slab_mj_k + z.c_air_mj_k) * 1e6
             raw_def = target_i - cur_ops[i]
@@ -253,7 +266,9 @@ def compute_required_water_temp(
             target_i = z.target_heat_c
             q_req_w = max(
                 0.0,
-                _zone_steady_heat_w(z, i, target_i, t_out_4h, q_sol_4h, q_int_4h, observer),
+                _zone_steady_heat_w(
+                    z, i, target_i, t_out_4h, q_sol_4h, q_int_4h, observer, t_amb=t_amb
+                ),
             )
             t_req_i = _zone_water_req_c(
                 z, i, target_i, q_req_w, delta_t_ufh, margin_k, observer
@@ -277,7 +292,7 @@ def compute_required_water_temp(
                 q_req_w = max(
                     0.0,
                     _zone_steady_heat_w(
-                        z, i, z.target_heat_c, t_out_4h, q_sol_4h, q_int_4h, observer
+                        z, i, z.target_heat_c, t_out_4h, q_sol_4h, q_int_4h, observer, t_amb=t_amb
                     ),
                 )
                 heat_reqs.append(

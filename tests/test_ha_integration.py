@@ -3517,16 +3517,22 @@ def test_calibration_excludes_high_watt_step_gain_cooldown_and_renders_full_summ
         # 1. Default exclude_high_watt_gains=True masks fireplace (10h..12h) + 6h cooldown (..18h)
         # in loss_mask while keeping valid_step continuous and tracking air only during active burn
         ds_masked = await cal_mod.async_load_calibration_dataset(
-            hass, sys_cfg, entry_data, days=4, now_utc=now_utc, exclude_high_watt_gains=True
+            hass,
+            sys_cfg,
+            entry_data,
+            days=4,
+            now_utc=now_utc,
+            exclude_high_watt_gains=True,
+            high_watt_gain_cooldown_hours=6.0,
         )
         assert ds_masked.gain_excluded_names == ["Fireplace"]
         assert ds_masked.gain_excluded_steps == 8 * 12  # 2h active + 6h cooldown
         assert ds_masked.valid_step[10 * 12] is True  # rollout stays continuous!
-        assert ds_masked.loss_mask is not None
-        assert ds_masked.loss_mask[10 * 12] is False  # active start excluded from loss
-        assert ds_masked.loss_mask[17 * 12] is False  # inside 6h cooldown excluded from loss
-        assert ds_masked.loss_mask[18 * 12] is True   # after 6h cooldown scored again
-        assert ds_masked.loss_mask[30 * 12] is True   # 800W oven is NOT excluded
+        assert ds_masked.zone_loss_mask is not None
+        assert ds_masked.zone_loss_mask[10 * 12][0] is False  # active start excluded from loss
+        assert ds_masked.zone_loss_mask[17 * 12][0] is False  # inside 6h cooldown excluded from loss
+        assert ds_masked.zone_loss_mask[18 * 12][0] is True   # after 6h cooldown scored again
+        assert ds_masked.zone_loss_mask[30 * 12][0] is True   # 800W oven is NOT excluded
         assert ds_masked.air_track_zones is not None
         assert ds_masked.air_track_zones[10 * 12][0] is True   # active burn tracks air
         assert ds_masked.air_track_zones[13 * 12][0] is False  # cooldown is pure open-loop
@@ -5032,6 +5038,693 @@ def test_dynamic_pricing_options_coordinator_and_sensor():
         assert dp_attrs["price_forecast_slots"] == 24
 
     asyncio.run(_run())
+
+
+def test_slab_and_envelope_mass_presets_selective_recalculation():
+    """Changing slab_type or envelope_mass only updates C_slab/C_air and preserves calibrated U_out/G_sa."""
+    HomeAssistant, ConfigEntry = _install_ha_mocks({})
+    schemas_mod = importlib.import_module("custom_components.hydronic_mpc.config_schemas")
+
+    existing_zone = {
+        "id": "attic",
+        "name": "Attic",
+        "temp_entity": "sensor.t_attic",
+        "valve_entities": ["switch.v_attic"],
+        "floor_area_m2": 20.0,
+        "floor_type": "hardwood",
+        "covered_floor_pct": 0.0,
+        "envelope_loss_factor": 1.3,
+        "slab_type": "standard_screed",
+        "envelope_mass": "standard",
+        "c_slab_mj_k": 8.4,
+        "c_air_mj_k": 2.8,
+        "g_sa_wk": 175.5,
+        "u_out_wk": 11.2,
+        "operative_alpha": 0.74,
+        "hydraulic_weight": 2.1,
+    }
+    schema = schemas_mod.zone_form_schema(existing_zone)
+    assert schema is not None
+
+    # Change ONLY slab_type -> dry_timber and envelope_mass -> lightweight_attic
+    user_input = {
+        "name": "Attic",
+        "temp_entity": "sensor.t_attic",
+        "valve_entities": ["switch.v_attic"],
+        "floor_area_m2": 20.0,
+        "floor_type": "hardwood",
+        "thermal_hydraulic": {
+            "hydraulic_weight": 2.1,
+            "normally_closed": True,
+            "covered_floor_pct": 0.0,
+            "envelope_exposure": "exposed",
+            "slab_type": "dry_timber",
+            "envelope_mass": "lightweight_attic",
+        },
+        "schedule_cooling_pv": {},
+    }
+    updated = schemas_mod.zone_payload_from_input("attic", user_input, existing=existing_zone)
+    assert updated["slab_type"] == "dry_timber"
+    assert updated["envelope_mass"] == "lightweight_attic"
+    assert updated["c_slab_mj_k"] == 2.4   # 20 * 0.12
+    assert updated["c_air_mj_k"] == 1.6    # 20 * 0.08
+    # Calibrated U_out and G_sa are preserved!
+    assert updated["u_out_wk"] == 11.2
+    assert updated["g_sa_wk"] == 175.5
+
+    # Small 3 m^2 room: heavy presets must be >= standard presets (no floor inversion)
+    const_mod = importlib.import_module("custom_components.hydronic_mpc.const")
+    std_small = const_mod.compute_zone_thermal_params(3.0, slab_type="standard_screed", envelope_mass="standard")
+    hvy_small = const_mod.compute_zone_thermal_params(3.0, slab_type="heavy_screed", envelope_mass="heavy_masonry")
+    assert hvy_small["c_slab_mj_k"] >= std_small["c_slab_mj_k"]
+    assert hvy_small["c_air_mj_k"] >= std_small["c_air_mj_k"]
+
+
+def test_guided_probe_service_start_persist_and_stop():
+    """Coordinator starts, persists, and stops multi-zone guided probes cleanly."""
+    states_map = {
+        "sensor.t_out": ("3.0", {}),
+        "sensor.t_liv": ("21.0", {}),
+        "sensor.t_bed": ("20.0", {}),
+        "switch.v_liv": ("off", {}),
+        "switch.v_bed": ("off", {}),
+    }
+
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        init_mod = importlib.import_module("custom_components.hydronic_mpc")
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        diag_mod = importlib.import_module("custom_components.hydronic_mpc.diagnostics")
+        sensor_mod = importlib.import_module("custom_components.hydronic_mpc.sensor")
+        hass = HomeAssistant(states_map)
+        hass.data = {}
+        entry = ConfigEntry(
+            "entry_guided",
+            data={
+                "hub_name": "Test Hub",
+                "outdoor_temp_entity": "sensor.t_out",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.t_liv",
+                        "valve_entities": ["switch.v_liv"],
+                        "hydraulic_weight": 3.0,
+                    },
+                    {
+                        "id": "bedroom",
+                        "name": "Bedroom",
+                        "temp_entity": "sensor.t_bed",
+                        "valve_entities": ["switch.v_bed"],
+                        "hydraulic_weight": 2.0,
+                    },
+                ],
+                "tuning": {"always_on_weight": 0.0, "min_safe_flow_weight": 2.5},
+            },
+            options={},
+        )
+        hass.config_entries = type(
+            "_CfgEntries",
+            (),
+            {"async_entries": staticmethod(lambda _dom: [entry])},
+        )()
+        async def _noop() -> None:
+            return None
+
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        coord.async_request_refresh = _noop
+        entry.runtime_data = coord
+
+        # Register services and invoke start_guided_probe handler
+        registered: dict[tuple[str, str], Any] = {}
+        hass.services.async_register = lambda dom, name, fn, **_kw: registered.__setitem__((dom, name), fn)
+        init_mod._async_register_services(hass)
+        gp_handler = registered[(init_mod.DOMAIN, init_mod.SERVICE_START_GUIDED_PROBE)]
+        res = await gp_handler(
+            type("_Call", (), {"data": {"duration_hours": 72.0, "slot_hours": 2.0, "comfort_band_c": 0.5, "piggyback_only": True}})()
+        )
+        assert res["zone_ids"] == ["living", "bedroom"]
+        assert res["subsets"] == [["living", "bedroom"]]
+        assert coord.guided_probe is not None
+
+        # Diagnostics & zone sensor attributes expose guided_probe
+        diag_payload = await diag_mod.async_get_config_entry_diagnostics(hass, entry)
+        assert diag_payload["runtime_state"]["guided_probe"] is not None
+        assert diag_payload["runtime_state"]["guided_probe"]["zone_ids"] == ["living", "bedroom"]
+        from datetime import datetime, timezone
+
+        gp_attrs = sensor_mod._zone_decision_reason_attrs(
+            coord,
+            coord_mod.CoordinatorData(
+                timestamp_utc=datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc),
+                decision=type("_Dec", (), {"recommended_valves": {"living": True}, "effective_lower_target_c": {}, "effective_upper_target_c": {}, "coast_6h_peak_c": {}, "schedule_phase": "day"})(),
+                estimates={},
+                telemetry=None,
+                weather=None,
+                hp_writes_today=0,
+            ),
+            "living",
+        )
+        assert "guided_probe" in gp_attrs
+        assert gp_attrs["guided_probe"]["active_in_slot"] is True
+
+        coord2 = coord_mod.HydronicMPCCoordinator(hass, entry)
+        await coord2.async_load_storage()
+        assert coord2.guided_probe is not None
+        assert coord2.guided_probe.zone_ids == ("living", "bedroom")
+
+        stopped = await coord2.async_stop_zone_probe(None)
+        assert set(stopped) == {"living", "bedroom"}
+        assert coord2.guided_probe is None
+
+        # Unregister removes all probe services when last entry unloads
+        removed: list[str] = []
+        hass.services.async_remove = lambda _dom, name: removed.append(name)
+        init_mod._async_unregister_services_if_unused(hass, entry.entry_id)
+        assert init_mod.SERVICE_START_ZONE_PROBE in removed
+        assert init_mod.SERVICE_START_GUIDED_PROBE in removed
+        assert init_mod.SERVICE_STOP_ZONE_PROBE in removed
+
+    asyncio.run(_run())
+
+
+def _make_clean_ha_dataset(
+    config: Any, *, hours: int = 48, start_ts: float = 1_700_000_000.0
+) -> Any:
+    from custom_components.hydronic_mpc.engine.calibration import CalibrationDataset
+    from custom_components.hydronic_mpc.engine.thermal import step_thermal_model
+
+    dt_s = 300.0
+    n_steps = int(round(hours * 3600.0 / dt_s))
+    n = len(config.zones)
+    ta = [21.0] * n
+    ts = [22.2] * n
+    timestamps: list[float] = []
+    t_meas: list[list[float | None]] = []
+    valve_open: list[list[bool]] = []
+    uncontrolled_open: list[list[bool]] = []
+    hp_heat_w: list[float] = []
+    t_out_list: list[float] = []
+    q_sol_base: list[list[float]] = []
+    ghi_eff: list[float] = []
+    q_int_list: list[list[float]] = []
+    valid_step: list[bool] = []
+    for step in range(n_steps):
+        timestamps.append(start_ts + step * dt_s)
+        vo = [step % 36 < 12, (step + 12) % 36 < 12][:n]
+        if len(vo) < n:
+            vo.extend([False] * (n - len(vo)))
+        hp_w = 4500.0 if any(vo) else 0.0
+        t_out = 2.0
+        t_meas.append([round(v, 3) for v in ta])
+        valve_open.append(vo)
+        uncontrolled_open.append([])
+        hp_heat_w.append(hp_w)
+        t_out_list.append(t_out)
+        q_sol_base.append([0.0] * n)
+        ghi_eff.append(0.0)
+        q_int_list.append([0.0] * n)
+        valid_step.append(True)
+        q_hyd = [0.0] * n
+        open_w = sum(z.hydraulic_weight for i, z in enumerate(config.zones) if vo[i])
+        if open_w > 0.0 and hp_w > 0.0:
+            for i, z in enumerate(config.zones):
+                if vo[i]:
+                    q_hyd[i] = hp_w * (z.hydraulic_weight / open_w)
+        ta, ts, _ = step_thermal_model(
+            config, ta, ts, [0.0] * n, dt_s, q_hyd, [0.0] * n, [0.0] * n, t_out
+        )
+    return CalibrationDataset(
+        dt_s=dt_s,
+        timestamps=timestamps,
+        t_meas=t_meas,
+        valve_open=valve_open,
+        uncontrolled_open=uncontrolled_open,
+        hp_heat_w=hp_heat_w,
+        t_out=t_out_list,
+        q_sol_base=q_sol_base,
+        ghi_eff=ghi_eff,
+        q_int=q_int_list,
+        valid_step=valid_step,
+        has_heat_output_sensor=True,
+    )
+
+
+def test_golden_episodes_harvest_persist_clear_and_unregister(monkeypatch: Any) -> None:
+    from datetime import datetime, timezone
+
+    async def _run() -> None:
+        HomeAssistant, ConfigEntry = _install_ha_mocks({})
+        init_mod = importlib.import_module("custom_components.hydronic_mpc")
+        cal_mod = importlib.import_module("custom_components.hydronic_mpc.calibration")
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        diag_mod = importlib.import_module("custom_components.hydronic_mpc.diagnostics")
+        sensor_mod = importlib.import_module("custom_components.hydronic_mpc.sensor")
+
+        hass = HomeAssistant({})
+        hass.data = {}
+
+        def _update_entry(ent, *, options=None):
+            if options is not None:
+                ent.options = options
+
+        hass.config_entries = type(
+            "_CE", (), {"async_update_entry": staticmethod(_update_entry)}
+        )()
+        async def _exec(fn: Any, *args: Any) -> Any:
+            return fn(*args)
+
+        hass.async_add_executor_job = _exec
+        entry = ConfigEntry(
+            "entry_golden_1",
+            data={
+                "hub_name": "Test Hub",
+                "outdoor_temp_entity": "sensor.t_out",
+                "hp_heat_output_entity": "sensor.hp_heat",
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.living_t",
+                        "valve_entities": ["switch.living_v"],
+                        "hydraulic_weight": 3.0,
+                    },
+                    {
+                        "id": "bedroom",
+                        "name": "Bedroom",
+                        "temp_entity": "sensor.bedroom_t",
+                        "valve_entities": ["switch.bedroom_v"],
+                        "hydraulic_weight": 2.0,
+                    },
+                ],
+            },
+            options={},
+        )
+        hass.config_entries = type(
+            "_CE",
+            (),
+            {"async_entries": staticmethod(lambda _dom: [entry])},
+        )()
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        entry.runtime_data = coord
+
+        async def _fake_load(_hass: Any, cfg: Any, _hub: Any, **_kw: Any) -> Any:
+            return _make_clean_ha_dataset(cfg, hours=48)
+
+        monkeypatch.setattr(cal_mod, "async_load_calibration_dataset", _fake_load)
+
+        registered: dict[tuple[str, str], Any] = {}
+        hass.services.async_register = lambda dom, name, fn, **_kw: registered.__setitem__((dom, name), fn)
+        init_mod._async_register_services(hass)
+        harvest_handler = registered[(init_mod.DOMAIN, init_mod.SERVICE_HARVEST_GOLDEN_EPISODES)]
+
+        res = await harvest_handler(type("_Call", (), {"data": {"days": 10}})())
+        assert res["admitted"] >= 1
+        assert res["total_compatible"] >= 1
+
+        # Reload into a fresh coordinator via separate episodes Store
+        coord2 = coord_mod.HydronicMPCCoordinator(hass, entry)
+        await coord2.async_load_storage()
+        ep_sum = coord2.episode_library_summary()
+        assert ep_sum["compatible_episodes"] == res["total_compatible"]
+
+        # Hub Calibration Library sensor & diagnostics expose library + drift
+        spec = sensor_mod.HUB_SENSOR_SPECS["golden_episodes"]
+        dummy_data = coord_mod.CoordinatorData(
+            timestamp_utc=datetime(2026, 12, 16, 20, 0, tzinfo=timezone.utc),
+            decision=type("_Dec", (), {})(),
+            estimates={},
+            telemetry=None,
+            weather=None,
+            hp_writes_today=0,
+        )
+        assert spec.value_fn(coord2, dummy_data) == res["total_compatible"]
+        attrs = spec.attrs_fn(coord2, dummy_data)
+        assert attrs["compatible_episodes"] == res["total_compatible"]
+        assert "drift_status" in attrs
+
+        diag = await diag_mod.async_get_config_entry_diagnostics(hass, entry)
+        assert diag["calibration"]["golden_episodes"]["compatible_episodes"] == res["total_compatible"]
+        assert "drift" in diag["calibration"]
+
+        # Clear library
+        clr = await harvest_handler(type("_Call", (), {"data": {"clear": True}})())
+        assert clr["cleared"] == res["total_compatible"]
+        assert coord.episode_library_summary()["compatible_episodes"] == 0
+
+        # Unregister removes harvest_golden_episodes
+        removed: list[str] = []
+        hass.services.async_remove = lambda _dom, name: removed.append(name)
+        init_mod._async_unregister_services_if_unused(hass, entry.entry_id)
+        assert init_mod.SERVICE_HARVEST_GOLDEN_EPISODES in removed
+
+    asyncio.run(_run())
+
+
+def test_calibrate_model_data_source_golden_auto_and_recorder(monkeypatch: Any) -> None:
+    async def _run() -> None:
+        HomeAssistant, ConfigEntry = _install_ha_mocks({})
+        init_mod = importlib.import_module("custom_components.hydronic_mpc")
+        cal_mod = importlib.import_module("custom_components.hydronic_mpc.calibration")
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        ep_mod = importlib.import_module("custom_components.hydronic_mpc.engine.episodes")
+        extract_candidate_episodes = ep_mod.extract_candidate_episodes
+
+        hass = HomeAssistant({})
+        hass.data = {}
+
+        def _update_entry(ent, *, options=None):
+            if options is not None:
+                ent.options = options
+
+        hass.config_entries = type(
+            "_CE", (), {"async_update_entry": staticmethod(_update_entry)}
+        )()
+        async def _exec(fn: Any, *args: Any) -> Any:
+            return fn(*args)
+
+        hass.async_add_executor_job = _exec
+        entry = ConfigEntry(
+            "entry_golden_2",
+            data={
+                "hub_name": "Test Hub",
+                "outdoor_temp_entity": "sensor.t_out",
+                "hp_heat_output_entity": "sensor.hp_heat",
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.living_t",
+                        "valve_entities": ["switch.living_v"],
+                        "hydraulic_weight": 3.0,
+                    },
+                    {
+                        "id": "bedroom",
+                        "name": "Bedroom",
+                        "temp_entity": "sensor.bedroom_t",
+                        "valve_entities": ["switch.bedroom_v"],
+                        "hydraulic_weight": 2.0,
+                    },
+                ],
+            },
+            options={},
+        )
+        hass.config_entries = type(
+            "_CE",
+            (),
+            {"async_entries": staticmethod(lambda _dom: [entry])},
+        )()
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        entry.runtime_data = coord
+
+        # Populate 2 disjoint 24h Golden Episodes (48h total)
+        ds1 = _make_clean_ha_dataset(coord.system_config, hours=24, start_ts=1_700_000_000.0)
+        ds2 = _make_clean_ha_dataset(coord.system_config, hours=24, start_ts=1_700_200_000.0)
+        for ds_i in (ds1, ds2):
+            cands = extract_candidate_episodes(ds_i, coord.system_config, pre_quiet_hours=0)
+            assert len(cands) == 1
+            coord.episode_library.admit(cands, cands[0].topology_hash)
+
+        # Recorder returns a recent non-overlapping 48h trace
+        async def _fake_load(_hass: Any, cfg: Any, _hub: Any, **_kw: Any) -> Any:
+            return _make_clean_ha_dataset(cfg, hours=48, start_ts=1_700_500_000.0)
+
+        monkeypatch.setattr(cal_mod, "async_load_calibration_dataset", _fake_load)
+
+        registered: dict[tuple[str, str], Any] = {}
+        hass.services.async_register = lambda dom, name, fn, **_kw: registered.__setitem__((dom, name), fn)
+        init_mod._async_register_services(hass)
+        cal_handler = registered[(init_mod.DOMAIN, init_mod.SERVICE_CALIBRATE_MODEL)]
+
+        res_golden = await cal_handler(
+            type("_Call", (), {"data": {"data_source": "golden", "fit_couplings": False, "fit_pass_through": False}})()
+        )
+        assert res_golden["diagnostics"]["golden_episodes_used"] == 2
+        assert res_golden["diagnostics"]["golden_episodes_hours"] == 48.0
+
+        res_rec = await cal_handler(
+            type("_Call", (), {"data": {"data_source": "recorder", "fit_couplings": False, "fit_pass_through": False}})()
+        )
+        assert res_rec["diagnostics"]["golden_episodes_used"] == 0
+
+        res_auto = await cal_handler(
+            type("_Call", (), {"data": {"data_source": "auto", "fit_couplings": False, "fit_pass_through": False}})()
+        )
+        assert res_auto["diagnostics"]["golden_episodes_used"] == 2
+
+    asyncio.run(_run())
+
+
+def test_drift_tracker_increments_and_resets() -> None:
+    async def _run() -> None:
+        HomeAssistant, ConfigEntry = _install_ha_mocks({})
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        ep_mod = importlib.import_module("custom_components.hydronic_mpc.engine.episodes")
+        extract_candidate_episodes = ep_mod.extract_candidate_episodes
+
+        hass = HomeAssistant({})
+        hass.data = {}
+
+        def _update_entry(ent, *, options=None):
+            if options is not None:
+                ent.options = options
+
+        hass.config_entries = type(
+            "_CE", (), {"async_update_entry": staticmethod(_update_entry)}
+        )()
+        entry = ConfigEntry(
+            "entry_drift_1",
+            data={
+                "hub_name": "Test Hub",
+                "outdoor_temp_entity": "sensor.t_out",
+                "hp_heat_output_entity": "sensor.hp_heat",
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.living_t",
+                        "valve_entities": ["switch.living_v"],
+                        "hydraulic_weight": 3.0,
+                    }
+                ],
+            },
+            options={},
+        )
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+
+        ds1 = _make_clean_ha_dataset(coord.system_config, hours=48, start_ts=1_700_000_000.0)
+        cands = extract_candidate_episodes(ds1, coord.system_config, stride_hours=24, pre_quiet_hours=0)
+        coord.episode_library.admit(cands, cands[0].topology_hash)
+        assert coord.episode_library_summary()["ready_for_calibration"] is True
+
+        coord.observer.horizon_mae_c["4h"] = 0.65
+        base_ts = 1_700_500_000.0
+        for day in range(3):
+            coord._update_drift_tracker(base_ts + day * 86400.0, cooling_active=False)
+
+        d_sum = coord.drift_summary()
+        assert d_sum["status"] == "drift_detected"
+        assert d_sum["drift_days"] == 3
+        assert d_sum["recalibration_recommended"] is True
+
+        # Recover MAE -> resets drift_days
+        coord.observer.horizon_mae_c["4h"] = 0.20
+        coord._update_drift_tracker(base_ts + 3 * 86400.0, cooling_active=False)
+        d_ok = coord.drift_summary()
+        assert d_ok["status"] == "ok"
+        assert d_ok["drift_days"] == 0
+        assert d_ok["recalibration_recommended"] is False
+
+    asyncio.run(_run())
+
+
+def test_ambient_coupling_schema_and_coordinator_fallback():
+    HomeAssistant, ConfigEntry = _install_ha_mocks(
+        {
+            "sensor.out": "2.0",
+            "sensor.mvhr_extract": "20.7",
+            "sensor.gym_temp": "18.5",
+        }
+    )
+    schemas_mod = importlib.import_module("custom_components.hydronic_mpc.config_schemas")
+    const_mod = importlib.import_module("custom_components.hydronic_mpc.const")
+    coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+    hub_form_schema = schemas_mod.hub_form_schema
+    zone_form_schema = schemas_mod.zone_form_schema
+    zone_payload_from_input = schemas_mod.zone_payload_from_input
+    CONF_AMBIENT_TEMP_C = const_mod.CONF_AMBIENT_TEMP_C
+    CONF_AMBIENT_TEMP_ENTITY = const_mod.CONF_AMBIENT_TEMP_ENTITY
+
+    # Hub schema includes ambient_temp_entity and ambient_temp_c
+    h_schema = hub_form_schema(
+        {
+            "hub_name": "Test Hub",
+            "compressor_entity": "binary_sensor.comp",
+            "hp_status_entity": "sensor.status",
+            "outdoor_temp_entity": "sensor.out",
+            CONF_AMBIENT_TEMP_ENTITY: "sensor.mvhr_extract",
+            CONF_AMBIENT_TEMP_C: 20.5,
+            "weather_entity": "weather.home",
+        },
+        include_initial_sizing=False,
+    )
+    h_keys = {getattr(k, "schema", k) for k in h_schema}
+    assert CONF_AMBIENT_TEMP_ENTITY in h_keys
+    assert CONF_AMBIENT_TEMP_C in h_keys
+
+    # Zone schema & payload round-trip ambient_coupling_wk
+    z_schema = zone_form_schema({"name": "Gym", "ambient_coupling_wk": 42.0})
+    assert "ambient_coupling_wk" in {
+        getattr(k, "schema", k) for k in z_schema["thermal_hydraulic"]["schema"]
+    }
+    z_payload = zone_payload_from_input(
+        "gym",
+        {
+            "name": "Gym",
+            "temp_entity": "sensor.gym_temp",
+            "valve_entities": ["switch.gym_valve"],
+            "floor_area_m2": 18,
+            "floor_type": "hardwood",
+            "thermal_hydraulic": {
+                "hydraulic_weight": 2.1,
+                "normally_closed": True,
+                "covered_floor_pct": 0.0,
+                "envelope_exposure": "exposed",
+                "slab_type": "standard_screed",
+                "envelope_mass": "lightweight_attic",
+                "ambient_coupling_wk": 42.0,
+            },
+            "schedule_cooling_pv": {},
+        },
+    )
+    assert z_payload["ambient_coupling_wk"] == 42.0
+
+    # Coordinator _read_ambient_temp reads sensor, falls back to last valid, then ambient_temp_c
+    async def _run() -> None:
+        hass = HomeAssistant(
+            {
+                "sensor.out": ("2.0", {}),
+                "sensor.mvhr_extract": ("20.7", {}),
+                "sensor.gym_temp": ("18.5", {}),
+            }
+        )
+        hass.data = {}
+        entry = ConfigEntry(
+            "entry_ambient_1",
+            data={
+                "hub_name": "Test Hub",
+                "outdoor_temp_entity": "sensor.out",
+                CONF_AMBIENT_TEMP_ENTITY: "sensor.mvhr_extract",
+                CONF_AMBIENT_TEMP_C: 21.0,
+                "zones": [z_payload],
+            },
+            options={},
+        )
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        assert coord._read_ambient_temp() == 20.7
+        hass.states._m["sensor.mvhr_extract"] = ("unavailable", {})
+        assert coord._read_ambient_temp() == 20.7
+        coord._last_valid_ambient_temp = None
+        assert coord._read_ambient_temp() == 21.0
+
+    asyncio.run(_run())
+
+
+def test_calibration_apply_revert_and_summary_ambient_coupling():
+    async def _run() -> None:
+        HomeAssistant, ConfigEntry = _install_ha_mocks({})
+        cal_mod = importlib.import_module("custom_components.hydronic_mpc.calibration")
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        cal_eng = importlib.import_module("custom_components.hydronic_mpc.engine.calibration")
+        models_mod = importlib.import_module("custom_components.hydronic_mpc.engine.models")
+
+        ZoneConfig = models_mod.ZoneConfig
+        CalibrationResult = cal_eng.CalibrationResult
+
+        zone_prior = {
+            "id": "gym",
+            "name": "Gym",
+            "temp_entity": "sensor.gym_t",
+            "valve_entities": ["switch.gym_v"],
+            "hydraulic_weight": 2.1,
+            "u_out_wk": 12.0,
+            "ambient_coupling_wk": 35.0,
+            "base_gain_w": 0.0,
+        }
+        hass = HomeAssistant({})
+        hass.data = {}
+
+        def _update_entry(ent, *, options=None):
+            if options is not None:
+                ent.options = options
+
+        hass.config_entries = type(
+            "_CE", (), {"async_update_entry": staticmethod(_update_entry)}
+        )()
+        entry = ConfigEntry(
+            "entry_cal_amb_1",
+            data={"hub_name": "Test Hub", "outdoor_temp_entity": "sensor.out", "zones": [zone_prior]},
+            options={},
+        )
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+
+        fz = ZoneConfig.from_dict({**zone_prior, "ambient_coupling_wk": 68.5, "u_out_wk": 10.2})
+        diag = cal_eng.CalibrationDiagnostics(
+            total_hours=24.0,
+            usable_hours=24.0,
+            heating_hours=8.0,
+            cooling_excluded_hours=0.0,
+            t_out_min_c=0.0,
+            t_out_max_c=5.0,
+            t_out_span_c=5.0,
+        )
+        res = CalibrationResult(
+            success=True,
+            improved=True,
+            diagnostics=diag,
+            fitted_zones=[fz],
+            fitted_uncontrolled_zones=[],
+            fitted_couplings=[],
+            fitted_solar_mults={},
+            param_diffs={
+                "zones": [
+                    {
+                        "id": "gym",
+                        "name": "Gym",
+                        "hydraulic_weight": [2.1, 2.1],
+                        "u_out_wk": [12.0, 10.2],
+                        "ambient_coupling_wk": [35.0, 68.5],
+                        "base_gain_w": [0.0, 0.0],
+                    }
+                ],
+                "uncontrolled_zones": [],
+                "couplings": [],
+            },
+        )
+        # Summary markdown includes G_amb when non-zero
+        md = cal_mod.format_calibration_summary_markdown(res)
+        assert "House-Core Coupling" in md
+        assert "35.0 → 68.5" in md
+
+        # Apply updates ambient_coupling_wk in merged options
+        merged_opts = cal_mod.build_calibrated_options(entry.data, entry.options, res)
+        assert merged_opts["zones"][0]["ambient_coupling_wk"] == 68.5
+
+        # Revert restores ambient_coupling_wk from backup
+        coord.calibration_backup = {
+            "zones": [dict(zone_prior)],
+            "uncontrolled_zones": [],
+            "couplings": [],
+            "tuning": {},
+        }
+        entry.options = merged_opts
+        await cal_mod.async_revert_calibration(hass, entry, coord)
+        assert entry.options["zones"][0]["ambient_coupling_wk"] == 35.0
+
+    asyncio.run(_run())
+
 
 
 

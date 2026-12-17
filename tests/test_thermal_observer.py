@@ -1368,4 +1368,225 @@ def test_observer_last_zone_ufh_ts_persistence_and_legacy_fallback():
     assert restored_legacy._last_zone_ufh_ts["bedroom"] == 1700000500.0
 
 
+def test_observer_heat_spike_cooldown_freezes_u_out_scale_for_18h():
+    from datetime import datetime, timedelta, timezone
+
+    cfg = _two_zone_cfg()
+    obs = CoupledThermalObserver(cfg, {"living": 21.0, "bedroom": 20.0})
+    obs.t_slab = [21.0, 20.0]
+    obs.d_bias = [300.0, 0.0]
+    t0 = datetime(2026, 12, 15, 22, 0, tzinfo=timezone.utc)
+    obs._last_zone_ufh_ts = {
+        "living": t0.timestamp() - 3600.0,
+        "bedroom": t0.timestamp() - 3600.0,
+    }
+
+    def _tel(ts: datetime) -> TelemetrySnapshot:
+        return TelemetrySnapshot(
+            timestamp_utc=ts,
+            zone_temps={"living": 21.0, "bedroom": 20.0},
+            zone_humidities={},
+            valve_open={"living": False, "bedroom": False},
+            compressor_on=False,
+            hp_status="idle",
+            hp_heat_output_w=0.0,
+            flow_in_temp=22.0,
+            flow_out_temp=22.0,
+            outdoor_temp=2.0,
+        )
+
+    # Step 1h after UFH: d_bias >= 250W at low solar triggers 18h cooldown
+    obs.predict_and_update(
+        300.0, _tel(t0), {"living": 0.0, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0}
+    )
+    assert obs.u_out_adapt_status["living"] == "heat_spike_cooldown"
+    assert obs.u_out_scale["living"] == 1.0
+
+    # 10 hours later, even if d_bias is still +120W, u_out_scale stays frozen
+    obs.d_bias[0] = 120.0
+    obs.predict_and_update(
+        300.0,
+        _tel(t0 + timedelta(hours=10)),
+        {"living": 0.0, "bedroom": 0.0},
+        {"living": 0.0, "bedroom": 0.0},
+    )
+    assert obs.u_out_adapt_status["living"] == "heat_spike_cooldown"
+    assert obs.u_out_scale["living"] == 1.0
+
+    # After 18h+10s cooldown expires, adaptation resumes
+    obs.predict_and_update(
+        300.0,
+        _tel(t0 + timedelta(hours=18, seconds=10)),
+        {"living": 0.0, "bedroom": 0.0},
+        {"living": 0.0, "bedroom": 0.0},
+    )
+    assert obs.u_out_adapt_status["living"] == "adapting"
+    assert obs.u_out_scale["living"] < 1.0
+
+
+def test_observer_last_heat_spike_ts_persistence():
+    cfg = _two_zone_cfg()
+    obs = CoupledThermalObserver(cfg, {"living": 21.0, "bedroom": 20.0})
+    obs._last_heat_spike_ts["living"] = 1700001234.0
+    saved = obs.to_dict()
+    assert saved["last_heat_spike_ts"]["living"] == 1700001234.0
+    restored = CoupledThermalObserver.from_dict(cfg, saved)
+    assert restored._last_heat_spike_ts["living"] == 1700001234.0
+    assert restored._last_heat_spike_ts["bedroom"] < -1e8
+
+
+def test_observer_active_ufh_and_steady_overestimated_u_out_do_not_deadlock():
+    from datetime import datetime, timedelta, timezone
+
+    cfg = _two_zone_cfg()
+    obs = CoupledThermalObserver(cfg, {"living": 21.0, "bedroom": 20.0})
+    obs.t_slab = [21.0, 20.0]
+    obs.d_bias = [300.0, 0.0]
+    t0 = datetime(2026, 12, 15, 22, 0, tzinfo=timezone.utc)
+
+    # 1. Active UFH with d_bias = 300W must NOT trigger heat_spike_cooldown
+    tel_active = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.0, "bedroom": 20.0},
+        zone_humidities={},
+        valve_open={"living": True, "bedroom": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=5000.0,
+        flow_in_temp=33.0,
+        flow_out_temp=29.0,
+        outdoor_temp=2.0,
+    )
+    obs.predict_and_update(
+        300.0, tel_active, {"living": 0.0, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0}
+    )
+    assert obs._last_heat_spike_ts["living"] < -1e8
+
+    # 2. Steady overestimated u_out_wk (d_bias = 300W, d_bias_base = 280W) must NOT trigger
+    # heat_spike_cooldown and must adapt u_out_scale downward
+    obs.d_bias = [300.0, 0.0]
+    obs.d_bias_base["living"] = 280.0
+    obs._last_zone_ufh_ts["living"] = t0.timestamp()
+    tel_idle = TelemetrySnapshot(
+        timestamp_utc=t0 + timedelta(hours=1),
+        zone_temps={"living": 21.0, "bedroom": 20.0},
+        zone_humidities={},
+        valve_open={"living": False, "bedroom": False},
+        compressor_on=False,
+        hp_status="idle",
+        hp_heat_output_w=0.0,
+        flow_in_temp=22.0,
+        flow_out_temp=22.0,
+        outdoor_temp=2.0,
+    )
+    obs.predict_and_update(
+        300.0, tel_idle, {"living": 0.0, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0}
+    )
+    tel_idle2 = TelemetrySnapshot(
+        timestamp_utc=t0 + timedelta(hours=1, minutes=5),
+        zone_temps={"living": 21.0, "bedroom": 20.0},
+        zone_humidities={},
+        valve_open={"living": False, "bedroom": False},
+        compressor_on=False,
+        hp_status="idle",
+        hp_heat_output_w=0.0,
+        flow_in_temp=22.0,
+        flow_out_temp=22.0,
+        outdoor_temp=2.0,
+    )
+    obs.predict_and_update(
+        300.0, tel_idle2, {"living": 0.0, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0}
+    )
+    assert obs.u_out_adapt_status["living"] == "adapting"
+    assert obs.u_out_scale["living"] < 1.0
+
+
+def test_observer_heat_spike_cooldown_also_gates_solar_mult():
+    from datetime import datetime, timezone
+
+    cfg = _two_zone_cfg()
+    obs = CoupledThermalObserver(cfg, {"living": 21.0, "bedroom": 20.0})
+    obs.t_slab = [21.0, 20.0]
+    obs.d_bias = [350.0, 0.0]
+    t0 = datetime(2026, 6, 15, 12, 0, tzinfo=timezone.utc)
+    obs._last_zone_ufh_ts = {
+        "living": t0.timestamp() - 3600.0,
+        "bedroom": t0.timestamp() - 3600.0,
+    }
+    # Explicit high-watt internal gain triggers heat_spike_cooldown on solar_mult too
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.0, "bedroom": 20.0},
+        zone_humidities={},
+        valve_open={"living": False, "bedroom": False},
+        compressor_on=False,
+        hp_status="idle",
+        hp_heat_output_w=0.0,
+        flow_in_temp=22.0,
+        flow_out_temp=22.0,
+        outdoor_temp=12.0,
+        cloud_coverage_pct=10.0,
+    )
+    obs.predict_and_update(
+        300.0, tel, {"living": 400.0, "bedroom": 0.0}, {"living": 1200.0, "bedroom": 0.0}
+    )
+    assert obs.solar_adapt_status["living"] == "heat_spike_cooldown"
+    assert obs.solar_mult["living"] == 1.0
+
+
+def test_ambient_coupling_equilibrium_and_jacobian():
+    from engine.thermal import step_thermal_model
+
+    z_gym = ZoneConfig(
+        id="gym",
+        name="Gym",
+        temp_entity="sensor.gym_t",
+        valve_entities=["switch.gym_v"],
+        c_slab_mj_k=6.0,
+        c_air_mj_k=1.0,
+        g_sa_wk=150.0,
+        u_out_wk=10.0,
+        ambient_coupling_wk=70.0,
+        base_gain_w=0.0,
+    )
+    z_zero = ZoneConfig(
+        id="living",
+        name="Living",
+        temp_entity="sensor.living_t",
+        valve_entities=["switch.living_v"],
+        c_slab_mj_k=6.0,
+        c_air_mj_k=1.0,
+        g_sa_wk=150.0,
+        u_out_wk=10.0,
+        ambient_coupling_wk=0.0,
+        base_gain_w=0.0,
+    )
+    cfg = SystemConfig(
+        latitude=52.23,
+        longitude=21.01,
+        zones=[z_gym, z_zero],
+        ambient_temp_c=21.0,
+    )
+    ta = [18.0, 18.0]
+    ts = [18.0, 18.0]
+    db = [0.0, 0.0]
+    # Unheated steady state against t_out=0.0, t_amb=21.0
+    for _ in range(1500):
+        ta, ts, db = step_thermal_model(
+            cfg, ta, ts, db, 300.0, [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], 0.0, t_amb=21.0
+        )
+    # Gym floats to (10*0 + 70*21)/(10 + 70) = 18.375 C; Living (g_amb=0) cools steadily toward t_out
+    assert abs(ta[0] - 18.375) < 0.02
+    assert ta[1] < 12.0
+
+    # EKF Jacobian F[0][0] includes ambient_coupling_wk
+    obs = CoupledThermalObserver(cfg)
+    F = obs._build_jacobian(300.0)
+    ca = z_gym.c_air_mj_k * 1e6
+    expected_f00 = 1.0 - 300.0 * (z_gym.g_sa_wk + z_gym.u_out_wk + z_gym.ambient_coupling_wk) / ca
+    assert abs(F[0][0] - expected_f00) < 1e-9
+
+
+
+
 

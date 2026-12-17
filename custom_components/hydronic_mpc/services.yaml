@@ -19,6 +19,18 @@ calibrate_model:
           max: 30
           step: 1
           unit_of_measurement: days
+    data_source:
+      name: Data Source
+      description: >-
+        auto merges stored Golden Episodes with recent Recorder history (uses Recorder only when start_time/end_time is set);
+        recorder uses HA Recorder only; golden uses stored Golden Episodes only.
+      default: auto
+      selector:
+        select:
+          options:
+            - auto
+            - recorder
+            - golden
     zones:
       name: Target Zones (Optional)
       description: Optional zone ID (or comma-separated / list of zone IDs) to fit. Other zones stay frozen while couplings touching selected zones still fit. Omit to calibrate all zones.
@@ -204,7 +216,7 @@ start_zone_probe:
 
 stop_zone_probe:
   name: Stop Zone Probe
-  description: Stop an active system-identification probe for one zone (or all zones if omitted).
+  description: Stop an active system-identification probe for one zone (or all zones including guided probe if omitted).
   fields:
     entry_id:
       name: Config Entry ID
@@ -213,6 +225,93 @@ stop_zone_probe:
         text:
     zone_id:
       name: Zone ID
-      description: Optional zone ID to stop. Omit to stop all active zone probes.
+      description: Optional zone ID to stop. Omit to stop all active zone probes and any active guided probe.
       selector:
         text:
+
+start_guided_probe:
+  name: Start Multi-Zone Guided Probe (SysID)
+  description: >-
+    Rotate linearly independent valve subsets across multiple zones within comfort bounds
+    to break hydraulic collinearity for calibration. Auto-expires after duration_hours.
+  fields:
+    entry_id:
+      name: Config Entry ID
+      description: Optional hub config entry ID (required only when multiple hubs exist).
+      selector:
+        text:
+    zone_ids:
+      name: Zone IDs (Optional)
+      description: Optional list of heat-mode zone IDs to probe (defaults to all heat-mode zones).
+      selector:
+        object:
+    duration_hours:
+      name: Total Duration (Hours)
+      description: Automatic expiry duration in hours (default 168h / 7 days).
+      default: 168
+      selector:
+        number:
+          min: 12
+          max: 336
+          step: 6
+          unit_of_measurement: h
+    slot_hours:
+      name: Slot Duration (Hours)
+      description: Active heating duration per subset before rotating to the next subset.
+      default: 2.0
+      selector:
+        number:
+          min: 0.5
+          max: 6
+          step: 0.5
+          unit_of_measurement: h
+    comfort_band_c:
+      name: Comfort Band (±°C)
+      description: Maximum allowed deviation around each zone's target temperature before pausing probe override.
+      default: 0.5
+      selector:
+        number:
+          min: 0.2
+          max: 1.5
+          step: 0.1
+          unit_of_measurement: °C
+    piggyback_only:
+      name: Piggyback Only (No Extra Heat Pump Starts)
+      description: Rotate subsets only while the heat source is already heating.
+      default: true
+      selector:
+        boolean:
+    overnight_only:
+      name: Overnight Only (22:00–07:00)
+      description: Restrict subset rotation to overnight hours.
+      default: false
+      selector:
+        boolean:
+
+harvest_golden_episodes:
+  name: Harvest Golden Episodes
+  description: >-
+    Scan Home Assistant Recorder history for clean, high-excitation 24h episodes
+    (with a 24h pre-episode quiet margin) and store them in the persistent calibration library.
+  fields:
+    entry_id:
+      name: Config Entry ID
+      description: Optional hub config entry ID (required only when multiple hubs exist).
+      selector:
+        text:
+    days:
+      name: History Window (Days)
+      description: Number of recent days of Recorder history to scan for clean 24h episodes.
+      default: 10
+      selector:
+        number:
+          min: 1
+          max: 30
+          step: 1
+          unit_of_measurement: days
+    clear:
+      name: Clear Library
+      description: If true, clears all stored Golden Episodes instead of scanning.
+      default: false
+      selector:
+        boolean:

@@ -36,6 +36,21 @@
         "carpet": "Carpet / Heavy Rugs"
       }
     },
+    "slab_type": {
+      "options": {
+        "standard_screed": "Standard UFH Screed (5–7 cm)",
+        "heavy_screed": "Heavy Concrete Screed (>8 cm)",
+        "thin_screed": "Thin / Anhydrite Screed (3–4 cm)",
+        "dry_timber": "Dry System / Spreader Plates"
+      }
+    },
+    "envelope_mass": {
+      "options": {
+        "standard": "Standard Walls & Ceiling",
+        "heavy_masonry": "Heavy Masonry / Concrete",
+        "lightweight_attic": "Lightweight / Drywall / Attic"
+      }
+    },
     "gain_type": {
       "options": {
         "power_sensor": "Live Power Sensor (W)",
@@ -93,6 +108,8 @@
           "compressor_entity": "Compressor Binary Sensor",
           "hp_status_entity": "Heat Pump Status Sensor",
           "outdoor_temp_entity": "Outdoor Temperature Sensor",
+          "ambient_temp_entity": "House Core / Ambient Temp Sensor (Optional)",
+          "ambient_temp_c": "House Core / Ambient Fallback Temp (°C)",
           "weather_entity": "Weather Forecast Entity",
           "flow_in_entity": "Supply Temperature Sensor",
           "flow_out_entity": "Return Temperature Sensor",
@@ -157,6 +174,8 @@
           "compressor_entity": "Burner / Heating Active Entity (Optional)",
           "hp_status_entity": "Boiler Status / Operating Mode Sensor (Optional)",
           "outdoor_temp_entity": "Outdoor Temperature Sensor",
+          "ambient_temp_entity": "House Core / Ambient Temp Sensor (Optional)",
+          "ambient_temp_c": "House Core / Ambient Fallback Temp (°C)",
           "weather_entity": "Weather Forecast Entity",
           "flow_in_entity": "Supply Temperature Sensor",
           "flow_out_entity": "Return Temperature Sensor",
@@ -214,6 +233,8 @@
           "hub_name": "Hub Name",
           "compressor_entity": "UFH Circulation Pump Entity (Optional)",
           "outdoor_temp_entity": "Outdoor Temperature Sensor",
+          "ambient_temp_entity": "House Core / Ambient Temp Sensor (Optional)",
+          "ambient_temp_c": "House Core / Ambient Fallback Temp (°C)",
           "weather_entity": "Weather Forecast Entity",
           "flow_in_entity": "Supply Temperature Sensor",
           "flow_out_entity": "Return Temperature Sensor",
@@ -272,12 +293,18 @@
               "pass_through_weight": "Pass-Through Pipe Weight",
               "covered_floor_pct": "Floor Covered by Rugs / Furniture (%)",
               "envelope_exposure": "Room Envelope Exposure",
+              "slab_type": "Slab Construction",
+              "envelope_mass": "Room Wall / Ceiling Mass",
+              "ambient_coupling_wk": "Unmodeled House-Core Coupling (W/K)",
               "history_start": "Calibration History Cutoff (Optional)"
             },
             "data_description": {
               "hydraulic_weight": "Relative loop flow weight (e.g., rotameter L/min or loop count). Leave empty to auto-estimate from floor area (~area/10) and refine later with Auto-Calibrate.",
               "pass_through_weight": "Weight of transit pipes crossing this zone toward other rooms (e.g., 0.5).",
               "envelope_exposure": "Initial heat-loss prior based on room exposure (the online observer adapts it automatically over time).",
+              "slab_type": "Sets the initial slab thermal mass prior (C_slab). Changing this only updates C_slab and preserves calibrated U_out.",
+              "envelope_mass": "Sets the initial fast thermal mass prior (C_air). Changing this only updates C_air and preserves calibrated U_out.",
+              "ambient_coupling_wk": "Optional conductance (W/K) to the unmodeled house core (hallways, always-on bathrooms, adjacent rooms without sensors). Leave 0 for normal heated rooms; set a non-zero prior (e.g., 15-40 W/K) for unheated or interior-dominated rooms.",
               "history_start": "Optional ISO date/time (e.g., 2026-12-14 or 2026-12-14T18:00:00). Calibration ignores temperature samples before this timestamp (useful when moving a sensor from another room)."
             }
           },
@@ -337,6 +364,8 @@
           "compressor_entity": "Compressor Binary Sensor",
           "hp_status_entity": "Heat Pump Status Sensor",
           "outdoor_temp_entity": "Outdoor Temperature Sensor",
+          "ambient_temp_entity": "House Core / Ambient Temp Sensor (Optional)",
+          "ambient_temp_c": "House Core / Ambient Fallback Temp (°C)",
           "weather_entity": "Weather Forecast Entity",
           "flow_in_entity": "Supply Temperature Sensor",
           "flow_out_entity": "Return Temperature Sensor"
@@ -385,6 +414,8 @@
           "compressor_entity": "Burner / Heating Active Entity (Optional)",
           "hp_status_entity": "Boiler Status / Operating Mode Sensor (Optional)",
           "outdoor_temp_entity": "Outdoor Temperature Sensor",
+          "ambient_temp_entity": "House Core / Ambient Temp Sensor (Optional)",
+          "ambient_temp_c": "House Core / Ambient Fallback Temp (°C)",
           "weather_entity": "Weather Forecast Entity",
           "flow_in_entity": "Supply Temperature Sensor",
           "flow_out_entity": "Return Temperature Sensor"
@@ -425,6 +456,8 @@
           "hub_name": "Hub Name",
           "compressor_entity": "UFH Circulation Pump Entity (Optional)",
           "outdoor_temp_entity": "Outdoor Temperature Sensor",
+          "ambient_temp_entity": "House Core / Ambient Temp Sensor (Optional)",
+          "ambient_temp_c": "House Core / Ambient Fallback Temp (°C)",
           "weather_entity": "Weather Forecast Entity",
           "flow_in_entity": "Supply Temperature Sensor",
           "flow_out_entity": "Return Temperature Sensor"
@@ -474,12 +507,18 @@
               "pass_through_weight": "Pass-Through Pipe Weight",
               "covered_floor_pct": "Floor Covered by Rugs / Furniture (%)",
               "envelope_exposure": "Room Envelope Exposure",
+              "slab_type": "Slab Construction",
+              "envelope_mass": "Room Wall / Ceiling Mass",
+              "ambient_coupling_wk": "Unmodeled House-Core Coupling (W/K)",
               "history_start": "Calibration History Cutoff (Optional)"
             },
             "data_description": {
               "hydraulic_weight": "Relative loop flow weight (e.g., rotameter L/min or loop count). Leave empty to auto-estimate from floor area (~area/10) and refine later with Auto-Calibrate.",
               "pass_through_weight": "Weight of transit pipes crossing this zone toward other rooms (e.g., 0.5).",
               "envelope_exposure": "Initial heat-loss prior based on room exposure (the online observer adapts it automatically over time).",
+              "slab_type": "Sets the initial slab thermal mass prior (C_slab). Changing this only updates C_slab and preserves calibrated U_out.",
+              "envelope_mass": "Sets the initial fast thermal mass prior (C_air). Changing this only updates C_air and preserves calibrated U_out.",
+              "ambient_coupling_wk": "Optional conductance (W/K) to the unmodeled house core (hallways, always-on bathrooms, adjacent rooms without sensors). Leave 0 for normal heated rooms; set a non-zero prior (e.g., 15-40 W/K) for unheated or interior-dominated rooms.",
               "history_start": "Optional ISO date/time (e.g., 2026-12-14 or 2026-12-14T18:00:00). Calibration ignores temperature samples before this timestamp (useful when moving a sensor from another room)."
             }
           },
@@ -523,12 +562,18 @@
               "pass_through_weight": "Pass-Through Pipe Weight",
               "covered_floor_pct": "Floor Covered by Rugs / Furniture (%)",
               "envelope_exposure": "Room Envelope Exposure",
+              "slab_type": "Slab Construction",
+              "envelope_mass": "Room Wall / Ceiling Mass",
+              "ambient_coupling_wk": "Unmodeled House-Core Coupling (W/K)",
               "history_start": "Calibration History Cutoff (Optional)"
             },
             "data_description": {
               "hydraulic_weight": "Relative loop flow weight (e.g., rotameter L/min or loop count).",
               "pass_through_weight": "Weight of transit pipes crossing this zone toward other rooms (e.g., 0.5).",
               "envelope_exposure": "Initial heat-loss prior based on room exposure (the online observer adapts it automatically over time).",
+              "slab_type": "Sets the initial slab thermal mass prior (C_slab). Changing this only updates C_slab and preserves calibrated U_out.",
+              "envelope_mass": "Sets the initial fast thermal mass prior (C_air). Changing this only updates C_air and preserves calibrated U_out.",
+              "ambient_coupling_wk": "Optional conductance (W/K) to the unmodeled house core (hallways, always-on bathrooms, adjacent rooms without sensors). Leave 0 for normal heated rooms; set a non-zero prior (e.g., 15-40 W/K) for unheated or interior-dominated rooms.",
               "history_start": "Optional ISO date/time (e.g., 2026-12-14 or 2026-12-14T18:00:00). Calibration ignores temperature samples before this timestamp."
             }
           },

@@ -5701,6 +5701,83 @@ def test_probe_actions_heat_piggyback_and_cool_overrides():
     assert dec4.zone_reasons["gym"] == "probe_cool"
 
 
+def test_guided_probe_all_zones_end_to_end_no_deadlock():
+    from engine.probe import create_guided_probe, step_guided_probe
+
+    zones = [
+        ZoneConfig("living", "Living", "s.t_l", ["v.l"], hydraulic_weight=2.0, target_heat_c=21.0),
+        ZoneConfig("kitchen", "Kitchen", "s.t_k", ["v.k"], hydraulic_weight=2.0, target_heat_c=21.0),
+        ZoneConfig("bedroom", "Bedroom", "s.t_b", ["v.b"], hydraulic_weight=2.0, target_heat_c=21.0),
+    ]
+    cfg = SystemConfig(
+        latitude=52.0,
+        longitude=21.0,
+        zones=zones,
+        uncontrolled_zones=[],
+        windows=[],
+        gains=[],
+        couplings=[],
+        tuning=TuningConfig(always_on_weight=0.0, min_safe_flow_weight=3.5, min_active_flow_weight=3.5),
+    )
+    opt = HydronicMPCOptimizer()
+    t0 = datetime(2026, 12, 14, 23, 0, tzinfo=timezone.utc)
+    fcast = [ForecastStep(t0 + timedelta(hours=h), 2.0, 80.0, "cloudy") for h in range(1, 9)]
+    temps = {"living": 20.8, "kitchen": 20.8, "bedroom": 20.8}
+    targets = {"living": 21.0, "kitchen": 21.0, "bedroom": 21.0}
+    obs = CoupledThermalObserver(cfg, temps)
+
+    # 1) piggyback_only=True while HP is idle -> step_guided_probe returns {}, normal MPC opens cold zones (no deadlock)
+    gp_pb = create_guided_probe(
+        ["living", "kitchen", "bedroom"],
+        {"living": 2.0, "kitchen": 2.0, "bedroom": 2.0},
+        t0.timestamp(),
+        always_on_weight=0.0,
+        min_flow_weight=3.5,
+        piggyback_only=True,
+    )
+    _, acts_idle = step_guided_probe(gp_pb, t0.timestamp() + 300.0, temps, targets, piggyback_heating_active=False)
+    assert acts_idle == {}
+    tel_idle = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps=temps,
+        zone_humidities={},
+        valve_open={"living": False, "kitchen": False, "bedroom": False},
+        compressor_on=False,
+        hp_status="idle",
+        hp_heat_output_w=0.0,
+        flow_in_temp=22.0,
+        flow_out_temp=22.0,
+        outdoor_temp=2.0,
+    )
+    dec_idle = opt.decide(cfg, obs, tel_idle, fcast, {"living": False, "kitchen": False, "bedroom": False}, {}, t0.timestamp(), season_mode="heating", probe_actions=acts_idle)
+    assert any(dec_idle.recommended_valves.values())
+    assert dec_idle.thermal_demand is True
+
+    # 2) piggyback_only=True while HP is heating -> active subset opens (weight >= 3.5), inactive closes
+    _, acts_active = step_guided_probe(gp_pb, t0.timestamp() + 600.0, temps, targets, piggyback_heating_active=True)
+    dec_active = opt.decide(cfg, obs, tel_idle, fcast, {"living": True, "kitchen": True, "bedroom": False}, {}, t0.timestamp(), season_mode="heating", probe_actions=acts_active)
+    assert dec_active.recommended_valves["living"] is True
+    assert dec_active.recommended_valves["kitchen"] is True
+    assert dec_active.recommended_valves["bedroom"] is False
+    open_w = sum(z.hydraulic_weight for z in zones if dec_active.recommended_valves[z.id])
+    assert open_w >= 3.5
+
+    # 3) piggyback_only=False -> opens active subset directly even when HP is idle
+    gp_direct = create_guided_probe(
+        ["living", "kitchen", "bedroom"],
+        {"living": 2.0, "kitchen": 2.0, "bedroom": 2.0},
+        t0.timestamp(),
+        always_on_weight=0.0,
+        min_flow_weight=3.5,
+        piggyback_only=False,
+    )
+    _, acts_direct = step_guided_probe(gp_direct, t0.timestamp() + 300.0, temps, targets, piggyback_heating_active=False)
+    dec_direct = opt.decide(cfg, obs, tel_idle, fcast, {"living": False, "kitchen": False, "bedroom": False}, {}, t0.timestamp(), season_mode="heating", probe_actions=acts_direct)
+    assert dec_direct.recommended_valves["living"] is True
+    assert dec_direct.recommended_valves["kitchen"] is True
+    assert dec_direct.recommended_valves["bedroom"] is False
+
+
 
 
 
