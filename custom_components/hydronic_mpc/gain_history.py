@@ -62,6 +62,7 @@ def _bin_power_points(
             str(attrs.get("unit_of_measurement", "")),
             convert_kw=convert_kw,
             assume_kw=assume_kw,
+            guess_kw=False,
         )
         events.append((ts, max(0.0, w) if clamp_nonneg else w))
 
@@ -210,6 +211,7 @@ def _overlay_hourly_statistics(
                 str(row.get("unit_of_measurement") or ""),
                 convert_kw=convert_kw,
                 assume_kw=assume_kw,
+                guess_kw=False,
             ),
         )
         base_idx = int(round((t_stat - start_ts) / _BIN_S))

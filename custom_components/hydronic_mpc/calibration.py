@@ -133,13 +133,14 @@ def _normalize_power_val(
     *,
     convert_kw: bool,
     assume_kw: bool,
+    guess_kw: bool = True,
 ) -> float:
     if not convert_kw:
         return num
     low = unit.strip().lower()
     if low in ("kw", "kwh"):
         return num * 1000.0
-    if not low and (assume_kw or (0.1 < num < 50.0)):
+    if not low and (assume_kw or (guess_kw and 0.1 < num < 50.0)):
         return num * 1000.0
     return num
 

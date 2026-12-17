@@ -5726,6 +5726,46 @@ def test_calibration_apply_revert_and_summary_ambient_coupling():
     asyncio.run(_run())
 
 
+def test_gain_history_power_normalization_skips_kw_guessing():
+    """gain_history must not apply the 0.1..50 kW heuristic to room gain sensors."""
+    _install_ha_mocks({})
+    gh_mod = importlib.import_module("custom_components.hydronic_mpc.gain_history")
+
+    t0 = 1700000000.0
+    grid_ts = [t0, t0 + 1800.0, t0 + 3600.0]
+
+    # Empty unit (as returned by no_attributes=True) with 40.0 W must stay 40.0 W
+    pts_w = [(t0, "40.0", {}), (t0 + 1800.0, "5.5", {})]
+    bins_w = gh_mod._bin_power_points(pts_w, grid_ts, convert_kw=True, assume_kw=False)
+    assert bins_w == [40.0, 5.5, 5.5]
+
+    # Hourly statistics rows with empty unit and 40.0 W mean must stay 40.0 W
+    bins_stat = [None, None, None]
+    gh_mod._overlay_hourly_statistics(
+        bins_stat,
+        [{"start": t0, "mean": 40.0}],
+        t0,
+        convert_kw=True,
+        assume_kw=False,
+    )
+    assert bins_stat == [40.0, 40.0, None]
+
+    # When sensor is explicitly kW (assume_kw=True), 0.25 -> 250.0 W
+    pts_kw = [(t0, "0.25", {})]
+    bins_kw = gh_mod._bin_power_points(pts_kw, grid_ts, convert_kw=True, assume_kw=True)
+    assert bins_kw == [250.0, 250.0, 250.0]
+
+    bins_stat_kw = [None, None, None]
+    gh_mod._overlay_hourly_statistics(
+        bins_stat_kw,
+        [{"start": t0, "mean": 0.25}],
+        t0,
+        convert_kw=True,
+        assume_kw=True,
+    )
+    assert bins_stat_kw == [250.0, 250.0, None]
+
+
 
 
 
