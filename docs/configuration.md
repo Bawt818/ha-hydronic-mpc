@@ -22,6 +22,8 @@ Core telemetry for the heat source, outdoor weather, and optional curve control.
 | **Active Heating Entity** | `compressor_entity` | `binary_sensor.*` (required for HPs) or `binary_sensor.*`/`switch.*` (optional for `boiler` and `district_shared` if Supply + Return sensors are configured). |
 | **Status Sensor** | `hp_status_entity` | `sensor.*` reporting mode (`heating`, `hot_water`, `cooling`, `no_request`, etc.). Required for HPs, optional for `boiler`, omitted for `district_shared`. |
 | **Outdoor Temperature Sensor** | `outdoor_temp_entity` | `sensor.*` for live outdoor temperature (°C). |
+| **House Core / Ambient Temp Sensor** *(Optional)* | `ambient_temp_entity` | Optional `sensor.*` (e.g. MVHR extract air or central hallway) used as the reference temperature $T_{\text{amb}}$ for zones with `ambient_coupling_wk > 0`. |
+| **House Core / Ambient Fallback Temp (°C)** | `ambient_temp_c` | `21.0` °C default used when `ambient_temp_entity` is unset or temporarily unavailable. |
 | **Weather Forecast Entity** | `weather_entity` | `weather.*` providing hourly forecasts for the 8-hour MPC horizon. |
 | **Supply Temperature Sensor** | `flow_in_entity` | `sensor.*` for UFH supply water temperature (°C). Required (with `flow_out_entity`) for `boiler`/`district_shared` if no active entity is set; also used for dew-point guard. |
 | **Return Temperature Sensor** | `flow_out_entity` | `sensor.*` for UFH return water temperature (°C). |
@@ -82,6 +84,7 @@ Add, edit, or remove controlled UFH zones, or open **Manage Uncontrolled Zones**
 | **Room Envelope Exposure** | `envelope_exposure` (`envelope_loss_factor`) | `normal` (`1.0`) | Preset for initial heat-loss prior: `interior` (`0.75`), `normal` (`1.0`), `exposed` (`1.3` — attic, skylight, 3+ exterior walls), or `poorly_insulated` (`1.6` — conservatory). |
 | **Slab Construction** | `slab_type` | `standard_screed` (`0.42 MJ/K/m²`) | Sets initial slab thermal mass (`c_slab_mj_k`): `standard_screed` (5–7 cm), `heavy_screed` (`0.60`), `thin_screed` (`0.25`), or `dry_timber` (`0.12`). Changing this only updates `c_slab_mj_k` and preserves calibrated `u_out_wk` / `g_sa_wk`. |
 | **Room Wall / Ceiling Mass** | `envelope_mass` | `standard` (`0.14 MJ/K/m²`) | Sets initial fast thermal mass (`c_air_mj_k`): `standard`, `heavy_masonry` (`0.22`), or `lightweight_attic` (`0.08` — drywall/attic). Changing this only updates `c_air_mj_k`. |
+| **Unmodeled House-Core Coupling (W/K)** | `ambient_coupling_wk` | `0.0` | Optional conductance $G_{\text{amb}}$ (W/K) to unmodeled heated spaces (hallways, always-on bathrooms, core rooms without sensors) at $T_{\text{amb}}$. Leave `0.0` for normal heated rooms; set a non-zero prior (e.g. `15–40` W/K) for unheated or interior-dominated rooms so calibration does not misattribute house-core heat to outdoor loss or hydraulic weight. |
 | **Calibration History Cutoff** | `history_start` | `null` | Optional ISO-8601 date/datetime (e.g., `2026-12-14` or `2026-12-14T18:00:00`). Offline calibration masks temperature samples before this timestamp for this zone only (useful when relocating a sensor from another room). |
 
 ### Schedule, Cooling & PV (Optional)

@@ -72,7 +72,7 @@ $$
 C_{\text{air}, i} \frac{dT_{\text{air}, i}}{dt} = G_{sa, i}(T_{\text{slab}, i} - T_{\text{air}, i}) - U_{\text{out}, i}^{\text{eff}}(T_{\text{air}, i} - T_{\text{out}}) + \sum_{j} G_{ij}(T_{\text{air}, j} - T_{\text{air}, i}) + 0.65 \cdot Q_{\text{sol}, i} + (Q_{\text{int}, i} - 0.25 \cdot Q_{\text{int,rad}, i}) + Q_{\text{base}, i} + d_{\text{bias}, i}
 $$
 
-where $35\%$ of window solar gain heats the slab directly (`SOLAR_SLAB_FRACTION = 0.35`) and $65\%$ heats the room air, $25\%$ of radiant internal gains (`is_radiant = true`, e.g. fireplaces/wood stoves, smoothed with a 45-minute EMA) heats the slab directly (`RADIANT_GAIN_SLAB_FRACTION = 0.25`), $G_{ij}$ is the inter-room conductance from **Manage Inter-Room Couplings**, and $U_{\text{out}, i}^{\text{eff}} = U_{\text{out}, i} \cdot s_{u, i}$ (where $s_{u, i}$ is the learned `u_out_scale`).
+where $35\%$ of window solar gain heats the slab directly (`SOLAR_SLAB_FRACTION = 0.35`) and $65\%$ heats the room air, $25\%$ of radiant internal gains (`is_radiant = true`, e.g. fireplaces/wood stoves, smoothed with a 45-minute EMA) heats the slab directly (`RADIANT_GAIN_SLAB_FRACTION = 0.25`), $G_{ij}$ is the inter-room conductance from **Manage Inter-Room Couplings**, and $U_{\text{out}, i}^{\text{eff}} = U_{\text{out}, i} \cdot s_{u, i}$ (where $s_{u, i}$ is the learned `u_out_scale`). Zones with opt-in `ambient_coupling_wk` ($G_{\text{amb}, i} > 0$) additionally include a house-core boundary term $G_{\text{amb}, i}(T_{\text{amb}} - T_{\text{air}, i})$ where $T_{\text{amb}}$ is read from `ambient_temp_entity` (or falls back to `ambient_temp_c`, default `21.0 °C`).
 
 ### Initial Thermal Priors from Floor Area & Finish
 
