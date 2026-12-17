@@ -38,6 +38,8 @@ ADAPT_HEAT_SPIKE_COOLDOWN_S = 64800.0
 ADAPT_U_OUT_TAU_NIGHT_S = 144000.0
 ADAPT_U_OUT_TAU_DAY_S = 288000.0
 ADAPT_U_OUT_DEADBAND_W = 20.0
+ADAPT_U_OUT_CONSISTENCY_TAU_S = 108000.0  # 30 h (>1 diurnal cycle)
+ADAPT_U_OUT_DAMP_MIN = 0.15
 ADAPT_SOLAR_TAU_S = 72000.0
 ADAPT_SOLAR_REF_W = 600.0
 ADAPT_SOLAR_MIN_RAW_W = 200.0
@@ -99,6 +101,8 @@ class CoupledThermalObserver:
         self._last_q_int_burst_ts: dict[str, float] = {}
         self._last_heat_spike_ts: dict[str, float] = {z.id: -1e9 for z in config.zones}
         self.d_bias_base: dict[str, float] = {z.id: 0.0 for z in config.zones}
+        self._u_out_err_ema: dict[str, float] = {z.id: 0.0 for z in config.zones}
+        self._u_out_abs_ema: dict[str, float] = {z.id: 0.0 for z in config.zones}
         self.u_out_adapt_status: dict[str, str] = {z.id: "idle" for z in config.zones}
         self.solar_adapt_status: dict[str, str] = {z.id: "idle" for z in config.zones}
         self._initialized_from_sensors: bool = bool(initial_temps)
@@ -123,6 +127,8 @@ class CoupledThermalObserver:
         old_u_scale = dict(self.u_out_scale)
         old_sol_mult = dict(self.solar_mult)
         old_db_base = dict(self.d_bias_base)
+        old_u_err_ema = dict(self._u_out_err_ema)
+        old_u_abs_ema = dict(self._u_out_abs_ema)
         old_u_status = dict(self.u_out_adapt_status)
         old_sol_status = dict(self.solar_adapt_status)
         old_heat_spike_ts = dict(self._last_heat_spike_ts)
@@ -135,6 +141,8 @@ class CoupledThermalObserver:
         self.u_out_scale = {}
         self.solar_mult = {}
         self.d_bias_base = {}
+        self._u_out_err_ema = {}
+        self._u_out_abs_ema = {}
         self.u_out_adapt_status = {}
         self.solar_adapt_status = {}
         current_ids = {z.id for z in config.zones}
@@ -153,6 +161,8 @@ class CoupledThermalObserver:
             self.u_out_scale[z.id] = old_u_scale.get(z.id, 1.0)
             self.solar_mult[z.id] = old_sol_mult.get(z.id, 1.0)
             self.d_bias_base[z.id] = old_db_base.get(z.id, 0.0)
+            self._u_out_err_ema[z.id] = old_u_err_ema.get(z.id, 0.0)
+            self._u_out_abs_ema[z.id] = old_u_abs_ema.get(z.id, 0.0)
             self.u_out_adapt_status[z.id] = old_u_status.get(z.id, "idle")
             self.solar_adapt_status[z.id] = old_sol_status.get(z.id, "idle")
             self._last_heat_spike_ts[z.id] = old_heat_spike_ts.get(z.id, -1e9)
@@ -531,12 +541,24 @@ class CoupledThermalObserver:
                     cur = self.u_out_scale.get(z.id, 1.0)
                     u_eff = max(1.0, z.u_out_wk)
                     scale_err = -eff_db_u / (u_eff * delta_t)
+                    alpha_c = 1.0 - math.exp(-step_s / ADAPT_U_OUT_CONSISTENCY_TAU_S)
+                    prev_err = self._u_out_err_ema.get(z.id, 0.0)
+                    prev_abs = self._u_out_abs_ema.get(z.id, 0.0)
+                    ema_err = prev_err + alpha_c * (scale_err - prev_err)
+                    ema_abs = prev_abs + alpha_c * (abs(scale_err) - prev_abs)
+                    self._u_out_err_ema[z.id] = ema_err
+                    self._u_out_abs_ema[z.id] = ema_abs
+                    consistency = (abs(ema_err) / ema_abs) if ema_abs > 1e-9 else 1.0
+                    consistency = max(0.0, min(1.0, consistency))
+                    damp = ADAPT_U_OUT_DAMP_MIN + (1.0 - ADAPT_U_OUT_DAMP_MIN) * (
+                        consistency * consistency
+                    )
                     tau_u = (
                         ADAPT_U_OUT_TAU_NIGHT_S
                         if q_sol_list[i] < 1.0
                         else ADAPT_U_OUT_TAU_DAY_S
                     )
-                    step_frac = step_s / tau_u
+                    step_frac = (step_s / tau_u) * damp
                     new_scale = max(
                         U_OUT_SCALE_MIN, min(U_OUT_SCALE_MAX, cur + step_frac * scale_err)
                     )
@@ -786,6 +808,8 @@ class CoupledThermalObserver:
             if reset_u_out:
                 self.u_out_scale[zid] = 1.0
                 self.u_out_adapt_status[zid] = "reset"
+                self._u_out_err_ema[zid] = 0.0
+                self._u_out_abs_ema[zid] = 0.0
             if reset_solar:
                 self.solar_mult[zid] = 1.0
                 self.solar_adapt_status[zid] = "reset"
@@ -917,6 +941,8 @@ class CoupledThermalObserver:
             "u_out_scale": dict(self.u_out_scale),
             "solar_mult": dict(self.solar_mult),
             "d_bias_base": dict(self.d_bias_base),
+            "u_out_err_ema": dict(self._u_out_err_ema),
+            "u_out_abs_ema": dict(self._u_out_abs_ema),
             "last_comp_on_ts": (
                 self._last_comp_on_ts if self._last_comp_on_ts > -1e8 else None
             ),
@@ -970,6 +996,14 @@ class CoupledThermalObserver:
             )
         for zid, val in data.get("d_bias_base", {}).items():
             obs.d_bias_base[str(zid)] = max(-1500.0, min(1500.0, float(val)))
+        for zid, val in data.get("u_out_err_ema", {}).items():
+            v_err = float(val)
+            if math.isfinite(v_err):
+                obs._u_out_err_ema[str(zid)] = v_err
+        for zid, val in data.get("u_out_abs_ema", {}).items():
+            v_abs = float(val)
+            if math.isfinite(v_abs):
+                obs._u_out_abs_ema[str(zid)] = max(0.0, v_abs)
         raw_comp_ts = data.get("last_comp_on_ts")
         if raw_comp_ts is not None:
             comp_ts = float(raw_comp_ts)

@@ -1587,6 +1587,57 @@ def test_ambient_coupling_equilibrium_and_jacobian():
     assert abs(F[0][0] - expected_f00) < 1e-9
 
 
+def test_u_out_scale_directional_consistency_damping_and_persistence():
+    cfg = _two_zone_cfg()
+    t0 = datetime(2026, 12, 17, 2, 0, tzinfo=timezone.utc)
+
+    def _run_step(obs: CoupledThermalObserver, step_idx: int, db_val: float) -> float:
+        obs.d_bias[0] = db_val
+        ts = t0 + timedelta(minutes=5 * step_idx)
+        tel = TelemetrySnapshot(
+            timestamp_utc=ts,
+            zone_temps={"living": obs.t_air[0], "bedroom": obs.t_air[1]},
+            zone_humidities={},
+            valve_open={"living": False, "bedroom": False},
+            compressor_on=False,
+            hp_status="idle",
+            hp_heat_output_w=0.0,
+            flow_in_temp=22.0,
+            flow_out_temp=22.0,
+            outdoor_temp=0.0,
+        )
+        before = obs.u_out_scale["living"]
+        obs.predict_and_update(300.0, tel, {"living": 0.0, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0})
+        return obs.u_out_scale["living"] - before
+
+    # 1. Monotonic same-sign d_bias -> consistency stays near 1.0 (full speed)
+    obs_mono = CoupledThermalObserver(cfg, {"living": 21.0, "bedroom": 20.0})
+    obs_mono.P[4][4] = 1.0  # Freeze d_bias innovation noise so our injected d_bias dominates
+    for k in range(24):
+        _run_step(obs_mono, k, -120.0)
+    mono_step = abs(_run_step(obs_mono, 24, -120.0))
+    assert abs(obs_mono._u_out_err_ema["living"]) / obs_mono._u_out_abs_ema["living"] > 0.95
+
+    # 2. Alternating opposite-sign d_bias -> consistency drops and damps step (< 40% of monotonic)
+    obs_osc = CoupledThermalObserver(cfg, {"living": 21.0, "bedroom": 20.0})
+    obs_osc.P[4][4] = 1.0
+    for k in range(24):
+        _run_step(obs_osc, k, -120.0 if (k % 2 == 0) else 120.0)
+    osc_step = abs(_run_step(obs_osc, 24, -120.0))
+    assert abs(obs_osc._u_out_err_ema["living"]) / obs_osc._u_out_abs_ema["living"] < 0.25
+    assert osc_step < 0.40 * mono_step
+
+    # 3. Persistence round-trip & reset
+    saved = obs_osc.to_dict()
+    assert "u_out_err_ema" in saved and "u_out_abs_ema" in saved
+    restored = CoupledThermalObserver.from_dict(cfg, saved)
+    assert abs(restored._u_out_err_ema["living"] - obs_osc._u_out_err_ema["living"]) < 1e-9
+    assert abs(restored._u_out_abs_ema["living"] - obs_osc._u_out_abs_ema["living"]) < 1e-9
+
+    restored.reset_online_adaptation(reset_u_out=True, reset_solar=False, zone_ids=["living"])
+    assert restored._u_out_err_ema["living"] == 0.0
+    assert restored._u_out_abs_ema["living"] == 0.0
+
 
 
 
