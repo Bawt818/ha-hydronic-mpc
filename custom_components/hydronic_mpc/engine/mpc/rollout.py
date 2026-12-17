@@ -369,6 +369,8 @@ def _score_candidate_terminal(
             u and (ctx.cur_ops[j] < bounds.low_h[0][j] or ctx.cur_vec[j])
             for j, u in enumerate(cand)
         ):
+            co_peak_headroom = 0.10 if not ctx.is_modulating else 0.0
+            co_bonus_extra = 0.06 if not ctx.is_modulating else 0.025
             ev_ready_count = sum(
                 1
                 for i, (z, u) in enumerate(zip(config.zones, cand))
@@ -377,7 +379,13 @@ def _score_candidate_terminal(
                 and (not bounds.is_mode_eco_h[0][i])
                 and (not bounds.is_down_1h_h[0][i])
                 and ctx.cur_ops[i] < bounds.comfort_h[0][i]
-                and max(ctx.cur_ops[i], peaks[i]) <= bounds.high_h[0][i]
+                and max(ctx.cur_ops[i], peaks[i])
+                <= bounds.high_h[0][i]
+                + (
+                    co_peak_headroom
+                    if ctx.cur_ops[i] < bounds.comfort_h[0][i] - 0.05
+                    else 0.0
+                )
             )
             eco_co_ready_count = sum(
                 1
@@ -392,7 +400,7 @@ def _score_candidate_terminal(
                     for j in range(n)
                 )
             )
-            cost -= (tuning.switch_penalty + 0.025) * (ev_ready_count + eco_co_ready_count)
+            cost -= (tuning.switch_penalty + co_bonus_extra) * (ev_ready_count + eco_co_ready_count)
 
     # Night / Eco coast-down & pre-bedtime down_1h hold:
     # proactively close setback zones comfortably above floor, and avoid freshly opening

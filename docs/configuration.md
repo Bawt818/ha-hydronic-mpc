@@ -234,7 +234,7 @@ See [Scheduling & PV Pre-Charging](scheduling-and-pv.md) for full behavioral det
 | **Expert Weights** | Mid-Cycle Valve Open Penalty | `mid_cycle_open_penalty` | `0.5` |
 
 > [!NOTE]
-> Once a heating cycle is mature (`>= 5 min`), `mid_cycle_open_penalty` remains enforced even if smaller zones close mid-cycle, preventing large cold loops from dumping chilled water near the end of a compressor run (except for emergency deficits `> 0.50 °C` below floor, hard safe-flow padding, or a one-time 10-minute warm-loop grace if the same zone closed mid-cycle).
+> Once a heating cycle is mature (`>= 10 min`), `mid_cycle_open_penalty` remains enforced even if smaller zones close mid-cycle, preventing large cold loops from dumping chilled water near the end of a compressor run (except for emergency deficits `> 0.50 °C` below floor, hard safe-flow padding, or a one-time 10-minute warm-loop grace if the same zone closed mid-cycle).
 | **Expert Weights** | Cold Wall/Window Radiant Factor | `envelope_radiant_coeff` | `1.0` |
 
 See [Tuning, Advanced Features & Troubleshooting](tuning-and-advanced.md) for what each parameter does and when to adjust it.

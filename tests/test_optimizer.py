@@ -403,8 +403,27 @@ def test_mid_cycle_open_blocked_after_startup_allowed_when_idle_or_dhw():
     last_chg = {"living": 0.0, "office": 0.0, "pola": 0.0}
     fc = [ForecastStep(t0 + timedelta(hours=h), 8.0, 50.0, "partlycloudy") for h in range(1, 9)]
 
-    # 7 minutes into an active heating cycle -> Pola (just shy of target) waits for next cycle
+    # 12 minutes into an active heating cycle -> Pola (just shy of target) waits for next cycle
     tel_mid = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.6, "office": 22.0, "pola": 21.45},
+        zone_humidities={},
+        valve_open=cur_valves,
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=10500.0,
+        flow_in_temp=28.0,
+        flow_out_temp=24.0,
+        outdoor_temp=8.0,
+        cloud_coverage_pct=50.0,
+        weather_condition="partlycloudy",
+        heating_cycle_age_s=720.0,
+    )
+    dec_mid = opt.decide(cfg, obs, tel_mid, fc, cur_valves, last_chg, now_ts, season_mode="heating")
+    assert dec_mid.recommended_valves["pola"] is False
+
+    # 7 minutes into a cycle (< 10 min maturity) -> Pola CAN still join before cycle matures
+    tel_early = TelemetrySnapshot(
         timestamp_utc=t0,
         zone_temps={"living": 21.6, "office": 22.0, "pola": 21.45},
         zone_humidities={},
@@ -419,8 +438,8 @@ def test_mid_cycle_open_blocked_after_startup_allowed_when_idle_or_dhw():
         weather_condition="partlycloudy",
         heating_cycle_age_s=420.0,
     )
-    dec_mid = opt.decide(cfg, obs, tel_mid, fc, cur_valves, last_chg, now_ts, season_mode="heating")
-    assert dec_mid.recommended_valves["pola"] is False
+    dec_early = opt.decide(cfg, obs, tel_early, fc, cur_valves, last_chg, now_ts, season_mode="heating")
+    assert dec_early.recommended_valves["pola"] is True
 
     # When compressor is idle OR running DHW (hot_water), Pola CAN stage open normally
     tel_idle = TelemetrySnapshot(
@@ -5776,6 +5795,39 @@ def test_guided_probe_all_zones_end_to_end_no_deadlock():
     assert dec_direct.recommended_valves["living"] is True
     assert dec_direct.recommended_valves["kitchen"] is True
     assert dec_direct.recommended_valves["bedroom"] is False
+
+
+def test_fixed_speed_cycle_start_co_opening_with_mild_weather_headroom():
+    """Fixed-speed HP co-opens ready comfort zones even if 1 commit step pushes peak slightly past high_h."""
+    cfg = _build_test_cfg()
+    # Set pola just below comfort (21.50 - 0.08 = 21.42) with warm slab so 1 commit step nudges peak ~0.04C > high_h (21.65),
+    # while living is calling below lower bound (21.25 < 21.45).
+    obs = CoupledThermalObserver(cfg, {"living": 21.25, "office": 22.2, "pola": 21.42})
+    obs.t_slab = [21.6, 22.3, 21.85]
+    opt = HydronicMPCOptimizer()
+    t0 = datetime(2026, 12, 17, 17, 0, tzinfo=timezone.utc)
+    cur_valves = {"living": False, "office": False, "pola": False}
+    last_chg = {"living": 0.0, "office": 0.0, "pola": 0.0}
+    fc = [ForecastStep(t0 + timedelta(hours=h), 5.0, 80.0, "cloudy") for h in range(1, 9)]
+
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.25, "office": 22.2, "pola": 21.42},
+        zone_humidities={},
+        valve_open=cur_valves,
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=22.0,
+        flow_out_temp=22.0,
+        outdoor_temp=5.0,
+        cloud_coverage_pct=80.0,
+        weather_condition="cloudy",
+    )
+    dec = opt.decide(cfg, obs, tel, fc, cur_valves, last_chg, t0.timestamp(), season_mode="heating")
+    assert dec.recommended_valves["living"] is True
+    assert dec.recommended_valves["pola"] is True
+    assert dec.recommended_valves["office"] is False
 
 
 

@@ -303,7 +303,7 @@ def build_heating_context(
     )
     cur_open_w = sum(z.hydraulic_weight for z, u in zip(config.zones, cur_vec) if u)
     mid_cycle_mature = (
-        telemetry.heating_cycle_age_s is None or telemetry.heating_cycle_age_s >= 300.0
+        telemetry.heating_cycle_age_s is None or telemetry.heating_cycle_age_s >= 600.0
     )
     use_zone_sched = zone_schedule_h is not None and len(zone_schedule_h) == n_steps
 
