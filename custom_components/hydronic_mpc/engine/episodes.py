@@ -136,6 +136,7 @@ class GoldenEpisode:
     zone_loss_mask: list[list[bool]] | None = None
     air_track_zones: list[list[bool]] | None = None
     q_int_rad: list[list[float]] | None = None
+    t_amb: list[float] | None = None
 
     def overlaps(self, start_ts: float, end_ts: float) -> bool:
         """Return True if this episode's time span overlaps [start_ts, end_ts]."""
@@ -175,6 +176,8 @@ class GoldenEpisode:
             data["air_track_zones"] = _pack_bool_matrix(self.air_track_zones)
         if has_rad and self.q_int_rad is not None:
             data["q_int_rad"] = [[int(round(v)) for v in row] for row in self.q_int_rad]
+        if self.t_amb is not None:
+            data["t_amb"] = [round(float(v), 2) for v in self.t_amb]
         return data
 
     @classmethod
@@ -188,6 +191,7 @@ class GoldenEpisode:
         zlm_raw = data.get("zone_loss_mask")
         atz_raw = data.get("air_track_zones")
         rad_raw = data.get("q_int_rad")
+        t_amb_raw = data.get("t_amb")
         return cls(
             episode_id=str(data["episode_id"]),
             start_ts=float(data["start_ts"]),
@@ -224,6 +228,7 @@ class GoldenEpisode:
                 if rad_raw is not None
                 else None
             ),
+            t_amb=([float(v) for v in t_amb_raw] if t_amb_raw is not None else None),
         )
 
 
@@ -490,6 +495,11 @@ def extract_candidate_episodes(
                     if dataset.q_int_rad is not None
                     else None
                 ),
+                t_amb=(
+                    [float(dataset.t_amb[t]) for t in range(s, e)]
+                    if dataset.t_amb is not None
+                    else None
+                ),
             )
         )
         s += stride_steps
@@ -683,6 +693,7 @@ class GoldenEpisodeLibrary:
                     if ep.q_int_rad is not None
                     else [[0.0] * n_zones for _ in range(ep.n_steps)]
                 ),
+                t_amb=(list(ep.t_amb) if ep.t_amb is not None else None),
             )
             segments.append((ep.start_ts, ep.end_ts, ep_ds))
 
@@ -707,6 +718,10 @@ class GoldenEpisodeLibrary:
         air_track_zones: list[list[bool]] = []
         q_int_rad: list[list[float]] = []
 
+        has_any_t_amb = any(seg.t_amb is not None for _, _, seg in segments)
+        t_amb_merged: list[float] | None = [] if has_any_t_amb else None
+        fallback_t_amb = float(config.ambient_temp_c)
+
         prev_end_ts: float | None = None
         for seg_start, seg_end, seg in segments:
             if prev_end_ts is not None and (seg_start - prev_end_ts) > dt_s * 1.5:
@@ -724,6 +739,8 @@ class GoldenEpisodeLibrary:
                 zone_loss_mask.append([True] * n_zones)
                 air_track_zones.append([False] * n_zones)
                 q_int_rad.append([0.0] * n_zones)
+                if t_amb_merged is not None:
+                    t_amb_merged.append(fallback_t_amb)
 
             seg_len = len(seg.timestamps)
             timestamps.extend(seg.timestamps)
@@ -748,6 +765,11 @@ class GoldenEpisodeLibrary:
                 q_int_rad.extend(seg.q_int_rad)
             else:
                 q_int_rad.extend([[0.0] * n_zones for _ in range(seg_len)])
+            if t_amb_merged is not None:
+                if seg.t_amb is not None:
+                    t_amb_merged.extend(seg.t_amb)
+                else:
+                    t_amb_merged.extend([fallback_t_amb] * seg_len)
 
             prev_end_ts = seg_end
 
@@ -777,6 +799,7 @@ class GoldenEpisodeLibrary:
             zone_loss_mask=zone_loss_mask,
             air_track_zones=air_track_zones,
             q_int_rad=q_int_rad,
+            t_amb=t_amb_merged,
         )
         ep_hours = sum(ep.n_steps * ep.dt_s / 3600.0 for ep in compat)
         return merged, len(compat), round(ep_hours, 1)

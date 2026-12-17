@@ -799,6 +799,85 @@ def test_estimate_whole_house_u_out_scales_by_controlled_share():
     assert u_est < 115.0
 
 
+def test_ambient_coupling_adjoint_and_unheated_gym_recovery():
+    true_cfg = _make_synthetic_system(aoz=6.0, with_windows=False, with_uncontrolled=False)
+    true_cfg.ambient_temp_c = 21.0
+    # Turn zone 1 into an unheated attic gym: u_out=10, ambient_coupling=70, weight=2.1, base_gain=0
+    true_cfg.zones[1].hydraulic_weight = 2.1
+    true_cfg.zones[1].u_out_wk = 10.0
+    true_cfg.zones[1].ambient_coupling_wk = 70.0
+    true_cfg.zones[1].base_gain_w = 0.0
+
+    # Simulate with t_amb oscillating mildly around 21C and zone 1 mostly unheated with brief heating pulses
+    ds = _simulate_synthetic_dataset(true_cfg, days=8, noise_std=0.01, seed=21)
+    n_t = len(ds.timestamps)
+    ds.t_amb = [20.7 + 0.3 * ((t % 24) / 24.0) for t in range(n_t)]
+
+    # Re-simulate zone temperatures cleanly with true physics + t_amb
+    from engine.thermal import step_thermal_model
+
+    ta = [20.0, 18.4]
+    ts = [20.5, 18.4]
+    db = [0.0, 0.0]
+    for t in range(n_t):
+        ds.t_out[t] = 0.0 + 2.0 * ((t % 48) / 48.0)
+        ds.valve_open[t] = [True, (200 <= t < 260) or (800 <= t < 860)]
+        ds.hp_heat_w[t] = 4500.0
+        ds.q_int[t] = [0.0, 0.0]
+        ds.ghi_eff[t] = 0.0
+        ds.t_meas[t] = [ta[0], ta[1]]
+        w0 = true_cfg.zones[0].hydraulic_weight if ds.valve_open[t][0] else 0.0
+        w1 = true_cfg.zones[1].hydraulic_weight if ds.valve_open[t][1] else 0.0
+        denom = true_cfg.tuning.always_on_weight + w0 + w1
+        q_ufh = [4500.0 * w0 / denom, 4500.0 * w1 / denom]
+        ta, ts, db = step_thermal_model(
+            true_cfg, ta, ts, db, ds.dt_s, q_ufh, [0.0, 0.0], [0.0, 0.0], ds.t_out[t], t_amb=ds.t_amb[t]
+        )
+
+    # 1. Finite-difference gradient check for g_amb slot
+    opts_fd = CalibrationOptions(
+        fit_thermal_mass=False, fit_couplings=True, huber_delta_c=0.4, window_hours=24, warmup_hours=3
+    )
+    spec, theta0 = _build_model_spec(
+        true_cfg,
+        opts_fd,
+        frozen_zones=set(),
+        zone_transitions=[10, 4],
+        unctrl_active_varies=[],
+        t_out_span_c=2.0,
+    )
+    theta = [t + 0.05 for t in theta0]
+    windows = _build_windows(ds.valid_step, 0, n_t, 24 * 12, 12 * 12)
+    _, grad = _loss_and_adjoint(spec, ds, windows, 36, opts_fd.huber_delta_c, theta)
+    g_amb_slot = spec.g_amb_idx[1]
+    assert spec.slots[g_amb_slot].active is True
+    assert spec.slots[spec.g_amb_idx[0]].active is False
+    eps = 1e-6
+    tp = theta[:]
+    tm = theta[:]
+    tp[g_amb_slot] += eps
+    tm[g_amb_slot] -= eps
+    lp, _ = _loss_and_adjoint(spec, ds, windows, 36, opts_fd.huber_delta_c, tp)
+    lm, _ = _loss_and_adjoint(spec, ds, windows, 36, opts_fd.huber_delta_c, tm)
+    fd = (lp - lm) / (2.0 * eps)
+    assert abs(grad[g_amb_slot] - fd) / max(1e-5, abs(fd), abs(grad[g_amb_slot])) < 1e-4
+
+    # 2. Recovery test: perturbed priors should NOT pin gym hydraulic_weight to 3x ceiling (6.3)
+    guess_cfg = SystemConfig.from_dict(true_cfg.to_dict())
+    guess_cfg.zones[1].ambient_coupling_wk = 35.0
+    guess_cfg.zones[1].u_out_wk = 15.0
+    res = fit_thermal_model(
+        guess_cfg,
+        ds,
+        CalibrationOptions(n_iters=60, fit_thermal_mass=False, fit_couplings=True),
+    )
+    assert res.success is True
+    cal_gym = res.fitted_zones[1]
+    assert cal_gym.hydraulic_weight < 3.5
+    assert cal_gym.ambient_coupling_wk > 35.0
+
+
+
 
 
 

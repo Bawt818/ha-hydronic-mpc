@@ -329,3 +329,49 @@ def test_fit_thermal_model_on_disjoint_golden_episodes() -> None:
     assert res.success is True
     assert res.calibrated_metrics is not None
     assert res.calibrated_metrics.rolling_4h_rmse_c < 0.25
+
+
+def test_golden_episode_t_amb_round_trip_and_mixed_merge():
+    cfg = _make_config()
+    cfg.ambient_temp_c = 20.8
+    ds_with = _simulate_dataset(
+        cfg,
+        hours=24,
+        start_ts=1_700_000_000.0,
+        t_out_fn=lambda _s: 0.0,
+        ghi_fn=lambda s: 200.0 if 108 <= (s % 288) <= 180 else 0.0,
+        valve_fn=lambda s: [((s // 12) % 2) == 0, ((s // 12) % 2) == 1],
+    )
+    ds_with.t_amb = [20.5 + 0.01 * (t % 10) for t in range(len(ds_with.timestamps))]
+    eps_with = extract_candidate_episodes(ds_with, cfg, pre_quiet_hours=0)
+    assert len(eps_with) == 1
+    assert eps_with[0].t_amb is not None
+
+    # Round-trip serialization preserves t_amb
+    restored = GoldenEpisode.from_dict(eps_with[0].to_dict())
+    assert restored.t_amb is not None
+    assert len(restored.t_amb) == len(eps_with[0].t_amb)
+
+    # Mixed merge: one episode with t_amb + one legacy episode without t_amb
+    ds_no = _simulate_dataset(
+        cfg,
+        hours=24,
+        start_ts=ds_with.timestamps[-1] + 86400.0,
+        t_out_fn=lambda _s: 2.0,
+        ghi_fn=lambda s: 200.0 if 108 <= (s % 288) <= 180 else 0.0,
+        valve_fn=lambda s: [((s // 12) % 2) == 0, ((s // 12) % 2) == 1],
+    )
+    eps_no = extract_candidate_episodes(ds_no, cfg, pre_quiet_hours=0)
+    assert len(eps_no) == 1
+    assert eps_no[0].t_amb is None
+
+    lib = GoldenEpisodeLibrary()
+    eps_no[0].bucket = "active_heating"
+    lib.admit([restored], restored.topology_hash)
+    lib.admit(eps_no, eps_no[0].topology_hash)
+    merged, n_used, _ = lib.to_calibration_dataset(cfg, has_heat_output_sensor=True)
+    assert merged is not None
+    assert n_used == 2
+    assert merged.t_amb is not None
+    assert len(merged.t_amb) == len(merged.timestamps)
+

@@ -49,6 +49,7 @@ class CalibrationDataset:
     zone_loss_mask: list[list[bool]] | None = None  # [T][N] per-zone loss mask
     air_track_zones: list[list[bool]] | None = None  # [T][N] gentle T_air tracking during active high-watt burns
     q_int_rad: list[list[float]] | None = None  # [T][N] radiant subset of explicit internal gains (W)
+    t_amb: list[float] | None = None  # [T] optional house-core / ambient reference temp (°C)
 
 
 @dataclass
@@ -205,6 +206,7 @@ class _ModelSpec:
     c_air_idx: list[int]
     g_sa_idx: list[int]
     u_out_idx: list[int]
+    g_amb_idx: list[int]
     g_edge_idx: list[int]
     sol_idx: list[int]
     b_int_idx: list[int]
@@ -510,6 +512,19 @@ def _build_model_spec(
             add_log(u0, max(1.5, 0.3 * u0), min(200.0, 3.0 * u0), 5e-4, active=active_u, orig_val=orig_u)
         )
 
+    # 4b. Opt-in unmodeled house-core / ambient coupling G_amb (W/K)
+    g_amb_idx: list[int] = []
+    for i, z in enumerate(config.zones):
+        orig_ga = max(0.0, float(z.ambient_coupling_wk))
+        if orig_ga <= 0.0:
+            g_amb_idx.append(add_linear(0.0, 0.0, 1.0, 0.0, active=False, orig_val=0.0))
+        else:
+            ga0 = max(0.5, min(200.0, orig_ga))
+            lo_ga = max(0.5, 0.25 * ga0)
+            hi_ga = min(200.0, max(60.0, 3.0 * ga0))
+            active_ga = options.fit_couplings and (i not in frozen_zones)
+            g_amb_idx.append(add_log(ga0, lo_ga, hi_ga, 1e-3, active=active_ga, orig_val=orig_ga))
+
     # 5. Configured inter-room couplings G_ij (W/K) with prior-relative bounds
     edge_pairs: list[tuple[int, int]] = []
     g_edge_idx: list[int] = []
@@ -611,6 +626,7 @@ def _build_model_spec(
         c_air_idx=c_air_idx,
         g_sa_idx=g_sa_idx,
         u_out_idx=u_out_idx,
+        g_amb_idx=g_amb_idx,
         g_edge_idx=g_edge_idx,
         sol_idx=sol_idx,
         b_int_idx=b_int_idx,
@@ -986,7 +1002,15 @@ def _estimate_whole_house_u_out(
                 denom = ao_w + open_ctrl + open_unctrl
                 if denom > 1e-6:
                     hp_ctrl_w = dataset.hp_heat_w[t] * (open_ctrl / denom)
-            q_in_t = hp_ctrl_w + sum(dataset.q_int[t]) + b_int_sum
+            q_amb_in = 0.0
+            tamb_t = dataset.t_amb[t] if dataset.t_amb is not None else config.ambient_temp_c
+            tm_row = dataset.t_meas[t]
+            for i, z in enumerate(config.zones):
+                ga = max(0.0, float(z.ambient_coupling_wk))
+                if ga > 0.0:
+                    ti = tm_row[i] if (tm_row[i] is not None and math.isfinite(tm_row[i])) else t_m
+                    q_amb_in += ga * (tamb_t - float(ti))
+            q_in_t = hp_ctrl_w + sum(dataset.q_int[t]) + b_int_sum + q_amb_in
             seg_e_in += q_in_t * dt_s
             dt_deg_s += (t_m - dataset.t_out[t]) * dt_s
         e_net_j += seg_e_in - c_total_j_k * (t_end - t_start)
@@ -1029,6 +1053,7 @@ def _loss_and_adjoint(
     c_air = [p[idx] for idx in spec.c_air_idx]
     g_sa = [p[idx] for idx in spec.g_sa_idx]
     u_out = [p[idx] for idx in spec.u_out_idx]
+    g_amb = [p[idx] for idx in spec.g_amb_idx]
     g_edge = [p[idx] for idx in spec.g_edge_idx]
     sol_p = [p[idx] for idx in spec.sol_idx]
     b_int = [p[idx] for idx in spec.b_int_idx]
@@ -1199,6 +1224,7 @@ def _loss_and_adjoint(
     adj_dt_c_air = [0.0] * n
     adj_g_sa = [0.0] * n
     adj_u_out = [0.0] * n
+    adj_g_amb = [0.0] * n
     adj_g_edge = [0.0] * ne
     adj_sol_p = [0.0] * n
     adj_b_int = [0.0] * n
@@ -1212,10 +1238,13 @@ def _loss_and_adjoint(
         w_warmup = min(warmup_steps, max(0, w_len // 3))
         ta_0 = _initial_air_from_dataset(dataset, sa, sb, n)
         tout_0 = t_out[sa]
+        tamb_0 = dataset.t_amb[sa] if dataset.t_amb is not None else spec.config.ambient_temp_c
         ts_0 = [0.0] * n
         ts0_unclamped = [False] * n
         for i in range(n):
-            raw_ts0 = ta_0[i] + (u_out[i] * (ta_0[i] - tout_0) - b_int[i]) / g_sa[i]
+            raw_ts0 = ta_0[i] + (
+                u_out[i] * (ta_0[i] - tout_0) + g_amb[i] * (ta_0[i] - tamb_0) - b_int[i]
+            ) / g_sa[i]
             lo0 = ta_0[i] - 0.5
             hi0 = ta_0[i] + 2.0
             if raw_ts0 <= lo0:
@@ -1237,6 +1266,7 @@ def _loss_and_adjoint(
         for step in range(w_len - 1):
             t_abs = sa + step
             tout_t = t_out[t_abs]
+            tamb_t = dataset.t_amb[t_abs] if dataset.t_amb is not None else spec.config.ambient_temp_c
             qs_in = q_slab_in[t_abs]
             qa_c = q_air_const[t_abs]
 
@@ -1257,7 +1287,11 @@ def _loss_and_adjoint(
                 q_sa_i = g_sa[i] * (tsi - tai)
                 ts_raw = tsi + dt_c_slab[i] * (qs_in[i] - q_sa_i)
                 ta_raw = tai + dt_c_air[i] * (
-                    q_sa_i - u_out[i] * (tai - tout_t) + q_cpl[i] + qa_c[i]
+                    q_sa_i
+                    - u_out[i] * (tai - tout_t)
+                    - g_amb[i] * (tai - tamb_t)
+                    + q_cpl[i]
+                    + qa_c[i]
                 )
                 if ts_raw <= _SLAB_MIN_C:
                     ts_next[i] = _SLAB_MIN_C
@@ -1329,6 +1363,7 @@ def _loss_and_adjoint(
         for step in range(w_len - 2, -1, -1):
             t_abs = sa + step
             tout_t = t_out[t_abs]
+            tamb_t = dataset.t_amb[t_abs] if dataset.t_amb is not None else spec.config.ambient_temp_c
             ta_s = ta_hist[step]
             ts_s = ts_hist[step]
             ta_unc = ta_unclamped_hist[step]
@@ -1363,7 +1398,13 @@ def _loss_and_adjoint(
                 tsi = ts_s[i]
                 q_sa_i = g_sa[i] * (tsi - tai)
                 rhs_s = qs_in[i] - q_sa_i
-                rhs_a = q_sa_i - u_out[i] * (tai - tout_t) + q_cpl[i] + qa_c[i]
+                rhs_a = (
+                    q_sa_i
+                    - u_out[i] * (tai - tout_t)
+                    - g_amb[i] * (tai - tamb_t)
+                    + q_cpl[i]
+                    + qa_c[i]
+                )
 
                 adj_dt_c_slab[i] += adj_ts_raw * rhs_s
                 adj_dt_c_air[i] += adj_ta_raw * rhs_a
@@ -1373,6 +1414,7 @@ def _loss_and_adjoint(
 
                 adj_q_sa = adj_rhs_a - adj_q_slab_in
                 adj_u_out[i] -= adj_rhs_a * (tai - tout_t)
+                adj_g_amb[i] -= adj_rhs_a * (tai - tamb_t)
                 adj_q_cpl[i] = adj_rhs_a
                 adj_b_int[i] += adj_rhs_a
 
@@ -1383,7 +1425,9 @@ def _loss_and_adjoint(
 
                 adj_g_sa[i] += adj_q_sa * (tsi - tai)
                 adj_ts_prev[i] = adj_ts_raw + adj_q_sa * g_sa[i]
-                adj_ta_prev[i] = adj_ta_raw - adj_q_sa * g_sa[i] - adj_rhs_a * u_out[i]
+                adj_ta_prev[i] = (
+                    adj_ta_raw - adj_q_sa * g_sa[i] - adj_rhs_a * (u_out[i] + g_amb[i])
+                )
 
             for k in range(ne):
                 ia, ib = edge_pairs[k]
@@ -1425,9 +1469,13 @@ def _loss_and_adjoint(
         for i in range(n):
             if ts0_unclamped[i]:
                 d_temp = ta_0[i] - tout_0
+                d_amb0 = ta_0[i] - tamb_0
                 adj_u_out[i] += adj_ts[i] * d_temp / g_sa[i]
+                adj_g_amb[i] += adj_ts[i] * d_amb0 / g_sa[i]
                 adj_b_int[i] -= adj_ts[i] / g_sa[i]
-                adj_g_sa[i] -= adj_ts[i] * (u_out[i] * d_temp - b_int[i]) / (g_sa[i] * g_sa[i])
+                adj_g_sa[i] -= (
+                    adj_ts[i] * (u_out[i] * d_temp + g_amb[i] * d_amb0 - b_int[i]) / (g_sa[i] * g_sa[i])
+                )
 
     # Propagate adj_q_ufh_steps back to hydraulic weights & pass-through weights
     for t in range(t_min, t_max):
@@ -1514,6 +1562,7 @@ def _loss_and_adjoint(
         adj_p[spec.c_air_idx[i]] = -adj_dt_c_air[i] * dt_c_air[i] / c_air[i]
         adj_p[spec.g_sa_idx[i]] = adj_g_sa[i]
         adj_p[spec.u_out_idx[i]] = adj_u_out[i]
+        adj_p[spec.g_amb_idx[i]] = adj_g_amb[i]
         adj_p[spec.sol_idx[i]] = adj_sol_p[i]
         adj_p[spec.b_int_idx[i]] = adj_b_int[i]
     for k, idx in enumerate(spec.g_edge_idx):
@@ -1625,6 +1674,8 @@ def _build_calibrated_components(
             z_dict["g_sa_wk"] = round(p[spec.g_sa_idx[i]], 1)
         if spec.slots[spec.u_out_idx[i]].active:
             z_dict["u_out_wk"] = round(p[spec.u_out_idx[i]], 2)
+        if spec.slots[spec.g_amb_idx[i]].active:
+            z_dict["ambient_coupling_wk"] = round(p[spec.g_amb_idx[i]], 2)
         if spec.slots[spec.b_int_idx[i]].active:
             z_dict["base_gain_w"] = round(p[spec.b_int_idx[i]], 1)
         z_dict["fallback_solar_area_m2"] = fallback_area
@@ -1692,6 +1743,7 @@ def _rollout_eval_states(
         z.u_out_wk * (u_out_scales.get(z.id, 1.0) if u_out_scales else 1.0)
         for z in config.zones
     ]
+    g_amb = [max(0.0, z.ambient_coupling_wk) for z in config.zones]
     b_int = [z.base_gain_w for z in config.zones]
     sol_mult = [
         max(0.2, min(2.0, solar_mults.get(z.id, 1.0) if solar_mults else 1.0))
@@ -1718,13 +1770,19 @@ def _rollout_eval_states(
 
     ta = init_ta[:] if init_ta is not None else _initial_air_from_dataset(dataset, start_t, end_t, n)
     tout_0 = dataset.t_out[start_t]
+    tamb_0 = dataset.t_amb[start_t] if dataset.t_amb is not None else config.ambient_temp_c
     if init_ts is not None:
         ts = init_ts[:]
     else:
         ts = [
             max(
                 ta[i] - 1.0,
-                min(ta[i] + 3.0, ta[i] + (u_out[i] * (ta[i] - tout_0) - b_int[i]) / g_sa[i]),
+                min(
+                    ta[i] + 3.0,
+                    ta[i]
+                    + (u_out[i] * (ta[i] - tout_0) + g_amb[i] * (ta[i] - tamb_0) - b_int[i])
+                    / g_sa[i],
+                ),
             )
             for i in range(n)
         ]
@@ -1769,6 +1827,7 @@ def _rollout_eval_states(
             q_cpl[ib] -= flow
 
         tout_t = dataset.t_out[t]
+        tamb_t = dataset.t_amb[t] if dataset.t_amb is not None else config.ambient_temp_c
         qsb_t = dataset.q_sol_base[t]
         ghi_t = dataset.ghi_eff[t]
         qi_t = dataset.q_int[t]
@@ -1794,6 +1853,7 @@ def _rollout_eval_states(
             ta_v = ta[i] + dt_c_air[i] * (
                 q_sa_i
                 - u_out[i] * (ta[i] - tout_t)
+                - g_amb[i] * (ta[i] - tamb_t)
                 + q_cpl[i]
                 + _AIR_SOLAR_FRACTION * q_s_i
                 + (qi_t[i] - q_rad_slab_i)
@@ -2050,6 +2110,10 @@ def _compute_param_diffs(
             "name": oz.name,
             "hydraulic_weight": [round(oz.hydraulic_weight, 2), round(nz.hydraulic_weight, 2)],
             "u_out_wk": [round(oz.u_out_wk * u_scale, 2), round(nz.u_out_wk, 2)],
+            "ambient_coupling_wk": [
+                round(oz.ambient_coupling_wk, 2),
+                round(nz.ambient_coupling_wk, 2),
+            ],
             "base_gain_w": [round(oz.base_gain_w, 1), round(nz.base_gain_w, 1)],
             "c_slab_mj_k": [round(oz.c_slab_mj_k, 2), round(nz.c_slab_mj_k, 2)],
             "c_air_mj_k": [round(oz.c_air_mj_k, 2), round(nz.c_air_mj_k, 2)],
@@ -2107,6 +2171,7 @@ def _detect_bound_hits(spec: _ModelSpec, theta: list[float]) -> list[str]:
         labels[spec.c_air_idx[i]] = f"{z.name} C_air"
         labels[spec.g_sa_idx[i]] = f"{z.name} G_sa"
         labels[spec.u_out_idx[i]] = f"{z.name} U_out"
+        labels[spec.g_amb_idx[i]] = f"{z.name} ambient_coupling"
         labels[spec.sol_idx[i]] = (
             f"{z.name} solar_mult" if spec.windowed_zones[i] else f"{z.name} solar_area"
         )
@@ -2500,6 +2565,7 @@ def fit_thermal_model(
         gains=config.gains,
         couplings=couplings_out,
         tuning=config.tuning,
+        ambient_temp_c=config.ambient_temp_c,
     )
 
     baseline_metrics = _evaluate_held_out(
