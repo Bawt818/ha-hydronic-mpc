@@ -18,6 +18,8 @@ except ImportError:  # pragma: no cover - lightweight test stubs
         pass
 
 from .const import (
+    CONF_AMBIENT_TEMP_C,
+    CONF_AMBIENT_TEMP_ENTITY,
     CONF_CLOUD_COVERAGE_ENTITY,
     CONF_COMPRESSOR_ENTITY,
     CONF_COOLING_ACTIVE_ENTITY,
@@ -35,6 +37,7 @@ from .const import (
     CONF_WEATHER_ENTITY,
     CONF_WINDOWS,
     CONF_ZONES,
+    DEFAULT_AMBIENT_TEMP_C,
 )
 from .engine.calibration import (
     CalibrationDataset,
@@ -372,6 +375,7 @@ async def async_load_calibration_dataset(
         CONF_COMPRESSOR_ENTITY,
         CONF_HP_STATUS_ENTITY,
         CONF_OUTDOOR_TEMP_ENTITY,
+        CONF_AMBIENT_TEMP_ENTITY,
         CONF_HP_HEAT_OUTPUT_ENTITY,
         CONF_COOLING_ACTIVE_ENTITY,
         CONF_WEATHER_ENTITY,
@@ -429,12 +433,18 @@ async def async_load_calibration_dataset(
 
     # Numeric sensors with optional long-term statistics fallback when grid has gaps
     outdoor_eid = hub_data.get(CONF_OUTDOOR_TEMP_ENTITY)
+    ambient_eid = hub_data.get(CONF_AMBIENT_TEMP_ENTITY)
     heat_out_eid = hub_data.get(CONF_HP_HEAT_OUTPUT_ENTITY)
 
     t_out_raw = (
         _resample_numeric_zoh(points_by_entity.get(outdoor_eid, []), grid)
         if outdoor_eid
         else [None] * n_steps
+    )
+    t_amb_raw = (
+        _resample_numeric_zoh(points_by_entity.get(ambient_eid, []), grid)
+        if ambient_eid
+        else None
     )
     heat_pts = points_by_entity.get(heat_out_eid, []) if heat_out_eid else []
     heat_is_kw = _entity_is_kw(hass, heat_out_eid, heat_pts) if heat_out_eid else False
@@ -831,6 +841,16 @@ async def async_load_calibration_dataset(
             if valid_step[t] and any(gain_excluded_zone_mask[t]):
                 gain_excluded_steps += 1
 
+    t_amb_series: list[float] | None = None
+    if t_amb_raw is not None and any(v is not None for v in t_amb_raw):
+        fallback_amb = float(config.ambient_temp_c)
+        t_amb_series = []
+        last_amb = fallback_amb
+        for v in t_amb_raw:
+            if v is not None and math.isfinite(v) and -10.0 <= v <= 50.0:
+                last_amb = float(v)
+            t_amb_series.append(last_amb)
+
     return CalibrationDataset(
         dt_s=_DT_S,
         timestamps=grid,
@@ -851,6 +871,7 @@ async def async_load_calibration_dataset(
         loss_mask=None,
         zone_loss_mask=zone_loss_mask,
         air_track_zones=air_track_zones if any_air_track else None,
+        t_amb=t_amb_series,
     )
 
 
@@ -875,6 +896,7 @@ def build_system_config_from_dict(
             "gains": raw.get(CONF_GAINS, []),
             "couplings": raw.get(CONF_COUPLINGS, []),
             "tuning": tuning,
+            "ambient_temp_c": float(hub_data.get(CONF_AMBIENT_TEMP_C, DEFAULT_AMBIENT_TEMP_C)),
         }
     )
 

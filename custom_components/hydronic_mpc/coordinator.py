@@ -39,6 +39,8 @@ from .const import (
     CONF_LEGACY_LUXTRONIK_CORRECTION_ENTITY,
     CONF_MIN_HP_POWER_W,
     CONF_OUTDOOR_TEMP_ENTITY,
+    CONF_AMBIENT_TEMP_C,
+    CONF_AMBIENT_TEMP_ENTITY,
     CONF_PRICE_ENTITY,
     CONF_PV_FORECAST_ENTITIES,
     CONF_PV_POWER_ENTITY,
@@ -50,6 +52,7 @@ from .const import (
     CONF_WINDOWS,
     CONF_ZONES,
     DEFAULT_ALWAYS_ON_WEIGHT,
+    DEFAULT_AMBIENT_TEMP_C,
     DEFAULT_HUB_NAME,
     DEFAULT_MIN_SAFE_FLOW,
     DEFAULT_NOMINAL_HP_POWER_W,
@@ -220,6 +223,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._last_hp_status: str = ""
         self._last_cooling_active: bool = False
         self._last_valid_outdoor_temp: float | None = None
+        self._last_valid_ambient_temp: float | None = None
         self._shadow_valves: dict[str, bool] | None = None
         self._shadow_last_change_ts: dict[str, float] = {}
         self._unsub_listeners: list[Callable[[], None]] = []
@@ -326,6 +330,9 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             "gains": self._merged_section(CONF_GAINS, []),
             "couplings": self._merged_section(CONF_COUPLINGS, []),
             "tuning": tuning,
+            "ambient_temp_c": float(
+                self._hub_val(CONF_AMBIENT_TEMP_C, DEFAULT_AMBIENT_TEMP_C)
+            ),
         }
         return SystemConfig.from_dict(raw_cfg)
 
@@ -813,6 +820,18 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             return self._last_valid_outdoor_temp, False
         return 5.0, False
 
+    def _read_ambient_temp(self) -> float:
+        """Read house-core / ambient reference temperature with fallback."""
+        eid = self._hub_val(CONF_AMBIENT_TEMP_ENTITY)
+        if eid:
+            t_amb_raw = read_float(self.hass, eid)
+            if t_amb_raw is not None and -10.0 <= t_amb_raw <= 50.0:
+                self._last_valid_ambient_temp = t_amb_raw
+                return t_amb_raw
+            if self._last_valid_ambient_temp is not None:
+                return self._last_valid_ambient_temp
+        return float(self.system_config.ambient_temp_c)
+
     def _update_hp_cycle_state(
         self,
         now_ts: float,
@@ -1079,6 +1098,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             flow_in_temp=flow_in_c,
             flow_out_temp=flow_out_c,
             outdoor_temp=t_out,
+            ambient_temp=self._read_ambient_temp(),
             cooling_active=cooling_active,
             shutter_closures=read_shutter_closures(hass, self.system_config.windows),
             cloud_coverage_pct=cur_cloud,

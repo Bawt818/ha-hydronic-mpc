@@ -22,6 +22,8 @@ from homeassistant.helpers.selector import (
 )
 
 from .const import (
+    CONF_AMBIENT_TEMP_C,
+    CONF_AMBIENT_TEMP_ENTITY,
     CONF_BRINE_IN_ENTITY,
     CONF_CLOUD_COVERAGE_ENTITY,
     CONF_COMPRESSOR_ENTITY,
@@ -51,6 +53,8 @@ from .const import (
     CONF_WEATHER_ENTITY,
     CONF_ZONES,
     DEFAULT_ALWAYS_ON_WEIGHT,
+    DEFAULT_AMBIENT_COUPLING_WK,
+    DEFAULT_AMBIENT_TEMP_C,
     DEFAULT_HEAT_SOURCE_TYPE,
     DEFAULT_HUB_NAME,
     DEFAULT_MIN_SAFE_FLOW,
@@ -321,7 +325,8 @@ def _hub_section_entities(profile: HeatSourceProfile) -> tuple[tuple[str, tuple[
 
 def visible_optional_hub_keys(profile: HeatSourceProfile) -> tuple[str, ...]:
     """Return all optional entity keys rendered on the tailored hub form."""
-    keys: list[str] = [k for k, _ in _HUB_TOP_OPTIONAL_ENTITIES]
+    keys: list[str] = [CONF_AMBIENT_TEMP_ENTITY]
+    keys.extend(k for k, _ in _HUB_TOP_OPTIONAL_ENTITIES)
     if not profile.requires_active_entity:
         keys.append(CONF_COMPRESSOR_ENTITY)
     if not profile.requires_status_entity and profile.family != "shared":
@@ -405,6 +410,15 @@ def hub_form_schema(
     fields[req_entity_key(CONF_OUTDOOR_TEMP_ENTITY, c.get(CONF_OUTDOOR_TEMP_ENTITY))] = (
         entity_selector("sensor")
     )
+    fields[opt_entity_key(CONF_AMBIENT_TEMP_ENTITY, c.get(CONF_AMBIENT_TEMP_ENTITY))] = (
+        entity_selector("sensor")
+    )
+    fields[
+        vol.Required(
+            CONF_AMBIENT_TEMP_C,
+            default=float(c.get(CONF_AMBIENT_TEMP_C, DEFAULT_AMBIENT_TEMP_C)),
+        )
+    ] = num_selector(10.0, 28.0, 0.5)
     for k, domain in _HUB_TOP_OPTIONAL_ENTITIES:
         fields[opt_entity_key(k, c.get(k))] = entity_selector(domain)
 
@@ -491,6 +505,10 @@ def zone_form_schema(
                     "envelope_mass",
                     default=d.get("envelope_mass", "standard"),
                 ): select_selector(list(ENVELOPE_MASS_TYPES), translation_key="envelope_mass"),
+                vol.Required(
+                    "ambient_coupling_wk",
+                    default=float(d.get("ambient_coupling_wk", DEFAULT_AMBIENT_COUPLING_WK)),
+                ): num_selector(0.0, 200.0, 1.0),
                 vol.Optional(
                     CONF_HISTORY_START,
                     default=str(d.get(CONF_HISTORY_START) or ""),
@@ -637,6 +655,18 @@ def zone_payload_from_input(
             "c_air_mj_k": thermal["c_air_mj_k"],
             "g_sa_wk": thermal["g_sa_wk"],
             "u_out_wk": thermal["u_out_wk"],
+            "ambient_coupling_wk": round(
+                max(
+                    0.0,
+                    float(
+                        flat.get(
+                            "ambient_coupling_wk",
+                            base.get("ambient_coupling_wk", DEFAULT_AMBIENT_COUPLING_WK),
+                        )
+                    ),
+                ),
+                2,
+            ),
             "base_gain_w": float(base.get("base_gain_w", 30.0)),
             "fallback_solar_area_m2": float(base.get("fallback_solar_area_m2", 0.0)),
             "operative_alpha": thermal["operative_alpha"],

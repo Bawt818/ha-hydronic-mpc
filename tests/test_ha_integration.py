@@ -5516,6 +5516,99 @@ def test_drift_tracker_increments_and_resets() -> None:
     asyncio.run(_run())
 
 
+def test_ambient_coupling_schema_and_coordinator_fallback():
+    HomeAssistant, ConfigEntry = _install_ha_mocks(
+        {
+            "sensor.out": "2.0",
+            "sensor.mvhr_extract": "20.7",
+            "sensor.gym_temp": "18.5",
+        }
+    )
+    schemas_mod = importlib.import_module("custom_components.hydronic_mpc.config_schemas")
+    const_mod = importlib.import_module("custom_components.hydronic_mpc.const")
+    coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+    hub_form_schema = schemas_mod.hub_form_schema
+    zone_form_schema = schemas_mod.zone_form_schema
+    zone_payload_from_input = schemas_mod.zone_payload_from_input
+    CONF_AMBIENT_TEMP_C = const_mod.CONF_AMBIENT_TEMP_C
+    CONF_AMBIENT_TEMP_ENTITY = const_mod.CONF_AMBIENT_TEMP_ENTITY
+
+    # Hub schema includes ambient_temp_entity and ambient_temp_c
+    h_schema = hub_form_schema(
+        {
+            "hub_name": "Test Hub",
+            "compressor_entity": "binary_sensor.comp",
+            "hp_status_entity": "sensor.status",
+            "outdoor_temp_entity": "sensor.out",
+            CONF_AMBIENT_TEMP_ENTITY: "sensor.mvhr_extract",
+            CONF_AMBIENT_TEMP_C: 20.5,
+            "weather_entity": "weather.home",
+        },
+        include_initial_sizing=False,
+    )
+    h_keys = {getattr(k, "schema", k) for k in h_schema}
+    assert CONF_AMBIENT_TEMP_ENTITY in h_keys
+    assert CONF_AMBIENT_TEMP_C in h_keys
+
+    # Zone schema & payload round-trip ambient_coupling_wk
+    z_schema = zone_form_schema({"name": "Gym", "ambient_coupling_wk": 42.0})
+    assert "ambient_coupling_wk" in {
+        getattr(k, "schema", k) for k in z_schema["thermal_hydraulic"]["schema"]
+    }
+    z_payload = zone_payload_from_input(
+        "gym",
+        {
+            "name": "Gym",
+            "temp_entity": "sensor.gym_temp",
+            "valve_entities": ["switch.gym_valve"],
+            "floor_area_m2": 18,
+            "floor_type": "hardwood",
+            "thermal_hydraulic": {
+                "hydraulic_weight": 2.1,
+                "normally_closed": True,
+                "covered_floor_pct": 0.0,
+                "envelope_exposure": "exposed",
+                "slab_type": "standard_screed",
+                "envelope_mass": "lightweight_attic",
+                "ambient_coupling_wk": 42.0,
+            },
+            "schedule_cooling_pv": {},
+        },
+    )
+    assert z_payload["ambient_coupling_wk"] == 42.0
+
+    # Coordinator _read_ambient_temp reads sensor, falls back to last valid, then ambient_temp_c
+    async def _run() -> None:
+        hass = HomeAssistant(
+            {
+                "sensor.out": ("2.0", {}),
+                "sensor.mvhr_extract": ("20.7", {}),
+                "sensor.gym_temp": ("18.5", {}),
+            }
+        )
+        hass.data = {}
+        entry = ConfigEntry(
+            "entry_ambient_1",
+            data={
+                "hub_name": "Test Hub",
+                "outdoor_temp_entity": "sensor.out",
+                CONF_AMBIENT_TEMP_ENTITY: "sensor.mvhr_extract",
+                CONF_AMBIENT_TEMP_C: 21.0,
+                "zones": [z_payload],
+            },
+            options={},
+        )
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        assert coord._read_ambient_temp() == 20.7
+        hass.states._m["sensor.mvhr_extract"] = ("unavailable", {})
+        assert coord._read_ambient_temp() == 20.7
+        coord._last_valid_ambient_temp = None
+        assert coord._read_ambient_temp() == 21.0
+
+    asyncio.run(_run())
+
+
+
 
 
 
