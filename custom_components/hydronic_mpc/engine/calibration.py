@@ -72,12 +72,13 @@ class CalibrationOptions:
     cauchy_scale_c: float = 0.35
     auto_detect_disturbances: bool = True
     staged_fitting: bool = True
-    whole_house_u_anchor_weight: float = 0.0
+    whole_house_u_anchor_weight: float = 0.02
+    hydraulic_sum_anchor_weight: float = 0.04
     window_hours: int = 48
     window_stride_hours: int = 24
     warmup_hours: int = 4
     train_fraction: float = 0.70
-    max_elapsed_s: float = 30.0
+    max_elapsed_s: float = 120.0
     target_zones: tuple[str, ...] | None = None
 
 
@@ -421,7 +422,7 @@ def _build_model_spec(
         lo = max(0.1, 0.35 * p0)
         hi = min(20.0, 3.0 * p0)
         active = options.fit_hydraulic_weights and (i not in frozen_zones)
-        reg_w = 8e-3 if zone_transitions[i] == 0 else 2e-3
+        reg_w = 1.5e-2 if zone_transitions[i] == 0 else 4e-3
         w_ctrl_idx.append(add_log(p0, lo, hi, reg_w, active=active, orig_val=orig_w))
 
     w_unctrl_idx: list[int] = []
@@ -431,7 +432,7 @@ def _build_model_spec(
         lo = max(0.1, 0.35 * p0)
         hi = min(20.0, 3.0 * p0)
         active = options.fit_hydraulic_weights and unctrl_active_varies[ui] and not u_frozen
-        w_unctrl_idx.append(add_log(p0, lo, hi, 2e-3, active=active, orig_val=orig_uw))
+        w_unctrl_idx.append(add_log(p0, lo, hi, 4e-3, active=active, orig_val=orig_uw))
 
     ao_w = max(0.0, float(config.tuning.always_on_weight))
 
@@ -461,7 +462,7 @@ def _build_model_spec(
                 src_cap = 1.0
             hi_pt = max(p0, min(1.0, src_cap, max(0.35, 2.5 * p0)))
             active = options.fit_pass_through and (i not in frozen_zones)
-            pidx = add_log(p0, lo_pt, hi_pt, 5e-3, active=active, orig_val=orig_pt)
+            pidx = add_log(p0, lo_pt, hi_pt, 6e-3, active=active, orig_val=orig_pt)
             pt_specs.append(
                 _PassThroughSpec(
                     zone_idx=i,
@@ -509,7 +510,7 @@ def _build_model_spec(
         u0 = max(1.5, eff_u)
         active_u = i not in frozen_zones
         u_out_idx.append(
-            add_log(u0, max(1.5, 0.3 * u0), min(200.0, 3.0 * u0), 5e-4, active=active_u, orig_val=orig_u)
+            add_log(u0, max(1.5, 0.3 * u0), min(200.0, 3.0 * u0), 1.5e-3, active=active_u, orig_val=orig_u)
         )
 
     # 4b. Opt-in unmodeled house-core / ambient coupling G_amb (W/K)
@@ -523,7 +524,7 @@ def _build_model_spec(
             lo_ga = max(0.5, 0.25 * ga0)
             hi_ga = min(200.0, max(60.0, 3.0 * ga0))
             active_ga = options.fit_couplings and (i not in frozen_zones)
-            g_amb_idx.append(add_log(ga0, lo_ga, hi_ga, 1e-3, active=active_ga, orig_val=orig_ga))
+            g_amb_idx.append(add_log(ga0, lo_ga, hi_ga, 3e-3, active=active_ga, orig_val=orig_ga))
 
     # 5. Configured inter-room couplings G_ij (W/K) with prior-relative bounds
     edge_pairs: list[tuple[int, int]] = []
@@ -550,7 +551,7 @@ def _build_model_spec(
                     and (ia not in frozen_zones)
                     and (ib not in frozen_zones)
                 )
-            g_edge_idx.append(add_log(g0, lo_g, hi_g, 1e-3, active=active_e, orig_val=orig_g))
+            g_edge_idx.append(add_log(g0, lo_g, hi_g, 2.5e-3, active=active_e, orig_val=orig_g))
 
     # 6. Solar gain: solar_mult for windowed zones, fallback_solar_area_m2 for windowless
     # Guard against deep-winter / north-facing zones with negligible solar excitation
@@ -566,7 +567,7 @@ def _build_model_spec(
             )
             if ms is not None and ms < 25.0:
                 active_s = False
-            sol_reg = 0.20 if (ms is not None and ms < 60.0) else 1e-3
+            sol_reg = 0.20 if (ms is not None and ms < 60.0) else 4e-3
             s0 = max(SOLAR_MULT_MIN, min(SOLAR_MULT_MAX, orig_sm))
             sol_idx.append(
                 add_log(
@@ -582,7 +583,7 @@ def _build_model_spec(
             orig_area = float(z.fallback_solar_area_m2)
             if ms is not None and ms < 25.0:
                 active_s = False
-            sol_reg = 0.10 if (ms is not None and ms < 75.0) else 5e-4
+            sol_reg = 0.10 if (ms is not None and ms < 75.0) else 2e-3
             start_area = orig_area
             if active_s and start_area <= 0.0:
                 # Start slightly positive so gradient is active while regularizing toward 0
@@ -593,7 +594,7 @@ def _build_model_spec(
 
     # 7. Baseline internal gain b_int (W) — physically non-negative
     b_int_idx: list[int] = []
-    b_reg = 8e-3 if t_out_span_c < 4.0 else 3e-3
+    b_reg = 1.5e-2 if t_out_span_c < 4.0 else 6e-3
     for i, z in enumerate(config.zones):
         active_b = options.fit_base_gain and (i not in frozen_zones)
         orig_b = float(z.base_gain_w)
@@ -769,10 +770,10 @@ def _detect_unmodeled_disturbances(
     windowed_set = {w.zone_id for w in config.windows}
     aoz_active = float(config.tuning.always_on_weight) > 1e-6
 
-    # Build strong coupling neighbors (>= 15 W/K) to also mask immediate radiant/air bleed
+    # Build strong coupling neighbors (>= 8 W/K) to also mask immediate radiant/air bleed
     strong_neighbors: list[list[int]] = [[] for _ in range(n)]
     for c in config.couplings:
-        if c.conductance_wk >= 15.0:
+        if c.conductance_wk >= 8.0:
             ia = z_idx.get(c.zone_a)
             ib = z_idx.get(c.zone_b)
             if ia is not None and ib is not None and ia != ib:
@@ -1035,6 +1036,7 @@ def _loss_and_adjoint(
     air_track_zones_override: list[list[bool]] | None = None,
     whole_house_u_target: float | None = None,
     whole_house_u_weight: float = 0.0,
+    hydraulic_sum_anchor_weight: float = 0.0,
     active_override: frozenset[int] | None = None,
 ) -> tuple[float, list[float]]:
     """Compute regularized Huber/Cauchy loss across windows + exact reverse-mode gradient."""
@@ -1193,7 +1195,7 @@ def _loss_and_adjoint(
         if air_track_zones_override is not None
         else dataset.air_track_zones
     )
-    obs_count = 0
+    zone_obs_count = [0] * n
     frozen_zones = spec.frozen_zones
     for sa, sb in windows:
         w_warmup = min(warmup_steps, max(0, (sb - sa) // 3))
@@ -1210,8 +1212,12 @@ def _loss_and_adjoint(
                     continue
                 ym = tm_t[i]
                 if ym is not None and math.isfinite(ym):
-                    obs_count += 1
-    inv_obs = 1.0 / max(1, obs_count)
+                    zone_obs_count[i] += 1
+    n_contrib_zones = max(1, sum(1 for c in zone_obs_count if c > 0))
+    zone_inv_obs = [
+        (1.0 / (n_contrib_zones * zone_obs_count[i])) if zone_obs_count[i] > 0 else 0.0
+        for i in range(n)
+    ]
     scale_c = max(1e-3, huber_delta if loss_scale is None else loss_scale)
     use_cauchy = loss_mode == "cauchy"
     inv_scale2 = 1.0 / (scale_c * scale_c)
@@ -1345,19 +1351,20 @@ def _loss_and_adjoint(
                     continue
                 ym = tm_last[i]
                 if ym is not None and math.isfinite(ym):
+                    w_obs = zone_inv_obs[i]
                     e = ta_last[i] - ym
                     if use_cauchy:
                         e2_s2 = e * e * inv_scale2
-                        total_huber += 0.5 * scale_c * scale_c * math.log1p(e2_s2) * inv_obs
-                        adj_ta[i] += (e / (1.0 + e2_s2)) * inv_obs
+                        total_huber += 0.5 * scale_c * scale_c * math.log1p(e2_s2) * w_obs
+                        adj_ta[i] += (e / (1.0 + e2_s2)) * w_obs
                     else:
                         ae = abs(e)
                         if ae <= scale_c:
-                            total_huber += 0.5 * e * e * inv_obs
-                            adj_ta[i] += e * inv_obs
+                            total_huber += 0.5 * e * e * w_obs
+                            adj_ta[i] += e * w_obs
                         else:
-                            total_huber += scale_c * (ae - 0.5 * scale_c) * inv_obs
-                            adj_ta[i] += (scale_c if e > 0.0 else -scale_c) * inv_obs
+                            total_huber += scale_c * (ae - 0.5 * scale_c) * w_obs
+                            adj_ta[i] += (scale_c if e > 0.0 else -scale_c) * w_obs
 
         # Reverse-mode adjoint sweep
         for step in range(w_len - 2, -1, -1):
@@ -1448,19 +1455,20 @@ def _loss_and_adjoint(
                         continue
                     ym = tm_s[i]
                     if ym is not None and math.isfinite(ym):
+                        w_obs = zone_inv_obs[i]
                         e = ta_s[i] - ym
                         if use_cauchy:
                             e2_s2 = e * e * inv_scale2
-                            total_huber += 0.5 * scale_c * scale_c * math.log1p(e2_s2) * inv_obs
-                            adj_ta_prev[i] += (e / (1.0 + e2_s2)) * inv_obs
+                            total_huber += 0.5 * scale_c * scale_c * math.log1p(e2_s2) * w_obs
+                            adj_ta_prev[i] += (e / (1.0 + e2_s2)) * w_obs
                         else:
                             ae = abs(e)
                             if ae <= scale_c:
-                                total_huber += 0.5 * e * e * inv_obs
-                                adj_ta_prev[i] += e * inv_obs
+                                total_huber += 0.5 * e * e * w_obs
+                                adj_ta_prev[i] += e * w_obs
                             else:
-                                total_huber += scale_c * (ae - 0.5 * scale_c) * inv_obs
-                                adj_ta_prev[i] += (scale_c if e > 0.0 else -scale_c) * inv_obs
+                                total_huber += scale_c * (ae - 0.5 * scale_c) * w_obs
+                                adj_ta_prev[i] += (scale_c if e > 0.0 else -scale_c) * w_obs
 
             adj_ta = adj_ta_prev
             adj_ts = adj_ts_prev
@@ -1539,6 +1547,32 @@ def _loss_and_adjoint(
         adj_w_raw = adj_w_eff
         adj_wu_raw = adj_wu_eff
 
+    # Soft log-sum anchor on total active hydraulic weights when always_on_weight > 0
+    # to prevent unobserved AOZ heat-stealing without hard per-zone box tightening.
+    w_sum_anchor_loss = 0.0
+    if ao_w > 1e-6 and spec.prior_weight_sum > 0.0 and hydraulic_sum_anchor_weight > 0.0:
+        active_ctrl_w = [
+            i
+            for i, idx in enumerate(spec.w_ctrl_idx)
+            if spec.slots[idx].active and (active_override is None or idx in active_override)
+        ]
+        active_unctrl_w = [
+            u
+            for u, idx in enumerate(spec.w_unctrl_idx)
+            if spec.slots[idx].active and (active_override is None or idx in active_override)
+        ]
+        w_active_sum = sum(w_raw[i] for i in active_ctrl_w) + sum(
+            wu_raw[u] for u in active_unctrl_w
+        )
+        if w_active_sum > 1e-6:
+            diff_w = math.log(w_active_sum / spec.prior_weight_sum)
+            w_sum_anchor_loss = hydraulic_sum_anchor_weight * diff_w * diff_w
+            d_anchor_dw = 2.0 * hydraulic_sum_anchor_weight * diff_w / w_active_sum
+            for i in active_ctrl_w:
+                adj_w_raw[i] += d_anchor_dw
+            for u in active_unctrl_w:
+                adj_wu_raw[u] += d_anchor_dw
+
     # Whole-house U_out energy-balance anchor (soft log-sum constraint)
     anchor_loss = 0.0
     if whole_house_u_target is not None and whole_house_u_target > 0.0 and whole_house_u_weight > 0.0:
@@ -1568,18 +1602,11 @@ def _loss_and_adjoint(
     for k, idx in enumerate(spec.g_edge_idx):
         adj_p[idx] = adj_g_edge[k]
 
-    # Chain rule to theta + L2 prior regularization
+    # Chain rule to theta + L2 prior regularization (scaled per active zone)
     grad = [0.0] * spec.n_params
     reg_loss = 0.0
-    n_active = max(
-        1,
-        sum(
-            1
-            for s in spec.slots
-            if s.active and (active_override is None or s.idx in active_override)
-        ),
-    )
-    inv_reg_n = 1.0 / n_active
+    n_active_zones = max(1, sum(1 for i in range(n) if i not in frozen_zones))
+    inv_reg_n = 1.0 / n_active_zones
     for slot in spec.slots:
         if not slot.active:
             continue
@@ -1590,7 +1617,7 @@ def _loss_and_adjoint(
         reg_loss += slot.reg_weight * diff * diff * inv_reg_n
         grad[i] = adj_p[i] * dp_dth[i] + 2.0 * slot.reg_weight * diff * inv_reg_n
 
-    return total_huber + anchor_loss + reg_loss, grad
+    return total_huber + anchor_loss + w_sum_anchor_loss + reg_loss, grad
 
 
 def _build_calibrated_components(
@@ -2218,6 +2245,7 @@ def _run_adam_stage(
     air_track_zones_override: list[list[bool]] | None,
     whole_house_u_target: float | None,
     whole_house_u_weight: float,
+    hydraulic_sum_anchor_weight: float = 0.0,
 ) -> tuple[list[float], float, int, bool]:
     """Run a single Adam optimization stage over the selected parameter subset."""
     theta = theta_init[:]
@@ -2240,6 +2268,7 @@ def _run_adam_stage(
         air_track_zones_override=air_track_zones_override,
         whole_house_u_target=whole_house_u_target,
         whole_house_u_weight=whole_house_u_weight,
+        hydraulic_sum_anchor_weight=hydraulic_sum_anchor_weight,
         active_override=active_override,
     )
     best_theta = theta[:]
@@ -2259,6 +2288,7 @@ def _run_adam_stage(
 
         b1_corr = 1.0 - (b1 ** it)
         b2_corr = 1.0 - (b2 ** it)
+        lr_it = lr * (0.25 + 0.75 * 0.5 * (1.0 + math.cos(math.pi * (it - 1) / max(1, n_iters))))
         for j, slot in enumerate(spec.slots):
             if not slot.active:
                 continue
@@ -2271,7 +2301,7 @@ def _run_adam_stage(
             v[j] = vj
             m_hat = mj / b1_corr
             v_hat = vj / b2_corr
-            th_new = theta[j] - lr * m_hat / (math.sqrt(v_hat) + eps)
+            th_new = theta[j] - lr_it * m_hat / (math.sqrt(v_hat) + eps)
             if slot.kind == "log":
                 lo_t = math.log(max(1e-6, slot.lo))
                 hi_t = math.log(max(1e-6, slot.hi))
@@ -2304,6 +2334,7 @@ def _run_adam_stage(
             air_track_zones_override=air_track_zones_override,
             whole_house_u_target=whole_house_u_target,
             whole_house_u_weight=whole_house_u_weight,
+            hydraulic_sum_anchor_weight=hydraulic_sum_anchor_weight,
             active_override=active_override,
         )
         iters_run = it
@@ -2384,6 +2415,54 @@ def fit_thermal_model(
 
     total_steps = len(dataset.timestamps)
     split_idx = int(total_steps * max(0.5, min(0.85, opts.train_fraction)))
+
+    # Freeze any zone with < 20% valid temperature coverage inside the training split
+    # (e.g., a newly added zone that only has data near the end of the window).
+    train_valid_steps = [
+        t
+        for t in range(split_idx)
+        if dataset.valid_step[t] and (dataset.loss_mask is None or dataset.loss_mask[t])
+    ]
+    if train_valid_steps:
+        n_train_valid = len(train_valid_steps)
+        for i, z in enumerate(config.zones):
+            if i in missing_data_frozen:
+                continue
+            train_valid_cnt = sum(
+                1
+                for t in train_valid_steps
+                if (eff_zone_mask is None or eff_zone_mask[t][i])
+                and dataset.t_meas[t][i] is not None
+                and math.isfinite(dataset.t_meas[t][i])  # type: ignore[arg-type]
+            )
+            train_cov = train_valid_cnt / n_train_valid
+            if train_cov < 0.20:
+                missing_data_frozen.add(i)
+                frozen_zones.add(i)
+                diag.zone_stats[i].frozen_due_to_missing_data = True
+                diag.warnings.append(
+                    f"Zone '{z.name}' has only {train_cov * 100:.0f}% valid temperature readings "
+                    "in the training split; keeping its parameters at prior values."
+                )
+        if target_zones_tuple and all(
+            i in missing_data_frozen
+            for i, z in enumerate(config.zones)
+            if z.id in target_zones_tuple
+        ):
+            raise ValueError(
+                f"Selected target zone(s) ({', '.join(target_zones_tuple)}) lack sufficient valid temperature history in the training split."
+            )
+        if len(missing_data_frozen) >= len(config.zones):
+            diag.blocking_errors.append(
+                "No controlled zone has at least 20% valid temperature readings in the training split."
+            )
+            return CalibrationResult(
+                success=False,
+                improved=False,
+                diagnostics=diag,
+                elapsed_s=time.monotonic() - t_start_wall,
+                target_zones=target_zones_tuple,
+            )
     steps_per_hour = max(1, int(round(3600.0 / dataset.dt_s)))
     win_steps = max(12, opts.window_hours * steps_per_hour)
     stride_steps = max(1, opts.window_stride_hours * steps_per_hour)
@@ -2477,7 +2556,7 @@ def fit_thermal_model(
     hit_budget = False
 
     if opts.staged_fitting and opts.robust_loss == "annealed_cauchy":
-        # Stage 1 (Huber warm-start): enter the right physical basin from perturbed priors
+        # Stage 1 (Huber warm-start): enter the right physical basin across all active parameters
         s1_iters = min(65, max(1, int(round(opts.n_iters * 0.4))))
         s2_iters = max(0, opts.n_iters - s1_iters)
         best_theta, _, it1, hit_budget = _run_adam_stage(
@@ -2498,6 +2577,7 @@ def fit_thermal_model(
             air_track_zones_override=eff_air_track,
             whole_house_u_target=whole_house_u_target,
             whole_house_u_weight=opts.whole_house_u_anchor_weight,
+            hydraulic_sum_anchor_weight=opts.hydraulic_sum_anchor_weight,
         )
         iters_run += it1
 
@@ -2514,13 +2594,14 @@ def fit_thermal_model(
                 loss_mode="cauchy",
                 loss_scale=opts.cauchy_scale_c,
                 n_iters=s2_iters,
-                lr=opts.learning_rate,
+                lr=opts.learning_rate * 0.75,
                 t_start_wall=t_start_wall,
                 max_elapsed_s=opts.max_elapsed_s,
                 zone_loss_mask=eff_zone_mask,
                 air_track_zones_override=eff_air_track,
                 whole_house_u_target=whole_house_u_target,
                 whole_house_u_weight=opts.whole_house_u_anchor_weight,
+                hydraulic_sum_anchor_weight=opts.hydraulic_sum_anchor_weight,
             )
             iters_run += it2
     else:
@@ -2546,6 +2627,7 @@ def fit_thermal_model(
             air_track_zones_override=eff_air_track,
             whole_house_u_target=whole_house_u_target,
             whole_house_u_weight=opts.whole_house_u_anchor_weight,
+            hydraulic_sum_anchor_weight=opts.hydraulic_sum_anchor_weight,
         )
 
     if hit_budget:
@@ -2589,11 +2671,20 @@ def fit_thermal_model(
         zone_loss_mask=eff_zone_mask,
     )
 
-    improved = calibrated_metrics.rolling_4h_rmse_c < (baseline_metrics.rolling_4h_rmse_c - 1e-3)
-    if not improved:
+    r4_improved = calibrated_metrics.rolling_4h_rmse_c < (baseline_metrics.rolling_4h_rmse_c - 1e-3)
+    ol_regressed = calibrated_metrics.open_loop_rmse_c > (baseline_metrics.open_loop_rmse_c * 1.10 + 0.03)
+    improved = r4_improved and not ol_regressed
+    if not r4_improved:
         diag.warnings.append(
             f"Calibrated held-out 4h RMSE ({calibrated_metrics.rolling_4h_rmse_c:.3f} °C) "
             f"did not improve over baseline ({baseline_metrics.rolling_4h_rmse_c:.3f} °C)."
+        )
+    elif ol_regressed:
+        diag.warnings.append(
+            f"Held-out 4h RMSE improved slightly ({baseline_metrics.rolling_4h_rmse_c:.3f} -> "
+            f"{calibrated_metrics.rolling_4h_rmse_c:.3f} °C), but open-loop RMSE regressed "
+            f"({baseline_metrics.open_loop_rmse_c:.3f} -> {calibrated_metrics.open_loop_rmse_c:.3f} °C); "
+            "marking calibration as not improved."
         )
     elif calibrated_metrics.open_loop_rmse_c > baseline_metrics.open_loop_rmse_c * 1.05 + 0.02:
         diag.warnings.append(

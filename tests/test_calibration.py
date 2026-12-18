@@ -877,6 +877,114 @@ def test_ambient_coupling_adjoint_and_unheated_gym_recovery():
     assert cal_gym.ambient_coupling_wk > 35.0
 
 
+def test_hydraulic_sum_anchor_adjoint_and_balanced_zone_loss():
+    cfg = _make_synthetic_system(aoz=6.0, with_windows=False, with_uncontrolled=True)
+    ds = _simulate_synthetic_dataset(cfg, days=4, noise_std=0.01, seed=11)
+    opts = CalibrationOptions(hydraulic_sum_anchor_weight=0.04)
+    spec, theta0 = _build_model_spec(
+        cfg,
+        opts,
+        frozen_zones=set(),
+        zone_transitions=[10, 10],
+        unctrl_active_varies=[True],
+        t_out_span_c=8.0,
+    )
+    theta = [t + 0.08 for t in theta0]
+    windows = _build_windows(ds.valid_step, 0, len(ds.timestamps), 24 * 12, 24 * 12)
+    asym_mask = [[(t % 2 == 0), True] for t in range(len(ds.timestamps))]
+    _, grad = _loss_and_adjoint(
+        spec,
+        ds,
+        windows,
+        warmup_steps=12,
+        huber_delta=0.5,
+        theta=theta,
+        zone_loss_mask=asym_mask,
+        hydraulic_sum_anchor_weight=0.04,
+    )
+    eps = 1e-6
+    for idx in (spec.w_ctrl_idx[0], spec.w_unctrl_idx[0], spec.u_out_idx[0]):
+        tp = theta[:]
+        tm = theta[:]
+        tp[idx] += eps
+        tm[idx] -= eps
+        lp, _ = _loss_and_adjoint(
+            spec,
+            ds,
+            windows,
+            warmup_steps=12,
+            huber_delta=0.5,
+            theta=tp,
+            zone_loss_mask=asym_mask,
+            hydraulic_sum_anchor_weight=0.04,
+        )
+        lm, _ = _loss_and_adjoint(
+            spec,
+            ds,
+            windows,
+            warmup_steps=12,
+            huber_delta=0.5,
+            theta=tm,
+            zone_loss_mask=asym_mask,
+            hydraulic_sum_anchor_weight=0.04,
+        )
+        fd = (lp - lm) / (2.0 * eps)
+        assert abs(grad[idx] - fd) / max(1e-5, abs(fd), abs(grad[idx])) < 1e-4
+
+
+def test_train_split_coverage_freezes_late_appearing_zone():
+    true_cfg = _make_synthetic_system(aoz=6.0, with_windows=False, with_uncontrolled=False)
+    ds = _simulate_synthetic_dataset(true_cfg, days=5, noise_std=0.01, seed=12)
+    n_t = len(ds.timestamps)
+    # Zone 1 only appears in the last ~28% of data (>20% overall, 0% in the 70% training split)
+    cutoff = int(n_t * 0.72)
+    for t in range(cutoff):
+        ds.t_meas[t][1] = None
+
+    guess_cfg = SystemConfig.from_dict(true_cfg.to_dict())
+    guess_cfg.zones[1].u_out_wk = 25.0
+    guess_cfg.zones[1].hydraulic_weight = 4.2
+    res = fit_thermal_model(guess_cfg, ds, CalibrationOptions(n_iters=15))
+    assert res.success is True
+    assert res.diagnostics.zone_stats[1].frozen_due_to_missing_data is True
+    assert res.fitted_zones[1].u_out_wk == 25.0
+    assert res.fitted_zones[1].hydraulic_weight == 4.2
+
+
+def test_improved_gate_rejects_open_loop_regression():
+    import engine.calibration as ec
+
+    cfg = _make_synthetic_system(aoz=6.0, with_windows=False, with_uncontrolled=False)
+    ds = _simulate_synthetic_dataset(cfg, days=4, noise_std=0.01, seed=13)
+
+    calls = {"n": 0}
+    orig_eval = ec._evaluate_held_out
+
+    def fake_eval(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return ec.ValidationMetrics(
+                rolling_4h_rmse_c=0.200,
+                rolling_6h_rmse_c=0.250,
+                open_loop_rmse_c=0.400,
+            )
+        return ec.ValidationMetrics(
+            rolling_4h_rmse_c=0.195,
+            rolling_6h_rmse_c=0.245,
+            open_loop_rmse_c=0.600,
+        )
+
+    ec._evaluate_held_out = fake_eval
+    try:
+        res = fit_thermal_model(cfg, ds, CalibrationOptions(n_iters=5))
+    finally:
+        ec._evaluate_held_out = orig_eval
+
+    assert res.success is True
+    assert res.improved is False
+    assert any("open-loop RMSE regressed" in w for w in res.diagnostics.warnings)
+
+
 
 
 

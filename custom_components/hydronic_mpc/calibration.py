@@ -749,7 +749,7 @@ async def async_load_calibration_dataset(
     cooldown_steps = max(0, int(round(high_watt_gain_cooldown_hours * 3600.0 / _DT_S)))
     strong_neighbors: dict[int, list[int]] = {i: [] for i in range(n_z)}
     for c in config.couplings:
-        if c.conductance_wk >= 15.0:
+        if c.conductance_wk >= 8.0:
             ia = z_idx.get(c.zone_a)
             ib = z_idx.get(c.zone_b)
             if ia is not None and ib is not None and ia != ib:
