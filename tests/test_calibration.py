@@ -985,6 +985,108 @@ def test_improved_gate_rejects_open_loop_regression():
     assert any("open-loop RMSE regressed" in w for w in res.diagnostics.warnings)
 
 
+def test_whole_house_u_out_respects_end_idx_no_validation_leakage():
+    cfg = _make_synthetic_system(aoz=6.0, with_windows=False, with_uncontrolled=False)
+    ds = _simulate_synthetic_dataset(cfg, days=6, noise_std=0.01, seed=14)
+    split_idx = int(len(ds.timestamps) * 0.7)
+
+    u_before = _estimate_whole_house_u_out(cfg, ds, None, end_idx=split_idx)
+    assert u_before is not None
+
+    for t in range(split_idx, len(ds.timestamps)):
+        ds.hp_heat_w[t] = 50000.0 if ds.hp_heat_w[t] > 0.0 else 0.0
+        ds.t_out[t] = -30.0
+
+    u_after = _estimate_whole_house_u_out(cfg, ds, None, end_idx=split_idx)
+    assert u_after == u_before
+
+
+def test_hydraulic_sum_anchor_active_with_frozen_zone_and_override():
+    cfg = _make_synthetic_system(aoz=6.0, with_windows=False, with_uncontrolled=False)
+    ds = _simulate_synthetic_dataset(cfg, days=4, noise_std=0.01, seed=15)
+    opts = CalibrationOptions(hydraulic_sum_anchor_weight=0.04)
+    windows = _build_windows(ds.valid_step, 0, len(ds.timestamps), 24 * 12, 24 * 12)
+
+    # 1. Frozen zone (prior_weight_sum == 0.0) still gets AOZ sum anchor on active weights + FD match
+    spec_frozen, th0_f = _build_model_spec(
+        cfg,
+        opts,
+        frozen_zones={1},
+        zone_transitions=[10, 10],
+        unctrl_active_varies=[],
+        t_out_span_c=8.0,
+    )
+    assert spec_frozen.prior_weight_sum == 0.0
+    th_f = th0_f[:]
+    w0_idx = spec_frozen.w_ctrl_idx[0]
+    th_f[w0_idx] += 0.3
+    loss_with, grad_with = _loss_and_adjoint(
+        spec_frozen,
+        ds,
+        windows,
+        warmup_steps=12,
+        huber_delta=0.5,
+        theta=th_f,
+        hydraulic_sum_anchor_weight=0.04,
+    )
+    loss_without, _ = _loss_and_adjoint(
+        spec_frozen,
+        ds,
+        windows,
+        warmup_steps=12,
+        huber_delta=0.5,
+        theta=th_f,
+        hydraulic_sum_anchor_weight=0.0,
+    )
+    assert loss_with > loss_without + 1e-4
+
+    eps = 1e-6
+    tp = th_f[:]
+    tm = th_f[:]
+    tp[w0_idx] += eps
+    tm[w0_idx] -= eps
+    lp, _ = _loss_and_adjoint(
+        spec_frozen, ds, windows, 12, 0.5, tp, hydraulic_sum_anchor_weight=0.04
+    )
+    lm, _ = _loss_and_adjoint(
+        spec_frozen, ds, windows, 12, 0.5, tm, hydraulic_sum_anchor_weight=0.04
+    )
+    fd = (lp - lm) / (2.0 * eps)
+    assert abs(grad_with[w0_idx] - fd) / max(1e-5, abs(fd), abs(grad_with[w0_idx])) < 1e-4
+
+    # 2. active_override subset compares against subset prior sum (zero anchor penalty at theta0)
+    spec_all, th0_all = _build_model_spec(
+        cfg,
+        opts,
+        frozen_zones=set(),
+        zone_transitions=[10, 10],
+        unctrl_active_varies=[],
+        t_out_span_c=8.0,
+    )
+    ov = frozenset({spec_all.w_ctrl_idx[0]})
+    l_ov_anchor, _ = _loss_and_adjoint(
+        spec_all,
+        ds,
+        windows,
+        12,
+        0.5,
+        th0_all,
+        hydraulic_sum_anchor_weight=0.04,
+        active_override=ov,
+    )
+    l_ov_zero, _ = _loss_and_adjoint(
+        spec_all,
+        ds,
+        windows,
+        12,
+        0.5,
+        th0_all,
+        hydraulic_sum_anchor_weight=0.0,
+        active_override=ov,
+    )
+    assert abs(l_ov_anchor - l_ov_zero) < 1e-12
+
+
 
 
 

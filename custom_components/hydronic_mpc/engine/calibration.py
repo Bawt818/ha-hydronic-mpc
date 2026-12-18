@@ -78,7 +78,7 @@ class CalibrationOptions:
     window_stride_hours: int = 24
     warmup_hours: int = 4
     train_fraction: float = 0.70
-    max_elapsed_s: float = 120.0
+    max_elapsed_s: float = 60.0
     target_zones: tuple[str, ...] | None = None
 
 
@@ -918,12 +918,18 @@ def _estimate_whole_house_u_out(
     config: SystemConfig,
     dataset: CalibrationDataset,
     zone_loss_mask: list[list[bool]] | None,
+    *,
+    end_idx: int | None = None,
 ) -> float | None:
     """Estimate whole-house sum(U_out) from clean low-solar energy balance."""
     if not dataset.has_heat_output_sensor or not config.zones:
         return None
     n = len(config.zones)
-    n_steps = len(dataset.timestamps)
+    n_steps = (
+        len(dataset.timestamps)
+        if end_idx is None
+        else max(0, min(len(dataset.timestamps), int(end_idx)))
+    )
     steps_per_hour = max(1, int(round(3600.0 / dataset.dt_s)))
     min_seg_steps = 4 * steps_per_hour
     min_total_steps = 12 * steps_per_hour
@@ -1550,7 +1556,7 @@ def _loss_and_adjoint(
     # Soft log-sum anchor on total active hydraulic weights when always_on_weight > 0
     # to prevent unobserved AOZ heat-stealing without hard per-zone box tightening.
     w_sum_anchor_loss = 0.0
-    if ao_w > 1e-6 and spec.prior_weight_sum > 0.0 and hydraulic_sum_anchor_weight > 0.0:
+    if ao_w > 1e-6 and hydraulic_sum_anchor_weight > 0.0:
         active_ctrl_w = [
             i
             for i, idx in enumerate(spec.w_ctrl_idx)
@@ -1564,8 +1570,11 @@ def _loss_and_adjoint(
         w_active_sum = sum(w_raw[i] for i in active_ctrl_w) + sum(
             wu_raw[u] for u in active_unctrl_w
         )
-        if w_active_sum > 1e-6:
-            diff_w = math.log(w_active_sum / spec.prior_weight_sum)
+        w_prior_sub = sum(spec.slots[spec.w_ctrl_idx[i]].orig_val for i in active_ctrl_w) + sum(
+            spec.slots[spec.w_unctrl_idx[u]].orig_val for u in active_unctrl_w
+        )
+        if w_active_sum > 1e-6 and w_prior_sub > 1e-6:
+            diff_w = math.log(w_active_sum / w_prior_sub)
             w_sum_anchor_loss = hydraulic_sum_anchor_weight * diff_w * diff_w
             d_anchor_dw = 2.0 * hydraulic_sum_anchor_weight * diff_w / w_active_sum
             for i in active_ctrl_w:
@@ -2535,7 +2544,7 @@ def fit_thermal_model(
     )
 
     whole_house_u_target = (
-        _estimate_whole_house_u_out(config, dataset, eff_zone_mask)
+        _estimate_whole_house_u_out(config, dataset, eff_zone_mask, end_idx=split_idx)
         if (not frozen_zones and opts.whole_house_u_anchor_weight > 0.0)
         else None
     )
@@ -2632,7 +2641,9 @@ def fit_thermal_model(
 
     if hit_budget:
         diag.warnings.append(
-            f"Stopped early after {iters_run} iterations to respect {opts.max_elapsed_s:.0f}s time budget."
+            f"Stopped early after {iters_run} iterations to respect {opts.max_elapsed_s:.0f}s time budget "
+            "(slow convergence can indicate mismatched thermal mass priors or a long history window — "
+            "consider shortening the calibration range or adjusting slab/envelope presets)."
         )
 
     zones_out, unctrl_out, couplings_out, solar_mults = _build_calibrated_components(
