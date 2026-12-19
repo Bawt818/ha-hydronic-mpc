@@ -768,38 +768,31 @@ def evaluate_candidates(
                     mod_cop_mult_k = max(1.0, cop_base_k / max(1.0, cop_step_k))
                 energy_w = tuning.price_weight if has_price_var else 0.04
                 cost += energy_w * (eff_th_k * mod_cop_mult_k) * p_frac_k
-            if schedule_enabled:
-                if use_zone_sched:
-                    open_setback_w_k = 0.0
-                    any_other_open = sum(1 for u_val in u_k if u_val) > 1
-                    for i in range(n):
-                        if (
-                            u_k[i]
-                            and eco_hold_k[i]  # type: ignore[index]
-                            and has_setback_i[i]
-                            and prev_ops[i] >= low_k[i]
-                            and not (k < commit_steps and eco_co_open_i[i] and any_other_open)
-                        ):
-                            open_setback_w_k += hyd_w[i]
-                    if open_setback_w_k > 0.0:
-                        cost += 0.012 * (open_setback_w_k * inv_max_ctrl_w)
-                elif (
+            if schedule_enabled and (
+                use_zone_sched
+                or (
                     phase_h[k] == "day"
                     and pv_cov_h[k] < 0.25
                     and hrs_to_ev_h[k] > sync_ramp_h
-                ):
-                    open_setback_w_k = 0.0
-                    any_other_open = sum(1 for u_val in u_k if u_val) > 1
-                    for i in range(n):
-                        if (
-                            u_k[i]
-                            and night_sb_pos[i]
-                            and prev_ops[i] >= low_k[i]
-                            and not (k < commit_steps and eco_co_open_i[i] and any_other_open)
-                        ):
-                            open_setback_w_k += hyd_w[i]
-                    if open_setback_w_k > 0.0:
-                        cost += 0.012 * (open_setback_w_k * inv_max_ctrl_w)
+                )
+            ):
+                open_setback_w_k = 0.0
+                any_other_open = sum(1 for u_val in u_k if u_val) > 1
+                for i in range(n):
+                    is_setback_i = (
+                        bool(eco_hold_k[i] and has_setback_i[i])  # type: ignore[index]
+                        if use_zone_sched
+                        else night_sb_pos[i]
+                    )
+                    if (
+                        u_k[i]
+                        and is_setback_i
+                        and prev_ops[i] >= low_k[i]
+                        and not (k < commit_steps and eco_co_open_i[i] and any_other_open)
+                    ):
+                        open_setback_w_k += hyd_w[i]
+                if open_setback_w_k > 0.0:
+                    cost += 0.012 * (open_setback_w_k * inv_max_ctrl_w)
 
             prev_ops = step_ops
             cand_traj.append(step_ops)
