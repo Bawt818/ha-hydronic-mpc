@@ -74,6 +74,7 @@ from .const import (
 )
 from .engine.duty_cycle import DutyCycleLearner
 from .engine.episodes import GoldenEpisodeLibrary, compute_topology_hash
+from .engine.fallback import build_fallback_decision
 from .engine.gain_persistence import (
     GAIN_PROFILE_SCHEMA_VERSION,
     GainPersistenceProfile,
@@ -142,6 +143,12 @@ class CoordinatorData:
     hp_writes_today: int
     weather: WeatherDiagnostics
     duty_cycle_summary: dict[str, Any] = field(default_factory=dict)
+    fallback_active: bool = False
+    fallback_reason: str = "ok"
+    degraded_zones: list[str] = field(default_factory=list)
+    solver_error: str | None = None
+    consecutive_solver_errors: int = 0
+    last_solver_error_utc: datetime | None = None
 
 
 class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
@@ -228,6 +235,11 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._last_cooling_active: bool = False
         self._last_valid_outdoor_temp: float | None = None
         self._last_valid_ambient_temp: float | None = None
+        self._last_known_zone_temps: dict[str, float] = {}
+        self._consecutive_solver_errors: int = 0
+        self._last_solver_error: str | None = None
+        self._last_solver_error_utc: datetime | None = None
+        self._active_fallback_notification_key: str | None = None
         self._shadow_valves: dict[str, bool] | None = None
         self._shadow_last_change_ts: dict[str, float] = {}
         self._unsub_listeners: list[Callable[[], None]] = []
@@ -502,6 +514,20 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                     self.guided_probe = loaded_guided
             except (KeyError, TypeError, ValueError):
                 self.guided_probe = None
+        raw_last_temps = stored.get("last_known_zone_temps")
+        if isinstance(raw_last_temps, dict):
+            valid_zids = {z.id for z in self.system_config.zones}
+            loaded_temps: dict[str, float] = {}
+            for zid, val in raw_last_temps.items():
+                if str(zid) not in valid_zids:
+                    continue
+                try:
+                    fval = float(val)
+                    if math.isfinite(fval):
+                        loaded_temps[str(zid)] = fval
+                except (TypeError, ValueError):
+                    continue
+            self._last_known_zone_temps = loaded_temps
         self._apply_runtime_zone_overrides()
 
     async def async_save_storage(self) -> None:
@@ -537,6 +563,11 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 "was_comp_on": self._was_comp_on,
                 "dhw_ended_ts": self._dhw_ended_ts,
                 "last_valid_outdoor_temp": self._last_valid_outdoor_temp,
+                "last_known_zone_temps": {
+                    zid: round(float(val), 3)
+                    for zid, val in self._last_known_zone_temps.items()
+                    if math.isfinite(val)
+                },
                 "req_water_temp_ema": self._req_water_temp_ema,
                 "calibration_backup": self.calibration_backup,
                 "last_calibration_meta": self.last_calibration_meta,
@@ -1200,7 +1231,6 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._shadow_valves = dict(decision.recommended_valves)
 
     async def _async_update_data(self) -> CoordinatorData:
-        self._apply_runtime_zone_overrides()
         now_utc = datetime.now(timezone.utc)
         now_ts = now_utc.timestamp()
         dt_s = (
@@ -1340,15 +1370,31 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         if probes_dirty:
             await self.async_save_storage()
 
-        estimates_list = self.observer.predict_and_update(
-            dt_s,
-            telemetry,
-            q_sol_now,
-            q_int_now,
-            q_int_rad=q_int_rad_now,
-            pause_adaptation_zones=set(probe_actions.keys()) if probe_actions else None,
-        )
-        estimates = {e.zone_id: e for e in estimates_list}
+        for z in self.system_config.zones:
+            live_t = telemetry.zone_temps.get(z.id)
+            if live_t is not None and math.isfinite(live_t):
+                self._last_known_zone_temps[z.id] = float(live_t)
+
+        solver_error: str | None = None
+        try:
+            estimates_list = self.observer.predict_and_update(
+                dt_s,
+                telemetry,
+                q_sol_now,
+                q_int_now,
+                q_int_rad=q_int_rad_now,
+                pause_adaptation_zones=set(probe_actions.keys()) if probe_actions else None,
+            )
+            estimates = {e.zone_id: e for e in estimates_list}
+            for z in self.system_config.zones:
+                if telemetry.zone_temps.get(z.id) is None and z.id in estimates:
+                    t_op_est = estimates[z.id].t_operative
+                    if math.isfinite(t_op_est):
+                        self._last_known_zone_temps[z.id] = float(t_op_est)
+        except Exception as err:
+            _LOGGER.exception("Observer failed; activating fallback hysteresis")
+            solver_error = f"Observer {type(err).__name__}: {err}"
+            estimates = self._build_fallback_estimates(telemetry, now_ts)
 
         opt_valves, opt_last_change = self._prepare_optimizer_valves(telemetry.valve_open)
 
@@ -1393,25 +1439,26 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             brine_in_temp=telemetry.brine_in_temp,
             nominal_hp_power_w=self.system_config.tuning.nominal_hp_power_w,
         )
-        self.duty_learner.update(
-            t_out,
-            dt_s,
-            profile,
-            self.system_config.tuning.nominal_hp_power_w,
-            is_heating_now=is_heating_now,
-            is_dhw_now=is_dhw_now,
-            cooling_active=cooling_now,
-            open_ctrl_weight=open_ctrl_w,
-            total_ctrl_heat_weight=total_ctrl_heat_w,
-            mean_op_deficit_c=mean_op_deficit_c,
-            in_setback_ramp=self._last_in_setback_ramp,
-            hp_heat_output_w=telemetry.hp_heat_output_w,
-            flow_in_temp=telemetry.flow_in_temp,
-            flow_out_temp=telemetry.flow_out_temp,
-            has_active_entity=telemetry.has_active_entity,
-            has_status_entity=telemetry.has_status_entity,
-            live_heat_output_w=live_heat_w,
-        )
+        if solver_error is None:
+            self.duty_learner.update(
+                t_out,
+                dt_s,
+                profile,
+                self.system_config.tuning.nominal_hp_power_w,
+                is_heating_now=is_heating_now,
+                is_dhw_now=is_dhw_now,
+                cooling_active=cooling_now,
+                open_ctrl_weight=open_ctrl_w,
+                total_ctrl_heat_weight=total_ctrl_heat_w,
+                mean_op_deficit_c=mean_op_deficit_c,
+                in_setback_ramp=self._last_in_setback_ramp,
+                hp_heat_output_w=telemetry.hp_heat_output_w,
+                flow_in_temp=telemetry.flow_in_temp,
+                flow_out_temp=telemetry.flow_out_temp,
+                has_active_entity=telemetry.has_active_entity,
+                has_status_entity=telemetry.has_status_entity,
+                live_heat_output_w=live_heat_w,
+            )
         if not is_heating_now and not defrost_now:
             self._mid_cycle_closed_ts.clear()
         else:
@@ -1419,37 +1466,87 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 if opt_valves.get(z.id, False):
                     self._mid_cycle_closed_ts.pop(z.id, None)
 
-        zone_schedule_h = await self._build_zone_schedule_horizon(now_utc)
-        decision = self.optimizer.decide(
-            self.system_config,
-            self.observer,
-            telemetry,
-            forecast_steps,
-            opt_valves,
-            opt_last_change,
-            now_ts,
-            season_mode=self.season_mode,
-            hp_write_history=self.hp_write_history,
-            q_int_now=q_int_now,
-            schedule_enabled=self.night_setback_enabled,
-            local_tz_name=getattr(self.hass.config, "time_zone", None),
-            cycle_trim_active=self._cycle_trim_active,
-            cycle_trim_offset_k=self._cycle_trim_offset_k,
-            comp_stopped_ts=self._comp_stopped_ts,
-            zone_schedule_h=zone_schedule_h,
-            adaptive_cold_setback=self.adaptive_cold_setback_enabled,
-            zone_eco_cool=self.zone_eco_targets_cool,
-            zone_presets=self.zone_preset_modes,
-            mid_cycle_closed_ts=self._mid_cycle_closed_ts,
-            prev_required_water_temp_c=self._req_water_temp_ema,
-            tick_dt_s=dt_s,
-            gain_watts_now=gain_watts_now,
-            gain_profiles=self.gain_profiles,
-            duty_learner=self.duty_learner,
-            q_int_rad_now=q_int_rad_now,
-            probe_actions=probe_actions or None,
-            hp_curve_control_enabled=self.hp_curve_control_enabled,
+        # Ignore zones that are turned off (and hub season_mode == "off") for sensor-unavailability alerts
+        degraded_zones = (
+            []
+            if self.season_mode == "off"
+            else [
+                z.id
+                for z in self.system_config.zones
+                if z.hvac_mode != "off"
+                and z.id in estimates
+                and not estimates[z.id].sensor_healthy
+            ]
         )
+
+        zone_schedule_h = await self._build_zone_schedule_horizon(now_utc)
+        if solver_error is None:
+            try:
+                decision = self.optimizer.decide(
+                    self.system_config,
+                    self.observer,
+                    telemetry,
+                    forecast_steps,
+                    opt_valves,
+                    opt_last_change,
+                    now_ts,
+                    season_mode=self.season_mode,
+                    hp_write_history=self.hp_write_history,
+                    q_int_now=q_int_now,
+                    schedule_enabled=self.night_setback_enabled,
+                    local_tz_name=getattr(self.hass.config, "time_zone", None),
+                    cycle_trim_active=self._cycle_trim_active,
+                    cycle_trim_offset_k=self._cycle_trim_offset_k,
+                    comp_stopped_ts=self._comp_stopped_ts,
+                    zone_schedule_h=zone_schedule_h,
+                    adaptive_cold_setback=self.adaptive_cold_setback_enabled,
+                    zone_eco_cool=self.zone_eco_targets_cool,
+                    zone_presets=self.zone_preset_modes,
+                    mid_cycle_closed_ts=self._mid_cycle_closed_ts,
+                    prev_required_water_temp_c=self._req_water_temp_ema,
+                    tick_dt_s=dt_s,
+                    gain_watts_now=gain_watts_now,
+                    gain_profiles=self.gain_profiles,
+                    duty_learner=self.duty_learner,
+                    q_int_rad_now=q_int_rad_now,
+                    probe_actions=probe_actions or None,
+                    hp_curve_control_enabled=self.hp_curve_control_enabled,
+                )
+            except Exception as err:
+                _LOGGER.exception("MPC optimizer failed; activating fallback hysteresis")
+                solver_error = f"Optimizer {type(err).__name__}: {err}"
+
+        if solver_error is not None:
+            self._consecutive_solver_errors += 1
+            self._last_solver_error = solver_error
+            self._last_solver_error_utc = now_utc
+            decision = build_fallback_decision(
+                self.system_config,
+                telemetry,
+                opt_valves,
+                opt_last_change,
+                now_ts,
+                season_mode=self.season_mode,
+                last_known_temps=self._last_known_zone_temps,
+                zone_presets=self.zone_preset_modes,
+                zone_eco_cool=self.zone_eco_targets_cool,
+                degraded_zones=degraded_zones,
+                solver_error=solver_error,
+            )
+        else:
+            self._consecutive_solver_errors = 0
+            self._last_solver_error = None
+
+        fallback_active = bool(solver_error is not None or degraded_zones)
+        if solver_error is not None and degraded_zones:
+            fallback_reason = "sensor_unavailable_and_solver_error"
+        elif solver_error is not None:
+            fallback_reason = "solver_error"
+        elif degraded_zones:
+            fallback_reason = "sensor_unavailable"
+        else:
+            fallback_reason = "ok"
+
         self._last_in_setback_ramp = (
             decision.season_mode == "heating"
             and (
@@ -1472,6 +1569,13 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
 
         self._update_shadow_valves(decision, opt_valves, now_ts)
         await self._apply_decision(decision, telemetry, now_ts)
+
+        await self._async_sync_fallback_notification(
+            fallback_active=fallback_active,
+            fallback_reason=fallback_reason,
+            degraded_zones=degraded_zones,
+            solver_error=solver_error,
+        )
 
         self._update_drift_tracker(now_ts, telemetry.cooling_active)
         self._maybe_schedule_harvest(now_ts, telemetry.cooling_active)
@@ -1521,7 +1625,111 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             hp_writes_today=len(recent_writes),
             weather=weather_diag,
             duty_cycle_summary=duty_summary,
+            fallback_active=fallback_active,
+            fallback_reason=fallback_reason,
+            degraded_zones=degraded_zones,
+            solver_error=solver_error,
+            consecutive_solver_errors=self._consecutive_solver_errors,
+            last_solver_error_utc=self._last_solver_error_utc,
         )
+
+    def _build_fallback_estimates(
+        self,
+        telemetry: TelemetrySnapshot,
+        now_ts: float,
+    ) -> dict[str, ZoneEstimate]:
+        """Build best-effort ZoneEstimate entries when the EKF observer raises."""
+        timeout_s = self.system_config.tuning.sensor_unavailable_timeout_minutes * 60.0
+        prev_estimates = self.data.estimates if self.data is not None else {}
+        out: dict[str, ZoneEstimate] = {}
+        for z in self.system_config.zones:
+            live_t = telemetry.zone_temps.get(z.id)
+            if live_t is not None and math.isfinite(live_t):
+                t_val = float(live_t)
+                healthy = True
+            else:
+                last_seen = self.observer._last_seen_temp_ts.get(z.id, now_ts)
+                healthy = (now_ts - last_seen) <= timeout_s
+                if z.id in self._last_known_zone_temps:
+                    t_val = float(self._last_known_zone_temps[z.id])
+                elif z.id in prev_estimates:
+                    t_val = float(prev_estimates[z.id].t_operative)
+                else:
+                    t_val = float(z.target_heat_c)
+            prev = prev_estimates.get(z.id)
+            out[z.id] = ZoneEstimate(
+                zone_id=z.id,
+                t_air=t_val,
+                t_slab=prev.t_slab if prev is not None else t_val,
+                d_bias_w=prev.d_bias_w if prev is not None else 0.0,
+                t_operative=t_val,
+                solar_gain_w=0.0,
+                ufh_power_w=0.0,
+                internal_gain_w=0.0,
+                u_out_scale=self.observer.u_out_scale.get(z.id, 1.0),
+                solar_mult=self.observer.solar_mult.get(z.id, 1.0),
+                dew_point_c=prev.dew_point_c if prev is not None else None,
+                sensor_healthy=healthy,
+                env_radiant_offset_c=0.0,
+            )
+        return out
+
+    async def _async_sync_fallback_notification(
+        self,
+        *,
+        fallback_active: bool,
+        fallback_reason: str,
+        degraded_zones: list[str],
+        solver_error: str | None,
+    ) -> None:
+        """Create/update or auto-dismiss the persistent notification for fallback mode."""
+        notif_id = f"{DOMAIN}_{self.entry.entry_id}_fallback"
+        key = f"{fallback_reason}|{','.join(degraded_zones)}|{solver_error or ''}"
+        if fallback_active:
+            if key == self._active_fallback_notification_key:
+                return
+            name_map = {z.id: z.name for z in self.system_config.zones}
+            parts: list[str] = []
+            if degraded_zones:
+                names = ", ".join(name_map.get(zid, zid) for zid in degraded_zones)
+                timeout_min = self.system_config.tuning.sensor_unavailable_timeout_minutes
+                parts.append(
+                    f"Room temperature sensor(s) unavailable for more than {timeout_min} min: **{names}**."
+                )
+            if solver_error:
+                parts.append(f"Controller solver/observer error: `{solver_error}`.")
+            band_c = self.system_config.tuning.fallback_hysteresis_c
+            parts.append(
+                f"Affected zone(s) are running automatic ±{band_c:.2f} °C hysteresis fallback "
+                "until normal operation resumes."
+            )
+            title = f"{self.hub_name}: Fallback Mode Active"
+            message = "\n\n".join(parts)
+            try:
+                await self.hass.services.async_call(
+                    "persistent_notification",
+                    "create",
+                    {
+                        "notification_id": notif_id,
+                        "title": title,
+                        "message": message,
+                    },
+                    blocking=False,
+                )
+                self._active_fallback_notification_key = key
+            except Exception:  # pragma: no cover - defensive
+                _LOGGER.debug("Unable to create persistent notification %s", notif_id)
+        elif self._active_fallback_notification_key is not None:
+            try:
+                await self.hass.services.async_call(
+                    "persistent_notification",
+                    "dismiss",
+                    {"notification_id": notif_id},
+                    blocking=False,
+                )
+            except Exception:  # pragma: no cover - defensive
+                _LOGGER.debug("Unable to dismiss persistent notification %s", notif_id)
+            self._active_fallback_notification_key = None
 
     async def _apply_decision(
         self, decision: ControlDecision, telemetry: TelemetrySnapshot, now_ts: float

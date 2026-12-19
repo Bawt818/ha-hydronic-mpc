@@ -180,6 +180,11 @@ _POST_DHW_NUMERIC_SPECS: tuple[tuple[str, float, float, float], ...] = (
     ("post_dhw_bonus", 0.0, 0.25, 0.01),
 )
 
+_FALLBACK_SAFETY_NUMERIC_SPECS: tuple[tuple[str, float, float, float], ...] = (
+    ("sensor_unavailable_timeout_minutes", 5, 360, 5),
+    ("fallback_hysteresis_c", 0.1, 2.0, 0.05),
+)
+
 _EXPERT_WEIGHT_NUMERIC_SPECS: tuple[tuple[str, float, float, float], ...] = (
     ("cold_keep_open_bonus", 0.0, 2.0, 0.02),
     ("min_flow_penalty", 0.0, 2.0, 0.01),
@@ -194,6 +199,7 @@ TUNING_SECTION_KEYS: tuple[str, ...] = (
     "cycle_trim",
     "post_dhw",
     "cooling_safety",
+    "fallback_safety",
     "expert_weights",
 )
 
@@ -1135,6 +1141,9 @@ def tuning_schema(
                 ),
             }
         )
+    fields[vol.Required("fallback_safety")] = collapsed_section(
+        _num_fields(t, _FALLBACK_SAFETY_NUMERIC_SPECS)
+    )
     fields[vol.Required("expert_weights")] = collapsed_section(
         _num_fields(t, _EXPERT_WEIGHT_NUMERIC_SPECS)
     )

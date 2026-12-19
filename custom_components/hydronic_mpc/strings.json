@@ -1025,6 +1025,18 @@
               "dew_point_margin_c": "Cooling Dew-Point Safety Margin (°C)"
             }
           },
+          "fallback_safety": {
+            "name": "Fallback & Sensor Safety",
+            "description": "Automatic hysteresis fallback when a room temperature sensor becomes unavailable or the MPC solver encounters an error.",
+            "data": {
+              "sensor_unavailable_timeout_minutes": "Sensor Unavailable Timeout (minutes)",
+              "fallback_hysteresis_c": "Fallback Hysteresis Half-Band (°C)"
+            },
+            "data_description": {
+              "sensor_unavailable_timeout_minutes": "How long an active room's temperature sensor may remain unavailable before entering hysteresis fallback and raising the Fallback Mode problem alert.",
+              "fallback_hysteresis_c": "Deadband half-width around the room target during hysteresis fallback (opens at target − band, closes at target + band in heating; reversed in cooling)."
+            }
+          },
           "expert_weights": {
             "name": "Expert / Cost Weights",
             "description": "Dimensionless MPC objective penalties and bonuses — leave at defaults unless tuning cycle behavior.",

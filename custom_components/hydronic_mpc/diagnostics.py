@@ -87,6 +87,21 @@ async def async_get_config_entry_diagnostics(
                 if getattr(coordinator, "guided_probe", None) is not None
                 else None
             ),
+            "fallback": {
+                "consecutive_solver_errors": getattr(
+                    coordinator, "_consecutive_solver_errors", 0
+                ),
+                "last_solver_error": getattr(coordinator, "_last_solver_error", None),
+                "last_solver_error_utc": getattr(
+                    coordinator, "_last_solver_error_utc", None
+                ),
+                "active_notification_key": getattr(
+                    coordinator, "_active_fallback_notification_key", None
+                ),
+                "last_known_zone_temps": getattr(
+                    coordinator, "_last_known_zone_temps", {}
+                ),
+            },
         }
     )
     payload["heat_source_profile"] = _json_safe(

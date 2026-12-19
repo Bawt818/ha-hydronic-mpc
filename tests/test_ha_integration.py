@@ -5965,6 +5965,180 @@ def test_direct_target_water_temp_config_actuation_and_sensor_attrs():
     asyncio.run(_run())
 
 
+def test_tuning_fallback_safety_schema_and_coordinator_graceful_degradation():
+    states_map = {
+        "sensor.t_out": ("4.0", {}),
+        "sensor.t_liv": ("20.5", {}),
+        "sensor.t_off": ("unavailable", {}),
+        "switch.liv_1": ("off", {}),
+        "switch.off_1": ("off", {}),
+    }
+
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        cs_mod = importlib.import_module("custom_components.hydronic_mpc.config_schemas")
+        models_mod = importlib.import_module("custom_components.hydronic_mpc.engine.models")
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        bs_mod = importlib.import_module("custom_components.hydronic_mpc.binary_sensor")
+
+        # 1) Tuning schema includes fallback_safety section and TuningConfig clamps values
+        t_dict = models_mod.TuningConfig.from_dict(
+            {"sensor_unavailable_timeout_minutes": 15, "fallback_hysteresis_c": 0.4}
+        ).to_dict()
+        assert t_dict["sensor_unavailable_timeout_minutes"] == 15
+        assert t_dict["fallback_hysteresis_c"] == 0.4
+        assert "fallback_safety" in cs_mod.TUNING_SECTION_KEYS
+        schema = cs_mod.tuning_schema(
+            t_dict,
+            has_curve_ctrl=False,
+            has_cooling=False,
+            heat_source_type="gshp_fixed",
+        )
+        schema_dict = getattr(schema, "schema", schema)
+        assert any(
+            getattr(k, "schema", k) == "fallback_safety" for k in schema_dict
+        )
+
+        # 2) Coordinator graceful degradation: sensor loss, off-zone ignoring, solver error, notifications
+        calls = []
+        hass = HomeAssistant(states_map)
+        hass.data = {}
+
+        async def _fake_call(domain, service, data, blocking=False):
+            calls.append((domain, service, data))
+
+        hass.services.async_call = _fake_call
+        base_data = {
+            "hub_name": "Fallback Hub",
+            "outdoor_temp_entity": "sensor.t_out",
+            "zones": [
+                {
+                    "id": "living",
+                    "name": "Living",
+                    "temp_entity": "sensor.t_liv",
+                    "valve_entities": ["switch.liv_1"],
+                    "hydraulic_weight": 3.0,
+                    "u_out_wk": 120.0,
+                    "target_heat_c": 21.5,
+                    "hvac_mode": "heat",
+                },
+                {
+                    "id": "office",
+                    "name": "Office",
+                    "temp_entity": "sensor.t_off",
+                    "valve_entities": ["switch.off_1"],
+                    "hydraulic_weight": 2.0,
+                    "u_out_wk": 80.0,
+                    "target_heat_c": 21.0,
+                    "hvac_mode": "off",
+                },
+            ],
+            "tuning": {
+                "always_on_weight": 0.0,
+                "min_safe_flow_weight": 0.0,
+                "sensor_unavailable_timeout_minutes": 15,
+                "fallback_hysteresis_c": 0.3,
+            },
+        }
+        entry = ConfigEntry("entry_fb", dict(base_data))
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        coord.shadow_mode = False
+        coord.season_mode = "heat"
+        fb_sensor = bs_mod.HubFallbackProblemBinarySensor(coord, entry)
+
+        # Office sensor unavailable > 15 min, but office is hvac_mode="off" -> ignored!
+        coord.observer._last_seen_temp_ts["office"] = 0.0
+        d_ok = await coord._async_update_data()
+        coord.data = d_ok
+        assert d_ok.fallback_active is False
+        assert d_ok.fallback_reason == "ok"
+        assert d_ok.degraded_zones == []
+        assert fb_sensor.is_on is False
+        assert [c for c in calls if c[0] == "persistent_notification"] == []
+
+        # Living sensor goes unavailable past 15 min -> fallback ON + notification created
+        calls.clear()
+        states_map["sensor.t_liv"] = ("unavailable", {})
+        coord.observer._last_seen_temp_ts["living"] = 0.0
+        d_deg = await coord._async_update_data()
+        coord.data = d_deg
+        assert d_deg.fallback_active is True
+        assert d_deg.fallback_reason == "sensor_unavailable"
+        assert d_deg.degraded_zones == ["living"]
+        assert fb_sensor.is_on is True
+        assert fb_sensor.extra_state_attributes["degraded_zone_names"] == ["Living"]
+        pn_create = [c for c in calls if c[0] == "persistent_notification" and c[1] == "create"]
+        assert len(pn_create) == 1
+
+        # Second identical tick -> NO duplicate notification spam
+        calls.clear()
+        d_deg2 = await coord._async_update_data()
+        coord.data = d_deg2
+        assert [c for c in calls if c[0] == "persistent_notification"] == []
+
+        # Sensor returns -> fallback OFF + auto-dismiss notification
+        calls.clear()
+        states_map["sensor.t_liv"] = ("20.5", {})
+        d_rec = await coord._async_update_data()
+        coord.data = d_rec
+        assert d_rec.fallback_active is False
+        assert fb_sensor.is_on is False
+        pn_dismiss = [c for c in calls if c[0] == "persistent_notification" and c[1] == "dismiss"]
+        assert len(pn_dismiss) == 1
+
+        # Inject optimizer exception -> must NOT raise, runs hysteresis fallback, opens living valve
+        calls.clear()
+        coord.last_valve_change_ts.clear()
+        orig_decide = coord.optimizer.decide
+
+        def _boom_decide(*args, **kwargs):
+            raise RuntimeError("solver exploded")
+
+        coord.optimizer.decide = _boom_decide
+        d_err = await coord._async_update_data()
+        coord.data = d_err
+        assert d_err.fallback_active is True
+        assert d_err.fallback_reason == "solver_error"
+        assert d_err.consecutive_solver_errors == 1
+        assert "solver exploded" in (d_err.solver_error or "")
+        assert d_err.decision.recommended_valves["living"] is True
+        assert d_err.decision.recommended_hp_offset_k is None
+        assert d_err.decision.recommended_target_temp_c is None
+        assert fb_sensor.is_on is True
+        # Actuated valve switch turn_on despite solver error
+        sw_on = [c for c in calls if c[0] == "switch" and c[1] == "turn_on"]
+        assert any(c[2]["entity_id"] == "switch.liv_1" for c in sw_on)
+        assert len([c for c in calls if c[0] == "persistent_notification" and c[1] == "create"]) == 1
+
+        # Inject observer exception -> also caught gracefully
+        calls.clear()
+        coord.optimizer.decide = orig_decide
+        orig_obs = coord.observer.predict_and_update
+
+        def _boom_obs(*args, **kwargs):
+            raise ValueError("singular matrix")
+
+        coord.observer.predict_and_update = _boom_obs
+        d_obs_err = await coord._async_update_data()
+        coord.data = d_obs_err
+        assert d_obs_err.fallback_active is True
+        assert d_obs_err.consecutive_solver_errors == 2
+        assert "singular matrix" in (d_obs_err.solver_error or "")
+
+        # Recover cleanly
+        calls.clear()
+        coord.observer.predict_and_update = orig_obs
+        d_back = await coord._async_update_data()
+        coord.data = d_back
+        assert d_back.fallback_active is False
+        assert d_back.consecutive_solver_errors == 0
+        assert fb_sensor.is_on is False
+        assert len([c for c in calls if c[0] == "persistent_notification" and c[1] == "dismiss"]) == 1
+
+    asyncio.run(_run())
+
+
+
 
 
 
