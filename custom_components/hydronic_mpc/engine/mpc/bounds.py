@@ -7,11 +7,13 @@ import math
 from ..comfort import OperativeTempCoeffs, clamp, prepare_operative_temp_coeffs, zone_window_u_pair
 from ..duty_cycle import DutyCycleLearner
 from ..heat_source import (
+    effective_min_power_w,
     estimate_cop,
     estimate_live_heat_output_w,
     is_defrost_active,
     is_dhw_active,
     is_heating_active,
+    is_in_defrost_band,
 )
 from ..models import SystemConfig, TelemetrySnapshot
 from ..observer import CoupledThermalObserver
@@ -115,6 +117,14 @@ class HeatingContext:
     price_current: float | None = None
     price_horizon_mean: float | None = None
     price_forecast_slots: int = 0
+    has_active_hp_control: bool = False
+    eff_min_hp_power_w: float = 0.0
+    house_net_demand_w: float = 0.0
+    mod_regime_frac: float = 0.0
+    modulation_regime: str = "fixed_speed"
+    in_defrost_band: bool = False
+    thermal_cost_h: list[float] = field(default_factory=list)
+    has_thermal_cost_var: bool = False
 
     def zone_t_op(
         self, i: int, ta_i: float, ts_i: float, t_win: float, t_wall: float
@@ -166,6 +176,7 @@ def build_heating_context(
     duty_learner: DutyCycleLearner | None = None,
     q_int_rad_h: list[list[float]] | None = None,
     probe_zone_ids: set[str] | None = None,
+    hp_curve_control_enabled: bool = False,
 ) -> HeatingContext:
     """Build per-tick heating MPC context from telemetry, observer state, and horizon inputs."""
     n = len(config.zones)
@@ -380,6 +391,56 @@ def build_heating_context(
     )
     is_modulating = profile.is_modulating
     min_hp_power_w = tuning.effective_min_hp_power_w(profile)
+    has_active_hp_control = bool(
+        profile.supports_curve_control
+        and hp_curve_control_enabled
+        and (telemetry.hp_offset_k is not None or telemetry.hp_target_write_temp_c is not None)
+    )
+    in_defrost_band = is_in_defrost_band(profile, telemetry.outdoor_temp)
+    if telemetry.hp_target_temp is not None and 20.0 <= telemetry.hp_target_temp <= 55.0:
+        t_flow_est_0 = float(telemetry.hp_target_temp)
+    elif t_out_h:
+        t_flow_est_0 = clamp(24.0 + 0.55 * max(0.0, 20.0 - t_out_h[0]), 28.0, 45.0)
+    else:
+        t_flow_est_0 = 35.0
+    eff_min_hp_power_w = effective_min_power_w(
+        profile, min_hp_power_w, telemetry.outdoor_temp, t_flow_est_0
+    )
+
+    # House-level net thermal demand (independent of candidate vector & live compressor state)
+    steps_2h = min(n_steps, max(1, 120 // max(10, tuning.step_minutes)))
+    t_out_2h = sum(t_out_h[:steps_2h]) / max(1, steps_2h)
+    ctrl_net_w = 0.0
+    for i, z in enumerate(config.zones):
+        if not eligible[i]:
+            continue
+        loss_i = (
+            u_ctrl_eff[i] * max(0.0, z.target_heat_c - t_out_2h)
+            + max(0.0, z.ambient_coupling_wk) * max(0.0, z.target_heat_c - t_amb)
+        )
+        q_s_2h = 0.8 * (sum(q_sol_h[k][i] for k in range(steps_2h)) / max(1, steps_2h))
+        q_i_2h = 0.9 * (sum(q_int_h[k][i] for k in range(steps_2h)) / max(1, steps_2h)) + z.base_gain_w
+        ctrl_net_w += max(0.0, loss_i - q_s_2h - q_i_2h)
+    ao_open_w = ao_w + open_unctrl_w
+    ao_demand_w = (u_ctrl_sum * (ao_open_w / max(1.0, max_ctrl_w))) * max(0.0, t_curve_ref - t_out_2h)
+    house_net_demand_w = ctrl_net_w + ao_demand_w
+
+    if not is_modulating:
+        mod_regime_frac = 0.0
+        modulation_regime = "fixed_speed"
+    elif eff_min_hp_power_w <= 1e-6:
+        mod_regime_frac = 1.0
+        modulation_regime = "modulating"
+    else:
+        ratio = house_net_demand_w / eff_min_hp_power_w
+        mod_regime_frac = clamp((ratio - 0.85) / 0.30, 0.0, 1.0)
+        if mod_regime_frac >= 0.99:
+            modulation_regime = "modulating"
+        elif mod_regime_frac <= 0.01:
+            modulation_regime = "low_load_batching"
+        else:
+            modulation_regime = "transition"
+
     learner = duty_learner if duty_learner is not None else DutyCycleLearner(profile.source_type)
     cycle_trim_or_offset = (not profile.is_modulating) and (
         tuning.cycle_trim_enabled or telemetry.hp_offset_k is not None
@@ -406,6 +467,30 @@ def build_heating_context(
         commit_steps=commit_steps,
         price_weight=tuning.price_weight,
     )
+
+    has_price_var = price_horizon.has_variation and tuning.price_weight > 0.0
+    cop_factors = (
+        [cop_ref / max(1.0, cop_h[k]) for k in range(n_steps)]
+        if has_cop_variation
+        else [1.0] * n_steps
+    )
+    has_thermal_cost_var = has_price_var or has_cop_variation
+    if has_cop_variation and has_price_var:
+        if price_horizon.source == "binary":
+            cop_mean = sum(cop_factors) / max(1, len(cop_factors))
+            norm_cop = [c / max(1e-6, cop_mean) for c in cop_factors]
+            thermal_cost_h = [price_horizon.factors[k] * norm_cop[k] for k in range(n_steps)]
+        else:
+            raw_th = [price_horizon.factors[k] * cop_factors[k] for k in range(n_steps)]
+            th_mean = sum(raw_th) / max(1, len(raw_th))
+            thermal_cost_h = [v / max(1e-6, th_mean) for v in raw_th]
+    elif has_price_var:
+        thermal_cost_h = list(price_horizon.factors)
+    elif has_cop_variation:
+        cop_mean = sum(cop_factors) / max(1, len(cop_factors))
+        thermal_cost_h = [c / max(1e-6, cop_mean) for c in cop_factors]
+    else:
+        thermal_cost_h = [1.0] * n_steps
 
     return HeatingContext(
         config=config,
@@ -488,6 +573,14 @@ def build_heating_context(
         price_current=price_horizon.ref_price if price_horizon.source == "current_only" else telemetry.price_current,
         price_horizon_mean=price_horizon.ref_price,
         price_forecast_slots=price_horizon.slot_count,
+        has_active_hp_control=has_active_hp_control,
+        eff_min_hp_power_w=eff_min_hp_power_w,
+        house_net_demand_w=house_net_demand_w,
+        mod_regime_frac=mod_regime_frac,
+        modulation_regime=modulation_regime,
+        in_defrost_band=in_defrost_band,
+        thermal_cost_h=thermal_cost_h,
+        has_thermal_cost_var=has_thermal_cost_var,
     )
 
 
@@ -872,50 +965,52 @@ def build_comfort_bounds(ctx: HeatingContext) -> ComfortBounds:
                                 high_h[k][i] = relaxed_hi
                     eco_co_open_i[i] = True
 
-    if ctx.has_cop_variation and ctx.cop_ref > 0.0:
-        for k in range(n_steps):
-            cop_ratio = ctx.cop_h[k] / ctx.cop_ref
-            if cop_ratio > 1.08:
-                for i, z in enumerate(config.zones):
-                    if not ctx.eligible[i]:
-                        continue
-                    if ctx.schedule_enabled and is_eco_hold_h[k][i]:
-                        continue
-                    cop_bump = min(0.45, tuning.hard_overheat_c, 1.5 * (cop_ratio - 1.08))
-                    if cop_bump > 0.0:
-                        high_h[k][i] = max(high_h[k][i], comfort_h[k][i] + cop_bump)
-
     price_precharge_h = [False] * n_steps
+    th_cost_h = ctx.thermal_cost_h if len(ctx.thermal_cost_h) == n_steps else ctx.price_factor_h
+    price_active = ctx.has_price_variation and tuning.price_weight > 0.0
+    max_pre_c = max(
+        tuning.price_precharge_max_c if price_active else 0.0,
+        0.45 if ctx.has_cop_variation else 0.0,
+    )
     if (
-        ctx.has_price_variation
-        and tuning.price_weight > 0.0
-        and tuning.price_precharge_max_c > 0.0
-        and len(ctx.price_factor_h) == n_steps
+        ctx.has_thermal_cost_var
+        and max_pre_c > 0.0
+        and len(th_cost_h) == n_steps
     ):
         for k in range(n_steps):
-            pf_k = ctx.price_factor_h[k]
-            if ctx.price_source == "binary":
-                price_precharge_h[k] = pf_k <= 0.85
-            elif pf_k <= 0.85:
+            th_k = th_cost_h[k]
+            if ctx.price_source == "binary" and not ctx.has_cop_variation:
+                price_precharge_h[k] = th_k <= 0.85
+            elif (not price_active) and ctx.has_cop_variation:
+                cop_ratio = ctx.cop_h[k] / max(0.1, ctx.cop_ref)
+                price_precharge_h[k] = cop_ratio > 1.08 or th_k <= 0.92
+            elif th_k <= 0.85:
                 has_future_spike = any(
-                    ctx.price_factor_h[j] >= pf_k + 0.15 for j in range(k + 1, n_steps)
+                    th_cost_h[j] >= th_k + 0.15 for j in range(k + 1, n_steps)
                 )
-                price_precharge_h[k] = pf_k <= 0.05 or has_future_spike
+                price_precharge_h[k] = th_k <= 0.05 or has_future_spike
 
         price_peak_high = [0.0] * n
         for k in range(n_steps):
-            cheapness_k = (
-                clamp((1.0 - ctx.price_factor_h[k]) / 0.5, 0.0, 1.0)
-                if price_precharge_h[k]
-                else 0.0
-            )
+            if price_precharge_h[k]:
+                if price_active:
+                    cheapness_k = clamp((1.0 - th_cost_h[k]) / 0.5, 0.0, 1.0)
+                    bump_raw = max_pre_c * cheapness_k
+                else:
+                    cop_ratio = ctx.cop_h[k] / max(0.1, ctx.cop_ref)
+                    bump_raw = max(
+                        1.5 * max(0.0, cop_ratio - 1.08),
+                        max_pre_c * clamp((0.95 - th_cost_h[k]) / 0.40, 0.0, 1.0),
+                    )
+            else:
+                bump_raw = 0.0
             for i in range(n):
                 if not ctx.eligible[i]:
                     continue
                 if ctx.schedule_enabled and (is_eco_hold_h[k][i] or is_down_1h_h[k][i]):
                     continue
                 if price_precharge_h[k]:
-                    bump = min(tuning.price_precharge_max_c * cheapness_k, tuning.hard_overheat_c)
+                    bump = min(max_pre_c, bump_raw, tuning.hard_overheat_c)
                     cand_hi = comfort_h[k][i] + bump
                     if cand_hi > high_h[k][i]:
                         high_h[k][i] = cand_hi

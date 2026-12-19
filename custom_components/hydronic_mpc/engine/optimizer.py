@@ -147,6 +147,7 @@ class HydronicMPCOptimizer:
         duty_learner: DutyCycleLearner | None = None,
         q_int_rad_now: dict[str, float] | None = None,
         probe_actions: dict[str, ZoneProbeAction] | None = None,
+        hp_curve_control_enabled: bool = False,
     ) -> ControlDecision:
         t_start = time.perf_counter()
         n = len(config.zones)
@@ -250,6 +251,7 @@ class HydronicMPCOptimizer:
             duty_learner=duty_learner,
             q_int_rad_h=q_int_rad_h,
             probe_actions=probe_actions,
+            hp_curve_control_enabled=hp_curve_control_enabled,
         )
 
     def _decide_cooling(
@@ -311,6 +313,7 @@ class HydronicMPCOptimizer:
         duty_learner: DutyCycleLearner | None = None,
         q_int_rad_h: list[list[float]] | None = None,
         probe_actions: dict[str, ZoneProbeAction] | None = None,
+        hp_curve_control_enabled: bool = False,
     ) -> ControlDecision:
         ctx = build_heating_context(
             config,
@@ -332,10 +335,12 @@ class HydronicMPCOptimizer:
             duty_learner=duty_learner,
             q_int_rad_h=q_int_rad_h,
             probe_zone_ids=set(probe_actions.keys()) if probe_actions else None,
+            hp_curve_control_enabled=hp_curve_control_enabled,
         )
         bounds = build_comfort_bounds(ctx)
 
         if ctx.is_defrost_now:
+            tuning = config.tuning
             pad_prios_0 = [bounds.high_h[0][i] - ctx.cur_ops[i] for i in range(len(config.zones))]
             defrost_vec = [
                 bool(
@@ -351,9 +356,17 @@ class HydronicMPCOptimizer:
                 )
                 for i, z in enumerate(config.zones)
             ]
-            if ctx.eff_ctrl_safe_w > 1e-6:
+            defrost_min_w = max(
+                ctx.eff_ctrl_safe_w,
+                (
+                    max(0.0, tuning.min_active_flow_weight - ctx.ao_w - ctx.open_unctrl_w)
+                    if tuning.heat_source_profile.is_air_source
+                    else 0.0
+                ),
+            )
+            if defrost_min_w > 1e-6:
                 defrost_vec = _pad_to_safe_flow(
-                    defrost_vec, config, ctx.eligible, ctx.eff_ctrl_safe_w, pad_prios_0
+                    defrost_vec, config, ctx.eligible, defrost_min_w, pad_prios_0
                 )
             final_valves = apply_unhealthy_fallback(ctx, defrost_vec)
             coast_peaks, _ = run_coast_rollout(ctx, bounds)
@@ -395,9 +408,13 @@ class HydronicMPCOptimizer:
                 coast_6h_peak_c=coast_map,
                 zone_reasons=zone_reasons,
                 thermal_demand=any(final_valves.values()) or (ctx.open_unctrl_w > 1e-6),
-                min_safe_flow_active=bool(ctx.eff_ctrl_safe_w > 1e-6 and any(final_valves.values())),
+                min_safe_flow_active=bool(defrost_min_w > 1e-6 and any(final_valves.values())),
                 open_controlled_weight=round(open_w, 3),
                 open_uncontrolled_weight=round(ctx.open_unctrl_w, 3),
+                modulation_regime=ctx.modulation_regime,
+                mod_regime_frac=round(ctx.mod_regime_frac, 3),
+                effective_min_hp_power_w=round(ctx.eff_min_hp_power_w, 1),
+                thermal_cost_factor_now=round(ctx.thermal_cost_h[0], 3) if ctx.thermal_cost_h else 1.0,
             )
 
         pad_prios_0 = [bounds.high_h[0][i] - ctx.cur_ops[i] for i in range(len(config.zones))]
@@ -589,6 +606,10 @@ class HydronicMPCOptimizer:
             price_horizon_mean=ctx.price_horizon_mean,
             price_source=ctx.price_source,
             price_forecast_slots=ctx.price_forecast_slots,
+            modulation_regime=ctx.modulation_regime,
+            mod_regime_frac=round(ctx.mod_regime_frac, 3),
+            effective_min_hp_power_w=round(ctx.eff_min_hp_power_w, 1),
+            thermal_cost_factor_now=round(ctx.thermal_cost_h[0], 3) if ctx.thermal_cost_h else 1.0,
         )
 
 

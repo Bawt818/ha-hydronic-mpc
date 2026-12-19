@@ -2562,6 +2562,189 @@ def test_zone_steady_heat_w_includes_ambient_coupling():
     assert abs(q_warm - 290.0) < 1e-9
 
 
+def test_unified_ashp_cop_price_thermal_cost_and_regimes():
+    from datetime import timedelta
+    from engine.models import PricePoint
+
+    z1 = ZoneConfig(
+        id="living",
+        name="Living",
+        temp_entity="sensor.t_liv",
+        valve_entities=["switch.v_liv"],
+        hydraulic_weight=4.0,
+        u_out_wk=120.0,
+        target_heat_c=21.0,
+    )
+    z2 = ZoneConfig(
+        id="bed",
+        name="Bedroom",
+        temp_entity="sensor.t_bed",
+        valve_entities=["switch.v_bed"],
+        hydraulic_weight=2.0,
+        u_out_wk=60.0,
+        target_heat_c=21.0,
+    )
+    cfg = SystemConfig(
+        latitude=52.23,
+        longitude=21.01,
+        zones=[z1, z2],
+        tuning=TuningConfig(
+            heat_source_type="ashp_inverter",
+            nominal_hp_power_w=10000.0,
+            min_hp_power_w=2500.0,
+            always_on_weight=0.0,
+            price_weight=0.08,
+            price_precharge_max_c=0.5,
+        ),
+    )
+    obs = CoupledThermalObserver(cfg, {"living": 21.0, "bed": 21.0})
+    t0 = datetime(2026, 1, 15, 3, 0, tzinfo=timezone.utc)
+    hours = [((t0 + timedelta(minutes=30 * k)).hour + (t0 + timedelta(minutes=30 * k)).minute / 60.0) for k in range(24)]
+
+    # Cold night (-8 C) -> warm afternoon (+12 C) -> cold evening (-8 C)
+    t_out_h = [-8.0 if (k < 10 or k >= 18) else 12.0 for k in range(24)]
+
+    # Quadrant test: when price spike (2.40 vs 0.80 = 3x) dominates COP gain (+12C vs -8C ~ 2x),
+    # warm afternoon spike must NOT precharge.
+    prices = [
+        PricePoint(
+            start_utc=t0 + timedelta(minutes=30 * k),
+            end_utc=t0 + timedelta(minutes=30 * (k + 1)),
+            price=(0.80 if (k < 10 or k >= 18) else 2.40),
+        )
+        for k in range(24)
+    ]
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.0, "bed": 21.0},
+        zone_humidities={"living": 45.0, "bed": 45.0},
+        valve_open={"living": True, "bed": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=None,
+        flow_in_temp=35.0,
+        flow_out_temp=30.0,
+        outdoor_temp=-8.0,
+        price_source="forecast",
+        price_current=0.80,
+        price_forecast=prices,
+    )
+    ctx_cold = build_heating_context(
+        cfg, obs, tel, t_out_h, [[0.0, 0.0]] * 24, [[0.0, 0.0]] * 24, 0.0, hours, [0.0] * 24,
+        False, {"living": True, "bed": False}, {"living": 0.0, "bed": 0.0}, t0.timestamp(),
+    )
+    bounds_cold = build_comfort_bounds(ctx_cold)
+    # Cold night net demand >> P_min -> Regime A ("modulating")
+    assert ctx_cold.modulation_regime == "modulating"
+    assert ctx_cold.mod_regime_frac == 1.0
+    assert ctx_cold.has_thermal_cost_var is True
+    # Cheap price (0.80) at freezing COP vs expensive (1.60) at high COP -> warm afternoon spike must not precharge
+    assert bounds_cold.price_precharge_h[12] is False
+
+    # Now flip: cheap (+12C warm afternoon) vs expensive (-8C cold night/evening) -> warm afternoon MUST precharge
+    prices_good = [
+        PricePoint(
+            start_utc=t0 + timedelta(minutes=30 * k),
+            end_utc=t0 + timedelta(minutes=30 * (k + 1)),
+            price=(1.50 if (k < 10 or k >= 18) else 0.70),
+        )
+        for k in range(24)
+    ]
+    tel_good = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.0, "bed": 21.0},
+        zone_humidities={"living": 45.0, "bed": 45.0},
+        valve_open={"living": True, "bed": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=None,
+        flow_in_temp=35.0,
+        flow_out_temp=30.0,
+        outdoor_temp=-8.0,
+        price_source="forecast",
+        price_current=1.50,
+        price_forecast=prices_good,
+    )
+    ctx_good = build_heating_context(
+        cfg, obs, tel_good, t_out_h, [[0.0, 0.0]] * 24, [[0.0, 0.0]] * 24, 0.0, hours, [0.0] * 24,
+        False, {"living": True, "bed": False}, {"living": 0.0, "bed": 0.0}, t0.timestamp(),
+    )
+    bounds_good = build_comfort_bounds(ctx_good)
+    assert ctx_good.thermal_cost_h[12] < ctx_good.thermal_cost_h[0] * 0.45
+    assert bounds_good.price_precharge_h[12] is True
+    assert bounds_good.high_h[12][0] > 21.3
+
+    # Mild shoulder season (+14 C, high P_min) -> Regime B ("low_load_batching")
+    tel_mild = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.0, "bed": 21.0},
+        zone_humidities={"living": 45.0, "bed": 45.0},
+        valve_open={"living": False, "bed": False},
+        compressor_on=False,
+        hp_status="idle",
+        hp_heat_output_w=None,
+        flow_in_temp=None,
+        flow_out_temp=None,
+        outdoor_temp=14.0,
+    )
+    ctx_mild = build_heating_context(
+        cfg, obs, tel_mild, [14.0] * 24, [[0.0, 0.0]] * 24, [[0.0, 0.0]] * 24, 0.0, hours, [0.0] * 24,
+        False, {"living": False, "bed": False}, {"living": 0.0, "bed": 0.0}, t0.timestamp(),
+    )
+    assert ctx_mild.modulation_regime == "low_load_batching"
+    assert ctx_mild.mod_regime_frac == 0.0
+    assert ctx_mild.eff_min_hp_power_w > 2500.0
+
+
+def test_ashp_no_buffer_defrost_pads_to_min_active_flow():
+    from datetime import timedelta
+    from engine.optimizer import HydronicMPCOptimizer
+    from engine.models import ForecastStep
+
+    z1 = ZoneConfig(
+        id="living", name="Living", temp_entity="sensor.t_liv", valve_entities=["switch.v_liv"], hydraulic_weight=3.0
+    )
+    z2 = ZoneConfig(
+        id="bath", name="Bath", temp_entity="sensor.t_bath", valve_entities=["switch.v_bath"], hydraulic_weight=1.0
+    )
+    cfg = SystemConfig(
+        latitude=52.23,
+        longitude=21.01,
+        zones=[z1, z2],
+        tuning=TuningConfig(
+            heat_source_type="ashp_inverter",
+            nominal_hp_power_w=10000.0,
+            always_on_weight=0.0,
+            min_safe_flow_weight=0.0,
+            min_active_flow_weight=2.5,
+        ),
+    )
+    t0 = datetime(2026, 1, 15, 6, 0, tzinfo=timezone.utc)
+    obs = CoupledThermalObserver(cfg, {"living": 20.5, "bath": 20.5})
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 20.5, "bath": 20.5},
+        zone_humidities={"living": 45.0, "bath": 45.0},
+        valve_open={"living": False, "bath": True},
+        compressor_on=True,
+        hp_status="defrost",
+        hp_heat_output_w=None,
+        flow_in_temp=None,
+        flow_out_temp=None,
+        hp_defrost_on=True,
+        outdoor_temp=0.0,
+    )
+    fcast = [ForecastStep(timestamp_utc=t0 + timedelta(hours=k), outdoor_temp=0.0) for k in range(12)]
+    dec = HydronicMPCOptimizer().decide(
+        cfg, obs, tel, fcast, {"living": False, "bath": True}, {"living": 0.0, "bath": 0.0}, t0.timestamp()
+    )
+    assert dec.reason == "defrost_hold"
+    assert dec.recommended_valves["bath"] is True
+    assert dec.recommended_valves["living"] is True
+    assert dec.open_controlled_weight >= 2.5
+    assert dec.min_safe_flow_active is True
+
+
 
 
 

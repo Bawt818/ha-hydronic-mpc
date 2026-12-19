@@ -305,6 +305,8 @@ class TuningConfig:
     hp_suppress_offset_k: float = -2.0
     hp_boost_offset_k: float = 0.5
     hp_water_temp_margin_k: float = 0.0
+    hp_min_water_temp_c: float = 22.0
+    hp_max_water_temp_c: float = 40.0
     evening_start_hour: float = 17.5
     night_start_hour: float = 23.5
     morning_end_hour: float = 9.0
@@ -414,6 +416,13 @@ class TuningConfig:
         kwargs["hp_water_temp_margin_k"] = max(
             -3.0, min(3.0, float(kwargs["hp_water_temp_margin_k"]))
         )
+        kwargs["hp_min_water_temp_c"] = max(
+            18.0, min(35.0, float(kwargs["hp_min_water_temp_c"]))
+        )
+        kwargs["hp_max_water_temp_c"] = max(
+            kwargs["hp_min_water_temp_c"] + 1.0,
+            min(55.0, float(kwargs["hp_max_water_temp_c"])),
+        )
         kwargs["cycle_fatigue_half_life_minutes"] = max(
             5, int(kwargs["cycle_fatigue_half_life_minutes"])
         )
@@ -511,6 +520,7 @@ class TelemetrySnapshot:
     brine_in_temp: float | None = None
     hp_target_temp: float | None = None
     hp_target_temp_unavailable: bool = False
+    hp_target_write_temp_c: float | None = None
     seconds_since_dhw_end: float | None = None
     uncontrolled_valve_open: dict[str, bool] = field(default_factory=dict)
     solar_override_wm2: float | None = None
@@ -593,3 +603,8 @@ class ControlDecision:
     price_horizon_mean: float | None = None
     price_source: str = "disabled"
     price_forecast_slots: int = 0
+    recommended_target_temp_c: float | None = None
+    modulation_regime: str = "fixed_speed"
+    mod_regime_frac: float = 0.0
+    effective_min_hp_power_w: float = 0.0
+    thermal_cost_factor_now: float = 1.0
