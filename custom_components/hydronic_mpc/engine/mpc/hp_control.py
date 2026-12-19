@@ -921,7 +921,7 @@ def _compute_direct_target_temp(
         )
 
     is_lowering = target_c < cur_target_c
-    allowed = is_lowering or budget_ok or can_enter_offset
+    allowed = budget_ok or (is_lowering and max_overheat > 0.3)
     if not allowed:
         return HpControlResult(
             recommended_offset_k=None,

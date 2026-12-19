@@ -736,7 +736,7 @@ def evaluate_candidates(
                 if apply_mod_cop_penalty and t_flow_base_h is not None:
                     open_w_k = ao_unctrl_w
                     avail_w_k = ao_unctrl_w
-                    total_step_q_w = 0.0
+                    total_step_q_w = ao_unctrl_w * ctx.q_per_w_h[k]
                     for i in range(n):
                         if u_k[i]:
                             open_w_k += hyd_w[i]

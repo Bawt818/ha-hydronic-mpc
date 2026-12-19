@@ -5926,6 +5926,24 @@ def test_direct_target_water_temp_config_actuation_and_sensor_attrs():
         assert num_calls[0][2]["entity_id"] == "number.hp_target"
         assert num_calls[0][2]["value"] == 33.5
 
+        # Clamped no-op at entity min (25.0) skips service call and does not burn write budget
+        calls.clear()
+        states_map["number.hp_target"] = ("25.0", {"min": 25.0, "max": 33.5})
+        data_at_min = await coord._async_update_data()
+        calls.clear()
+        writes_before = len(coord.hp_write_history)
+        dec_low = models_mod.ControlDecision(
+            season_mode="heating",
+            recommended_valves={"living": True},
+            dew_point_locked={"living": False},
+            predicted_6h_peak_c={"living": 21.2},
+            active_flow_fraction=1.0,
+            recommended_target_temp_c=22.0,
+        )
+        await coord._apply_decision(dec_low, data_at_min.telemetry, 1100.0)
+        assert [c for c in calls if c[0] == "number" and c[1] == "set_value"] == []
+        assert len(coord.hp_write_history) == writes_before
+
         # 3) Hub sensor attributes expose new diagnostic fields
         coord.data = coord_mod.CoordinatorData(
             estimates=data.estimates,

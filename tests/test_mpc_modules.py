@@ -2933,6 +2933,27 @@ def test_direct_target_water_temp_control_and_ashp_frost_boost_cap():
     assert res_no_boost.recommended_target_temp_c is not None
     assert res_no_boost.recommended_target_temp_c < 32.0
 
+    # 4) Daily write budget blocks non-overheat downward writes in direct target mode,
+    #    but still allows genuine overheat (max_overheat > 0.3) downward override.
+    exhausted_history = [now_ts - (3600.0 * (i + 1)) for i in range(12)]
+    res_budget_blocked = compute_hp_offset_control(
+        cfg, tel_direct, [21.0], [20.7], [21.3], now_ts, exhausted_history,
+        all_open_valves={"living": True}, demand_open_valves={"living": True},
+        cur_ops=[20.8], required_water_temp_c=28.0, demand_open_w=4.0,
+        is_heating_now=True,
+    )
+    assert res_budget_blocked.recommended_target_temp_c is None
+    assert res_budget_blocked.reason == "daily_budget_reached"
+
+    res_overheat_allowed = compute_hp_offset_control(
+        cfg, tel_direct, [21.8], [20.7], [21.3], now_ts, exhausted_history,
+        all_open_valves={"living": True}, demand_open_valves={"living": True},
+        cur_ops=[21.4], required_water_temp_c=28.0, demand_open_w=4.0,
+        is_heating_now=True,
+    )
+    assert res_overheat_allowed.recommended_target_temp_c is not None
+    assert res_overheat_allowed.recommended_target_temp_c < 30.0
+
 
 
 

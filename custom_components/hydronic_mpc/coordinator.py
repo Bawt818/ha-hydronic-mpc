@@ -1530,10 +1530,11 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             self._cycle_trim_active = False
             self._cycle_trim_offset_k = None
             _LOGGER.debug(
-                "Shadow mode active — recommended valves=%s reason=%s hp_offset=%s (%s)",
+                "Shadow mode active — recommended valves=%s reason=%s hp_offset=%s hp_target=%s (%s)",
                 decision.recommended_valves,
                 decision.reason,
                 decision.recommended_hp_offset_k,
+                decision.recommended_target_temp_c,
                 decision.hp_control_reason,
             )
             return
@@ -1595,17 +1596,22 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                         val = min(float(attrs["max"]), val)
                     except (TypeError, ValueError):
                         pass
-                await self.hass.services.async_call(
-                    "number",
-                    "set_value",
-                    {
-                        "entity_id": target_write_entity,
-                        "value": round(val, 1),
-                    },
-                    blocking=True,
-                )
-                self.hp_write_history.append(now_ts)
-                need_save = True
+                clamped_val = round(val, 1)
+                if (
+                    telemetry.hp_target_write_temp_c is None
+                    or abs(clamped_val - telemetry.hp_target_write_temp_c) >= 0.45
+                ):
+                    await self.hass.services.async_call(
+                        "number",
+                        "set_value",
+                        {
+                            "entity_id": target_write_entity,
+                            "value": clamped_val,
+                        },
+                        blocking=True,
+                    )
+                    self.hp_write_history.append(now_ts)
+                    need_save = True
             elif (
                 corr_entity
                 and corr_available
