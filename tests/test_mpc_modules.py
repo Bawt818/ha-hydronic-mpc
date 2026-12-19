@@ -3001,6 +3001,74 @@ def test_predicted_trajectory_length_and_step():
     assert len(dec.predicted_trajectory_c["living"]) == expected_steps + 1
 
 
+def test_compute_pv_surplus_dhw_battery_and_live_elec_power():
+    """DHW must not add back HP draw; zero-export battery must cap at pv - baseload."""
+    from datetime import datetime, timezone
+    from engine.mpc.horizon import compute_pv_surplus_now
+    from engine.models import TelemetrySnapshot, TuningConfig
+
+    t0 = datetime(2026, 12, 19, 11, 40, tzinfo=timezone.utc)
+    tuning = TuningConfig(
+        heat_source_type="gshp_fixed",
+        pv_baseload_w=500.0,
+        pv_hp_elec_power_w=2000.0,
+    )
+
+    def _tel(**kw):
+        base = dict(
+            timestamp_utc=t0,
+            outdoor_temp=5.0,
+            zone_temps={"living": 21.0},
+            zone_humidities={},
+            valve_open={"living": True},
+            hp_heat_output_w=0.0,
+            flow_in_temp=30.0,
+            flow_out_temp=26.0,
+            compressor_on=False,
+            hp_status="no_request",
+        )
+        base.update(kw)
+        return TelemetrySnapshot(**base)
+
+    # 1) DHW active with grid import (-380 W): must report 0 W surplus (not +1510 W).
+    tel_dhw = _tel(
+        compressor_on=True,
+        hp_status="hot_water",
+        grid_export_w=-380.0,
+        pv_power_w=1510.0,
+    )
+    assert compute_pv_surplus_now(tel_dhw, tuning) == 0.0
+
+    # 2) Zero-export battery with heating ON: cap at pv_power_w - pv_baseload_w (800 - 500 = 300 W).
+    tel_zero_exp = _tel(
+        compressor_on=True,
+        hp_status="heating",
+        grid_export_w=0.0,
+        pv_power_w=800.0,
+    )
+    assert compute_pv_surplus_now(tel_zero_exp, tuning) == 300.0
+
+    # 3) Real export exceeding pv_power_w - pv_baseload_w is preserved verbatim.
+    tel_real_exp = _tel(
+        compressor_on=False,
+        hp_status="no_request",
+        grid_export_w=2000.0,
+        pv_power_w=2200.0,
+    )
+    assert compute_pv_surplus_now(tel_real_exp, tuning) == 2000.0
+
+    # 4) Live hp_elec_power_w is preferred over static pv_hp_elec_power_w during heating.
+    tel_live_elec = _tel(
+        compressor_on=True,
+        hp_status="heating",
+        grid_export_w=100.0,
+        pv_power_w=3000.0,
+        hp_elec_power_w=1200.0,
+    )
+    assert compute_pv_surplus_now(tel_live_elec, tuning) == 1300.0
+
+
+
 
 
 
