@@ -280,14 +280,20 @@ def _hub_required_water_temp_attrs(
         "hp_target_temp_c": (
             round(tel.hp_target_temp, 1) if tel.hp_target_temp is not None else None
         ),
-        "hp_offset_k": tel.hp_offset_k,
+        "hp_offset_k": (
+            round(tel.hp_offset_k, 2) if tel.hp_offset_k is not None else None
+        ),
         "hp_base_offset_k": dec.hp_base_offset_k,
         "hp_pulse_offset_k": dec.hp_pulse_offset_k,
-        "recommended_hp_offset_k": dec.recommended_hp_offset_k,
+        "recommended_hp_offset_k": (
+            round(dec.recommended_hp_offset_k, 2)
+            if dec.recommended_hp_offset_k is not None
+            else None
+        ),
         "recommended_target_temp_c": dec.recommended_target_temp_c,
         "modulation_regime": dec.modulation_regime,
-        "mod_regime_frac": dec.mod_regime_frac,
-        "effective_min_hp_power_w": dec.effective_min_hp_power_w,
+        "mod_regime_frac": round(dec.mod_regime_frac, 3),
+        "effective_min_hp_power_w": round(dec.effective_min_hp_power_w, 1),
         "thermal_cost_factor_now": dec.thermal_cost_factor_now,
         "cycle_fatigue_min": tel.cycle_fatigue_min,
         "cycle_trim_active": dec.cycle_trim_active,

@@ -18,6 +18,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import PRESET_COMFORT, PRESET_ECO, PRESET_MODES
 from .coordinator import HydronicMPCCoordinator
+from .engine.heat_source import is_defrost_active, is_heating_active
 from .engine.models import ZoneConfig
 
 
@@ -37,6 +38,7 @@ class HydronicZoneClimate(CoordinatorEntity[HydronicMPCCoordinator], ClimateEnti
     """Coupled MPC thermostat representing a controlled UFH zone."""
 
     _attr_has_entity_name = True
+    _unrecorded_attributes = frozenset({"forecast"})
     _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_target_temperature_step = 0.1
     _attr_min_temp = 15.0
@@ -103,7 +105,23 @@ class HydronicZoneClimate(CoordinatorEntity[HydronicMPCCoordinator], ClimateEnti
         is_open = valve_rec if not self.coordinator.shadow_mode else valve_actual
         if data.decision.season_mode == "cooling":
             return HVACAction.COOLING if is_open else HVACAction.IDLE
-        if is_open and data.telemetry.compressor_on and data.telemetry.hp_status.lower() == "heating":
+        profile = self.coordinator.system_config.tuning.heat_source_profile
+        tel = data.telemetry
+        defrost_now = is_defrost_active(
+            profile, defrost_on=tel.hp_defrost_on, hp_status=tel.hp_status
+        )
+        heating_now = is_heating_active(
+            profile,
+            active_on=tel.compressor_on,
+            hp_status=tel.hp_status,
+            has_active_entity=tel.has_active_entity,
+            has_status_entity=tel.has_status_entity,
+            cooling_active=tel.cooling_active,
+            defrost_active=defrost_now,
+            flow_in_temp=tel.flow_in_temp,
+            flow_out_temp=tel.flow_out_temp,
+        )
+        if is_open and heating_now:
             return HVACAction.HEATING
         return HVACAction.IDLE
 
@@ -148,10 +166,13 @@ class HydronicZoneClimate(CoordinatorEntity[HydronicMPCCoordinator], ClimateEnti
             "sensor_healthy": est.sensor_healthy,
             "schedule_phase": data.decision.schedule_phase,
             "preset_mode": self.preset_mode,
-            "eco_temperature_c": self.coordinator.get_zone_preset_temp(
-                self._zone_id,
-                "cool" if self.hvac_mode == HVACMode.COOL else "heat",
-                PRESET_ECO,
+            "eco_temperature_c": round(
+                self.coordinator.get_zone_preset_temp(
+                    self._zone_id,
+                    "cool" if self.hvac_mode == HVACMode.COOL else "heat",
+                    PRESET_ECO,
+                ),
+                1,
             ),
             "schedule_source": self.coordinator.zone_schedule_sources.get(self._zone_id),
             "next_schedule_change": self.coordinator.zone_next_schedule_change.get(self._zone_id),
