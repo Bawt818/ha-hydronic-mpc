@@ -113,7 +113,7 @@ Hydronic Coupled MPC creates **one central Hub device** and **one Device per con
 
 ## Dashboard Examples
 
-Replace `hydronic_coupled_mpc` and `living_room` below with your actual hub and zone entity IDs.
+Replace `mpc` and `living_room` below with your actual hub and zone entity IDs.
 
 ### 1. Hub Control & Diagnostics (Native Home Assistant Cards)
 
@@ -123,24 +123,24 @@ cards:
   - type: entities
     title: Hydronic MPC Hub Controls
     entities:
-      - entity: switch.hydronic_coupled_mpc_shadow_mode_log_only
-      - entity: switch.hydronic_coupled_mpc_allow_bounded_heat_pump_curve_nudge
-      - entity: switch.hydronic_coupled_mpc_schedule_pv_optimization
-      - entity: switch.hydronic_coupled_mpc_adaptive_cold_weather_setback
-      - entity: select.hydronic_coupled_mpc_season_mode
+      - entity: switch.mpc_shadow_mode_log_only
+      - entity: switch.mpc_allow_bounded_heat_pump_curve_nudge
+      - entity: switch.mpc_schedule_pv_optimization
+      - entity: switch.mpc_adaptive_cold_weather_setback
+      - entity: select.mpc_season_mode
 
   - type: entities
     title: Hub Health & Observer Accuracy
     entities:
-      - entity: binary_sensor.hydronic_coupled_mpc_thermal_demand
-      - entity: sensor.hydronic_coupled_mpc_active_hydraulic_flow_fraction
-      - entity: sensor.hydronic_coupled_mpc_weather_forecast_status
-      - entity: sensor.hydronic_coupled_mpc_schedule_pv_status
-      - entity: sensor.hydronic_coupled_mpc_required_water_temperature
-      - entity: sensor.hydronic_coupled_mpc_heat_pump_curve_writes_last_24h
-      - entity: sensor.hydronic_coupled_mpc_observer_rolling_prediction_mae
-      - entity: sensor.hydronic_coupled_mpc_open_loop_prediction_mae_1h
-      - entity: sensor.hydronic_coupled_mpc_open_loop_prediction_mae_4h
+      - entity: binary_sensor.mpc_thermal_demand
+      - entity: sensor.mpc_active_hydraulic_flow_fraction
+      - entity: sensor.mpc_weather_forecast_status
+      - entity: sensor.mpc_schedule_pv_status
+      - entity: sensor.mpc_required_water_temperature
+      - entity: sensor.mpc_heat_pump_curve_writes_last_24h
+      - entity: sensor.mpc_observer_rolling_prediction_mae
+      - entity: sensor.mpc_open_loop_prediction_mae_1h
+      - entity: sensor.mpc_open_loop_prediction_mae_4h
 ```
 
 ### 2. Per-Zone Thermostat & Shadow Mode Comparison (Native HA Cards)

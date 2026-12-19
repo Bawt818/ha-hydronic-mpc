@@ -1722,7 +1722,7 @@ def test_phase2_presets_numbers_cooling_and_scheduler_card():
                 "weekdays": ["daily"],
                 "timeslots": ["00:00:00 - 00:00:00"],
                 "actions": [{"service": "climate.set_preset_mode", "data": {"preset_mode": "eco"}}],
-                "entities": ["climate.hydronic_coupled_mpc_living"],
+                "entities": ["climate.mpc_living"],
             },
         ),
     }
@@ -1859,8 +1859,8 @@ def test_coordinator_next_schedule_change_formatting():
                     {"service": "climate.set_preset_mode", "data": {"preset_mode": "eco"}},
                 ],
                 "entities": [
-                    "climate.hydronic_coupled_mpc_living_room",
-                    "climate.hydronic_coupled_mpc_bedroom",
+                    "climate.mpc_living_room",
+                    "climate.mpc_bedroom",
                 ],
             },
         ),
@@ -6160,6 +6160,27 @@ def test_tuning_fallback_safety_schema_and_coordinator_graceful_degradation():
         assert len([c for c in calls if c[0] == "persistent_notification" and c[1] == "dismiss"]) == 1
 
     asyncio.run(_run())
+
+
+def test_default_hub_name_is_mpc():
+    _install_ha_mocks({})
+    const_mod = importlib.import_module("custom_components.hydronic_mpc.const")
+    schemas_mod = importlib.import_module("custom_components.hydronic_mpc.config_schemas")
+
+    assert const_mod.DEFAULT_HUB_NAME == "MPC"
+    captured = {}
+    orig_req = schemas_mod.vol.Required
+
+    def _capture_req(key, **kw):
+        captured[key] = kw.get("default")
+        return orig_req(key, **kw)
+
+    schemas_mod.vol.Required = _capture_req
+    try:
+        schemas_mod.hub_form_schema({})
+    finally:
+        schemas_mod.vol.Required = orig_req
+    assert captured.get(const_mod.CONF_HUB_NAME) == "MPC"
 
 
 
