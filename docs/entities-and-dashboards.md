@@ -187,7 +187,7 @@ cards:
 
 ### 3. ApexCharts Timeline (History + MPC Forecast)
 
-Each zone `climate.mpc_<zone>` entity exposes a `forecast` attribute containing the MPC's predicted operative temperature trajectory as a list of `{"datetime": "<ISO-8601>", "temperature": <°C>}` objects spaced by `trajectory_step_minutes` (default 30 min; empty list when not in heating mode). See the copy-pasteable `custom:apexcharts-card` YAML snippet in the [README](../README.md#dashboard-example-apexcharts-card) to plot Actual Temp, Target Temp, Simulated Slab Temp, MPC Forecast, and Valve State on one timeline.
+Each zone `climate.mpc_<zone>` entity exposes a `forecast` attribute containing the MPC's predicted operative temperature trajectory as a list of `{"datetime": "<ISO-8601>", "temperature": <°C>}` objects spaced by `trajectory_step_minutes` (default 30 min; empty list when not in heating mode). See the copy-pasteable `custom:apexcharts-card` YAML snippet in the [README](../README.md#dashboard-example-apexcharts-card) to plot Operative Temp, Effective Lower/Upper Target, Simulated Slab Temp, MPC Forecast, and Valve State on one timeline.
 
 ### 4. Optional: HACS Scheduler Card Snippet
 

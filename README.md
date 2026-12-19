@@ -102,7 +102,7 @@ flowchart LR
 
 ## Dashboard Example (ApexCharts Card)
 
-If you have the [ApexCharts Card](https://github.com/RomRider/apexcharts-card) installed via HACS, paste this card into a dashboard to plot **Actual Temp**, **Target Temp**, **Simulated Slab Temp**, the 8-hour **MPC Forecast**, and **Valve State** on one timeline. Replace `living_room` with your zone slug.
+If you have the [ApexCharts Card](https://github.com/RomRider/apexcharts-card) installed via HACS, paste this card into a dashboard to plot **Operative Temp**, **Effective Lower/Upper Target**, **Simulated Slab Temp**, the 8-hour **MPC Forecast** (populated in heating mode), and **Valve State** on one timeline. Replace `living_room` with your zone slug.
 
 ```yaml
 type: custom:apexcharts-card
@@ -128,29 +128,46 @@ yaxis:
     max: 1
 series:
   - entity: climate.mpc_living_room
-    name: Actual Temp
-    attribute: air_temperature
+    name: Operative Temp
+    attribute: operative_temperature
     yaxis_id: temp
+    extend_to: now
     stroke_width: 2
     color: "#3b82f6"
   - entity: climate.mpc_living_room
-    name: Target Temp
-    attribute: temperature
+    name: Effective Upper Target
+    attribute: effective_upper_target_c
     yaxis_id: temp
     curve: stepline
-    stroke_width: 2
+    extend_to: now
+    stroke_width: 1.5
+    stroke_dash: 3
     color: "#10b981"
+  - entity: climate.mpc_living_room
+    name: Effective Lower Target
+    attribute: effective_lower_target_c
+    yaxis_id: temp
+    curve: stepline
+    extend_to: now
+    stroke_width: 1.5
+    stroke_dash: 3
+    color: "#14b8a6"
   - entity: sensor.mpc_living_room_slab_temperature
     name: Simulated Slab Temp
     yaxis_id: temp
+    extend_to: now
     stroke_width: 2
     color: "#f59e0b"
   - entity: climate.mpc_living_room
     name: MPC Forecast
     yaxis_id: temp
+    extend_to: false
     stroke_width: 2
     stroke_dash: 5
     color: "#8b5cf6"
+    show:
+      in_header: false
+      legend_value: false
     data_generator: |
       const fc = entity.attributes.forecast || [];
       return fc.map((p) => [new Date(p.datetime).getTime(), p.temperature]);
@@ -159,6 +176,7 @@ series:
     yaxis_id: valve
     type: area
     curve: stepline
+    extend_to: now
     stroke_width: 0
     opacity: 0.18
     color: "#ef4444"
