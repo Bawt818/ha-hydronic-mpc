@@ -14,12 +14,14 @@ from engine.heat_source import (  # noqa: E402
     FLOW_HEAT_MIN_DELTA_K,
     FLOW_HEAT_MIN_SUPPLY_C,
     HEAT_SOURCE_PROFILES,
+    effective_min_power_w,
     estimate_cop,
     estimate_live_heat_output_w,
     get_heat_source_profile,
     is_defrost_active,
     is_dhw_active,
     is_heating_active,
+    is_in_defrost_band,
     normalize_heat_source_type,
 )
 from engine.models import (  # noqa: E402
@@ -300,3 +302,68 @@ def test_defrost_detection_and_4tier_live_heat_output_cascade():
 
     # Tier 5: none
     assert estimate_live_heat_output_w(ashp) == (None, "none")
+
+
+def test_effective_min_power_w_ashp_vs_gshp_and_boiler():
+    ashp_inv = get_heat_source_profile("ashp_inverter")
+    gshp_inv = get_heat_source_profile("gshp_inverter")
+    boiler = get_heat_source_profile("boiler")
+
+    assert effective_min_power_w(ashp_inv, 0.0, 10.0) == 0.0
+    assert effective_min_power_w(gshp_inv, 2500.0, -5.0) == 2500.0
+    assert effective_min_power_w(gshp_inv, 2500.0, 12.0) == 2500.0
+    assert effective_min_power_w(boiler, 2000.0, -5.0) == 2000.0
+
+    p_min_cold = effective_min_power_w(ashp_inv, 2500.0, -5.0, 35.0)
+    p_min_rated = effective_min_power_w(ashp_inv, 2500.0, 7.0, 35.0)
+    p_min_mild = effective_min_power_w(ashp_inv, 2500.0, 12.0, 30.0)
+    assert abs(p_min_rated - 2500.0) < 1e-6
+    assert p_min_cold < p_min_rated < p_min_mild
+    assert 0.65 * 2500.0 <= p_min_cold
+    assert p_min_mild <= 1.40 * 2500.0
+
+
+def test_estimate_cop_part_load_and_ashp_frosting_penalty():
+    ashp_inv = get_heat_source_profile("ashp_inverter")
+    gshp_inv = get_heat_source_profile("gshp_inverter")
+    gshp_fixed = get_heat_source_profile("gshp_fixed")
+
+    # load_frac=None remains unchanged
+    base_ashp = estimate_cop(ashp_inv, 0.5, 35.0)
+    assert estimate_cop(ashp_inv, 0.5, 35.0, load_frac=None) == base_ashp
+    assert estimate_cop(ashp_inv, 0.5, 35.0, load_frac=0.45) == base_ashp
+
+    # Modulating high-load COP drop-off above 65%
+    cop_mid = estimate_cop(gshp_inv, 0.0, 35.0, brine_in_temp=0.0, load_frac=0.45)
+    cop_high = estimate_cop(gshp_inv, 0.0, 35.0, brine_in_temp=0.0, load_frac=1.0)
+    assert cop_high < cop_mid
+
+    # Fixed-speed ignores load_frac
+    assert estimate_cop(gshp_fixed, 0.0, 35.0, brine_in_temp=0.0, load_frac=1.0) == estimate_cop(
+        gshp_fixed, 0.0, 35.0, brine_in_temp=0.0
+    )
+
+    # ASHP frosting band (-5..+6C) penalizes high speed much more than moderate speed
+    cop_frost_mid = estimate_cop(ashp_inv, 0.5, 35.0, load_frac=0.50)
+    cop_frost_high = estimate_cop(ashp_inv, 0.5, 35.0, load_frac=0.95)
+    cop_warm_mid = estimate_cop(ashp_inv, 10.0, 35.0, load_frac=0.50)
+    cop_warm_high = estimate_cop(ashp_inv, 10.0, 35.0, load_frac=0.95)
+    frost_drop_ratio = (cop_frost_mid - cop_frost_high) / cop_frost_mid
+    warm_drop_ratio = (cop_warm_mid - cop_warm_high) / cop_warm_mid
+    assert frost_drop_ratio > warm_drop_ratio + 0.08
+
+
+def test_is_in_defrost_band():
+    ashp_inv = get_heat_source_profile("ashp_inverter")
+    ashp_fixed = get_heat_source_profile("ashp_fixed")
+    gshp_inv = get_heat_source_profile("gshp_inverter")
+    boiler = get_heat_source_profile("boiler")
+
+    assert is_in_defrost_band(ashp_inv, -6.0) is True
+    assert is_in_defrost_band(ashp_inv, 0.5) is True
+    assert is_in_defrost_band(ashp_inv, 6.0) is True
+    assert is_in_defrost_band(ashp_inv, -6.1) is False
+    assert is_in_defrost_band(ashp_inv, 6.1) is False
+    assert is_in_defrost_band(ashp_fixed, 0.0) is True
+    assert is_in_defrost_band(gshp_inv, 0.0) is False
+    assert is_in_defrost_band(boiler, 0.0) is False

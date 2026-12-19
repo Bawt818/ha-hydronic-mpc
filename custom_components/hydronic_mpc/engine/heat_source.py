@@ -284,13 +284,27 @@ def is_defrost_active(
     return status in DEFROST_STATUSES or "defrost" in status
 
 
+def is_in_defrost_band(
+    profile: HeatSourceProfile,
+    t_out_c: float,
+) -> bool:
+    """Return True when ambient temperature is in the ASHP defrost risk band (-6..+6 °C)."""
+    return bool(profile.supports_defrost and -6.0 <= float(t_out_c) <= 6.0)
+
+
 def estimate_cop(
     profile: HeatSourceProfile,
     t_out_c: float,
     t_flow_c: float = 35.0,
     brine_in_temp: float | None = None,
+    load_frac: float | None = None,
 ) -> float:
-    """Estimate instantaneous heating COP from Carnot efficiency and source temperature."""
+    """Estimate instantaneous heating COP from Carnot efficiency and source temperature.
+
+    When ``load_frac`` is provided for modulating heat pumps, applies a gentle
+    high-load COP drop-off above 65% output plus a convex ASHP high-speed frosting
+    penalty in the -5..+6 °C ambient band above 60% output.
+    """
     if not profile.is_heat_pump or profile.carnot_eta <= 0.0:
         return 1.0
     t_src = (
@@ -303,7 +317,38 @@ def estimate_cop(
     if profile.is_air_source and -6.0 < t_out_c < 5.0:
         frost_pen = 0.07 * max(0.0, 1.0 - abs(t_out_c - 0.5) / 5.5)
         cop *= 1.0 - frost_pen
+    if load_frac is not None and profile.is_modulating:
+        lf = max(0.0, min(1.0, float(load_frac)))
+        if lf > 0.65:
+            high_excess = (lf - 0.65) / 0.35
+            cop *= 1.0 - 0.10 * (high_excess * high_excess)
+        if profile.is_air_source and -5.0 < t_out_c < 6.0 and lf > 0.60:
+            band_w = max(0.0, 1.0 - abs(float(t_out_c) - 0.5) / 5.5)
+            frost_excess = (lf - 0.60) / 0.40
+            cop *= 1.0 - 0.14 * band_w * (frost_excess * frost_excess)
     return max(1.8, min(6.0, cop))
+
+
+def effective_min_power_w(
+    profile: HeatSourceProfile,
+    nominal_min_w: float,
+    t_out_c: float,
+    t_flow_c: float = 35.0,
+) -> float:
+    """Return temperature-adjusted minimum thermal modulation output (W).
+
+    For air-source inverter heat pumps, minimum compressor frequency delivers more
+    thermal power in mild weather as COP rises and less in freezing weather.
+    Ground-source and non-HP sources stay flat at ``nominal_min_w``.
+    """
+    if nominal_min_w <= 0.0:
+        return 0.0
+    if not profile.is_modulating or not profile.is_air_source:
+        return float(nominal_min_w)
+    cop_now = estimate_cop(profile, t_out_c, t_flow_c)
+    cop_rated = estimate_cop(profile, 7.0, 35.0)
+    ratio = max(0.65, min(1.40, cop_now / max(1.0, cop_rated)))
+    return float(nominal_min_w) * ratio
 
 
 def estimate_live_heat_output_w(
