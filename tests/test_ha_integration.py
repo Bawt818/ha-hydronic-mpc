@@ -220,15 +220,49 @@ def _install_ha_mocks(monkeypatch_states: dict[str, tuple[str, dict]]):
                 return {data["entity_id"]: {"forecast": []}}
             return {}
 
+    class CoreState:
+        not_running = "NOT_RUNNING"
+        starting = "STARTING"
+        running = "RUNNING"
+        stopping = "STOPPING"
+        final_write = "FINAL_WRITE"
+
+    class FakeBus:
+        def __init__(self):
+            self._listeners = {}
+
+        def async_listen_once(self, event_type, cb):
+            self._listeners.setdefault(event_type, []).append(cb)
+
+            def _unsub():
+                lst = self._listeners.get(event_type, [])
+                if cb in lst:
+                    lst.remove(cb)
+
+            return _unsub
+
+        async def async_fire(self, event_type, event_data=None):
+            cbs = list(self._listeners.pop(event_type, []))
+            ev = types.SimpleNamespace(event_type=event_type, data=event_data or {})
+            for cb in cbs:
+                res = cb(ev)
+                if asyncio.iscoroutine(res):
+                    await res
+
     class HomeAssistant:
         def __init__(self, states_map):
             self.states = StatesRegistry(states_map)
             self.services = ServicesRegistry()
             self.config = types.SimpleNamespace(latitude=52.23, longitude=21.01)
             self.loop = asyncio.get_event_loop()
+            self.state = CoreState.running
+            self.bus = FakeBus()
 
         def async_create_task(self, coro):
             return self.loop.create_task(coro)
+
+        async def async_add_executor_job(self, fn, *args):
+            return fn(*args)
 
     class Store:
         _MEM = {}
@@ -357,10 +391,13 @@ def _install_ha_mocks(monkeypatch_states: dict[str, tuple[str, dict]]):
     ha_ce.OptionsFlow = OptionsFlow
     ha_const.Platform = Platform
     ha_const.ATTR_TEMPERATURE = "temperature"
+    ha_const.EVENT_HOMEASSISTANT_STARTED = "homeassistant_started"
+    ha_const.EVENT_HOMEASSISTANT_STOP = "homeassistant_stop"
     ha_const.EntityCategory = types.SimpleNamespace(DIAGNOSTIC="diagnostic")
     ha_const.PERCENTAGE = "%"
     ha_const.UnitOfPower = types.SimpleNamespace(WATT="W")
     ha_const.UnitOfTemperature = types.SimpleNamespace(CELSIUS="°C")
+    ha_core.CoreState = CoreState
     ha_core.Event = object
     ha_core.HomeAssistant = HomeAssistant
     ha_core.callback = lambda fn: fn
@@ -6399,6 +6436,180 @@ def test_valve_exercise_storage_and_no_dwell_lock():
         assert coord2.last_valve_change_ts["living"] == 100.0
 
     asyncio.run(_run())
+
+
+def test_startup_guard_stop_flush_humidity_persistence_and_climate_fixes():
+    """Verify HA startup write-guard, stop flush, humidity fallback, pruning, rounding, climate, and harvest lookback."""
+    from datetime import datetime, timezone
+    from unittest.mock import patch
+
+    states_map = {
+        "sensor.t_out": ("5.0", {}),
+        "sensor.t_liv": ("21.0", {}),
+        "sensor.rh_liv": ("58.0", {}),
+        "switch.v_liv": ("off", {}),
+        "binary_sensor.comp": ("on", {}),
+        "sensor.hp_status": ("idle", {}),
+    }
+    HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+
+    async def _run():
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        climate_mod = importlib.import_module("custom_components.hydronic_mpc.climate")
+        models_mod = importlib.import_module("custom_components.hydronic_mpc.engine.models")
+        ep_mod = importlib.import_module("custom_components.hydronic_mpc.engine.episodes")
+        core_mod = importlib.import_module("homeassistant.core")
+        Store = coord_mod.Store
+        Store._MEM.clear()
+
+        hass = HomeAssistant(states_map)
+        entry = ConfigEntry(
+            entry_id="resilience_test",
+            data={
+                "hub_name": "MPC",
+                "outdoor_temp_entity": "sensor.t_out",
+                "compressor_entity": "binary_sensor.comp",
+                "hp_status_entity": "sensor.hp_status",
+                "heat_source_type": "boiler",
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.t_liv",
+                        "humidity_entity": "sensor.rh_liv",
+                        "valve_entities": ["switch.v_liv"],
+                        "normally_closed": True,
+                        "target_heat_c": 21.0,
+                        "eco_heat_c": 20.2,
+                    }
+                ],
+                "tuning": {},
+            },
+        )
+        # Seed storage with stale zone ID + float-noisy eco temp + persisted humidity
+        Store._MEM[f"hydronic_mpc_state_{entry.entry_id}"] = {
+            "last_valve_change_ts": {"living": 123.0, "removed_zone": 999.0},
+            "last_valve_open_ts": {"living": 456.0, "removed_zone": 888.0},
+            "zone_eco_targets_heat": {"living": 20.200000000000003},
+            "last_valid_zone_humidities": {"living": 61.5, "removed_zone": 40.0},
+        }
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        await coord.async_load_storage()
+
+        # Stale zone IDs pruned & preset temp rounded
+        assert "removed_zone" not in coord.last_valve_change_ts
+        assert "removed_zone" not in coord.last_valve_open_ts
+        assert coord.get_zone_preset_temp("living", "heat", "eco") == 20.2
+        assert repr(coord.get_zone_preset_temp("living", "heat", "eco")) == "20.2"
+        assert coord._last_valid_zone_humidities == {"living": 61.5}
+
+        # Humidity falls back to last valid reading when sensor is temporarily unavailable
+        hass.states._m["sensor.rh_liv"] = ("unknown", {})
+        tel = coord._build_telemetry_snapshot(
+            datetime(2026, 12, 19, 20, 0, tzinfo=timezone.utc), 1000.0, 5.0, None, None
+        )
+        assert tel.zone_humidities["living"] == 61.5
+
+        # Startup guard: defer actuator writes when CoreState is not running
+        hass.state = core_mod.CoreState.starting
+        coord.shadow_mode = False
+        decision = models_mod.ControlDecision(
+            season_mode="heating",
+            recommended_valves={"living": True},
+            dew_point_locked={"living": False},
+            predicted_6h_peak_c={"living": 21.0},
+            active_flow_fraction=1.0,
+            reason="heating_demand",
+            zone_reasons={"living": "heating_demand"},
+        )
+        saved_boot = await coord._apply_decision(decision, tel, 1000.0)
+        assert saved_boot is False
+        assert hass.services.calls == []
+
+        # Listeners register EVENT_HOMEASSISTANT_STOP & EVENT_HOMEASSISTANT_STARTED separately
+        # and clear each one-shot unsub when fired so teardown won't re-unsubscribe it.
+        coord.async_setup_listeners()
+        assert coord._unsub_ha_stop is not None
+        assert coord._unsub_ha_started is not None
+        coord._last_valid_zone_humidities["living"] = 63.0
+        await hass.bus.async_fire("homeassistant_stop")
+        assert coord._unsub_ha_stop is None
+        assert Store._MEM[f"hydronic_mpc_state_{entry.entry_id}"]["last_valid_zone_humidities"]["living"] == 63.0
+        await hass.bus.async_fire("homeassistant_started")
+        assert coord._unsub_ha_started is None
+        coord.async_teardown_listeners()
+        assert coord._unsub_ha_stop is None
+        assert coord._unsub_ha_started is None
+
+        # Running state allows normal actuation
+        hass.state = core_mod.CoreState.running
+        saved_run = await coord._apply_decision(decision, tel, 1005.0)
+        assert saved_run is True
+        assert any(c[0] == "switch" and c[1] == "turn_on" for c in hass.services.calls)
+
+        # Climate entity excludes forecast from recorder and uses is_heating_active for non-Luxtronik sources
+        assert climate_mod.HydronicZoneClimate._unrecorded_attributes == frozenset({"forecast"})
+        cl = climate_mod.HydronicZoneClimate(coord, entry, coord.system_config.zones[0])
+        # gas_boiler with compressor_on=True and hp_status="idle" -> still check is_heating_active:
+        # idle status returns IDLE; empty status with active_on=True returns HEATING.
+        tel_boiler = models_mod.TelemetrySnapshot(
+            timestamp_utc=datetime(2026, 12, 19, 20, 0, tzinfo=timezone.utc),
+            outdoor_temp=5.0,
+            zone_temps={"living": 21.0},
+            zone_humidities={"living": 63.0},
+            valve_open={"living": True},
+            hp_heat_output_w=0.0,
+            flow_in_temp=40.0,
+            flow_out_temp=35.0,
+            compressor_on=True,
+            hp_status="",
+            has_active_entity=True,
+            has_status_entity=False,
+        )
+        coord.data = coord_mod.CoordinatorData(
+            estimates={},
+            decision=decision,
+            telemetry=tel_boiler,
+            timestamp_utc=tel_boiler.timestamp_utc,
+            hp_writes_today=0,
+            weather=None,  # type: ignore[arg-type]
+        )
+        assert cl.hvac_action == "heating"
+
+        # Executor offload called during _async_update_data
+        exec_calls = []
+
+        async def _tracking_exec(fn, *args):
+            exec_calls.append(fn)
+            return fn(*args)
+
+        hass.async_add_executor_job = _tracking_exec
+        await coord._async_update_data()
+        assert len(exec_calls) == 1
+
+        # Empty golden episode library retains 10-day harvest lookback; populated uses 3 days
+        harvest_days = []
+
+        async def _fake_harvest(_hass, _coord, *, days=10):
+            harvest_days.append(days)
+
+        coord._tick_count = 3
+        coord.episode_library.last_harvest_ts = 100.0
+        coord.episode_library.episodes = []
+        with patch(
+            "custom_components.hydronic_mpc.calibration.async_harvest_golden_episodes",
+            side_effect=_fake_harvest,
+        ):
+            coord._maybe_schedule_harvest(100.0 + 90000.0, False)
+            await asyncio.sleep(0)
+            coord._harvest_in_progress = False
+            coord.episode_library.episodes = [object()]  # type: ignore[list-item]
+            coord._maybe_schedule_harvest(100.0 + 90000.0, False)
+            await asyncio.sleep(0)
+        assert harvest_days == [10, 3]
+
+    asyncio.run(_run())
+
 
 
 

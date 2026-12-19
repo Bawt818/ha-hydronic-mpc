@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+import functools
 import logging
 import math
+import re
 from typing import Any, Callable
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.const import EVENT_HOMEASSISTANT_STARTED, EVENT_HOMEASSISTANT_STOP
+from homeassistant.core import CoreState, Event, HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.storage import Store
@@ -238,7 +241,9 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._last_cooling_active: bool = False
         self._last_valid_outdoor_temp: float | None = None
         self._last_valid_ambient_temp: float | None = None
+        self._last_valid_zone_humidities: dict[str, float] = {}
         self._last_known_zone_temps: dict[str, float] = {}
+        self._watched_schedule_entities: set[str] = set()
         self._consecutive_solver_errors: int = 0
         self._last_solver_error: str | None = None
         self._last_solver_error_utc: datetime | None = None
@@ -246,6 +251,8 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._shadow_valves: dict[str, bool] | None = None
         self._shadow_last_change_ts: dict[str, float] = {}
         self._unsub_listeners: list[Callable[[], None]] = []
+        self._unsub_ha_started: Callable[[], None] | None = None
+        self._unsub_ha_stop: Callable[[], None] | None = None
         self._debounce_handle: Any = None
         self.hub_device_id: str | None = None
         self._weather_fetcher = WeatherForecastFetcher()
@@ -379,16 +386,16 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self.season_mode = str(stored.get("season_mode", SEASON_AUTO))
         for zid, val in stored.get("zone_targets_heat", {}).items():
             if zid in self.zone_targets_heat:
-                self.zone_targets_heat[zid] = float(val)
+                self.zone_targets_heat[zid] = round(float(val), 1)
         for zid, val in stored.get("zone_eco_targets_heat", {}).items():
             if zid in self.zone_eco_targets_heat:
-                self.zone_eco_targets_heat[zid] = float(val)
+                self.zone_eco_targets_heat[zid] = round(float(val), 1)
         for zid, val in stored.get("zone_targets_cool", {}).items():
             if zid in self.zone_targets_cool:
-                self.zone_targets_cool[zid] = float(val)
+                self.zone_targets_cool[zid] = round(float(val), 1)
         for zid, val in stored.get("zone_eco_targets_cool", {}).items():
             if zid in self.zone_eco_targets_cool:
-                self.zone_eco_targets_cool[zid] = float(val)
+                self.zone_eco_targets_cool[zid] = round(float(val), 1)
         for zid, val in stored.get("zone_preset_modes", {}).items():
             if zid in self.zone_preset_modes and str(val) in PRESET_MODES:
                 self.zone_preset_modes[zid] = str(val)
@@ -398,11 +405,16 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         for zid, val in stored.get("zone_hvac_modes", {}).items():
             if zid in self.zone_hvac_modes:
                 self.zone_hvac_modes[zid] = str(val)
+        valid_zids = {z.id for z in self.system_config.zones}
         self.last_valve_change_ts = {
-            str(k): float(v) for k, v in stored.get("last_valve_change_ts", {}).items()
+            str(k): float(v)
+            for k, v in stored.get("last_valve_change_ts", {}).items()
+            if str(k) in valid_zids
         }
         self.last_valve_open_ts = {
-            str(k): float(v) for k, v in stored.get("last_valve_open_ts", {}).items()
+            str(k): float(v)
+            for k, v in stored.get("last_valve_open_ts", {}).items()
+            if str(k) in valid_zids
         }
         now_ts = datetime.now(timezone.utc).timestamp()
         raw_writes = stored.get("hp_write_history")
@@ -438,6 +450,18 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._dhw_ended_ts = float(raw_dhw_ts) if raw_dhw_ts is not None else None
         raw_out_temp = stored.get("last_valid_outdoor_temp")
         self._last_valid_outdoor_temp = float(raw_out_temp) if raw_out_temp is not None else None
+        raw_zone_hum = stored.get("last_valid_zone_humidities")
+        if isinstance(raw_zone_hum, dict):
+            self._last_valid_zone_humidities = {}
+            for zid, val in raw_zone_hum.items():
+                if str(zid) not in valid_zids:
+                    continue
+                try:
+                    fval = float(val)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(fval) and 0.0 <= fval <= 100.0:
+                    self._last_valid_zone_humidities[str(zid)] = fval
         raw_req_ema = stored.get("req_water_temp_ema")
         self._req_water_temp_ema = float(raw_req_ema) if raw_req_ema is not None else None
         raw_cal_backup = stored.get("calibration_backup")
@@ -570,6 +594,11 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 "was_comp_on": self._was_comp_on,
                 "dhw_ended_ts": self._dhw_ended_ts,
                 "last_valid_outdoor_temp": self._last_valid_outdoor_temp,
+                "last_valid_zone_humidities": {
+                    zid: round(float(val), 2)
+                    for zid, val in self._last_valid_zone_humidities.items()
+                    if math.isfinite(val)
+                },
                 "last_known_zone_temps": {
                     zid: round(float(val), 3)
                     for zid, val in self._last_known_zone_temps.items()
@@ -659,10 +688,12 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         if self._harvest_in_progress or cooling_active or self._tick_count < 2:
             return
         last_ts = self.episode_library.last_harvest_ts
-        if last_ts is None:
+        if last_ts is None or not self.episode_library.episodes:
+            if last_ts is not None and (now_ts - last_ts) < 86400.0:
+                return
             days = 10
         elif (now_ts - last_ts) >= 86400.0:
-            days = 2
+            days = 3
         else:
             return
         self._harvest_in_progress = True
@@ -689,11 +720,11 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         is_eco = str(preset).lower() == PRESET_ECO
         if str(mode).lower() == "cool":
             if is_eco:
-                return self.zone_eco_targets_cool.get(zone_id, 24.5)
-            return self.zone_targets_cool.get(zone_id, 23.5)
+                return round(float(self.zone_eco_targets_cool.get(zone_id, 24.5)), 1)
+            return round(float(self.zone_targets_cool.get(zone_id, 23.5)), 1)
         if is_eco:
-            return self.zone_eco_targets_heat.get(zone_id, 21.0)
-        return self.zone_targets_heat.get(zone_id, 21.5)
+            return round(float(self.zone_eco_targets_heat.get(zone_id, 21.0)), 1)
+        return round(float(self.zone_targets_heat.get(zone_id, 21.5)), 1)
 
     def _apply_runtime_zone_overrides(self) -> None:
         for z in self.system_config.zones:
@@ -703,9 +734,32 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             z.eco_cool_c = self.zone_eco_targets_cool.get(z.id, z.eco_cool_c)
             z.hvac_mode = self.zone_hvac_modes.get(z.id, z.hvac_mode)
 
+    def _is_hass_running(self) -> bool:
+        """Return True when Home Assistant is running (or state is unset in minimal mocks)."""
+        state = getattr(self.hass, "state", None)
+        if state is None:
+            return True
+        return state == CoreState.running or str(state).lower() == "running"
+
+    def _watch_schedule_entities(self, entity_ids: list[str]) -> None:
+        """Subscribe to newly discovered schedule entities so transitions refresh promptly."""
+        new_ents = [
+            eid
+            for eid in entity_ids
+            if eid and eid not in self._watched_schedule_entities
+        ]
+        if not new_ents:
+            return
+        self._watched_schedule_entities.update(new_ents)
+        self._unsub_listeners.append(
+            async_track_state_change_event(
+                self.hass, new_ents, self._handle_important_state_change
+            )
+        )
+
     @callback
     def async_setup_listeners(self) -> None:
-        """Subscribe to compressor & Heat Pump mode changes for snappy updates."""
+        """Subscribe to compressor, HP mode, schedule changes, and HA lifecycle events."""
         watch = [
             self._hub_val(CONF_COMPRESSOR_ENTITY),
             self._hub_val(CONF_HP_STATUS_ENTITY),
@@ -718,12 +772,48 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                     self.hass, entities, self._handle_important_state_change
                 )
             )
+        sched_watch: list[str] = []
+        hub_sched = self._hub_val(CONF_SCHEDULE_ENTITY)
+        if hub_sched:
+            sched_watch.append(str(hub_sched))
+        for z in self.system_config.zones:
+            if z.schedule_entity:
+                sched_watch.append(str(z.schedule_entity))
+        self._watch_schedule_entities(sched_watch)
+
+        bus = getattr(self.hass, "bus", None)
+        if bus is not None and hasattr(bus, "async_listen_once"):
+
+            async def _on_ha_stop(_event: Event) -> None:
+                self._unsub_ha_stop = None
+                await self.async_save_storage()
+
+            self._unsub_ha_stop = bus.async_listen_once(
+                EVENT_HOMEASSISTANT_STOP, _on_ha_stop
+            )
+            if not self._is_hass_running():
+
+                @callback
+                def _on_ha_started(_event: Event) -> None:
+                    self._unsub_ha_started = None
+                    self._handle_important_state_change(_event)
+
+                self._unsub_ha_started = bus.async_listen_once(
+                    EVENT_HOMEASSISTANT_STARTED, _on_ha_started
+                )
 
     @callback
     def async_teardown_listeners(self) -> None:
         for unsub in self._unsub_listeners:
             unsub()
         self._unsub_listeners.clear()
+        if self._unsub_ha_stop is not None:
+            self._unsub_ha_stop()
+            self._unsub_ha_stop = None
+        if self._unsub_ha_started is not None:
+            self._unsub_ha_started()
+            self._unsub_ha_started = None
+        self._watched_schedule_entities.clear()
         if self._debounce_handle is not None:
             self._debounce_handle.cancel()
             self._debounce_handle = None
@@ -765,6 +855,14 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         )
         self.zone_schedule_sources.update(res.zone_schedule_sources)
         self.zone_next_schedule_change.update(res.zone_next_schedule_change)
+        discovered_sched: list[str] = []
+        for src in res.zone_schedule_sources.values():
+            if src:
+                discovered_sched.extend(
+                    re.findall(r"(?:switch|schedule)\.[a-z0-9_]+", str(src))
+                )
+        if discovered_sched:
+            self._watch_schedule_entities(discovered_sched)
         return res.horizon
 
     def _read_internal_gains_split(
@@ -1003,9 +1101,17 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         """Collect all HA sensor states into a TelemetrySnapshot and update cycle timers."""
         hass = self.hass
         zone_temps = {z.id: read_float(hass, z.temp_entity) for z in self.system_config.zones}
-        zone_hums = {
-            z.id: read_float(hass, z.humidity_entity) for z in self.system_config.zones
-        }
+        zone_hums: dict[str, float | None] = {}
+        for z in self.system_config.zones:
+            if not z.humidity_entity:
+                zone_hums[z.id] = None
+                continue
+            raw_rh = read_float(hass, z.humidity_entity)
+            if raw_rh is not None and math.isfinite(raw_rh) and 0.0 <= raw_rh <= 100.0:
+                self._last_valid_zone_humidities[z.id] = raw_rh
+                zone_hums[z.id] = raw_rh
+            else:
+                zone_hums[z.id] = self._last_valid_zone_humidities.get(z.id)
         valve_open = read_controlled_valves(
             hass, self.system_config.zones, self._last_known_valves
         )
@@ -1494,8 +1600,13 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         zone_schedule_h = await self._build_zone_schedule_horizon(now_utc)
         if solver_error is None:
             try:
-                decision = self.optimizer.decide(
+                config_snapshot = replace(
                     self.system_config,
+                    zones=[replace(z) for z in self.system_config.zones],
+                )
+                decide_fn = functools.partial(
+                    self.optimizer.decide,
+                    config_snapshot,
                     self.observer,
                     telemetry,
                     forecast_steps,
@@ -1503,7 +1614,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                     opt_last_change,
                     now_ts,
                     season_mode=self.season_mode,
-                    hp_write_history=self.hp_write_history,
+                    hp_write_history=list(self.hp_write_history),
                     q_int_now=q_int_now,
                     schedule_enabled=self.night_setback_enabled,
                     local_tz_name=getattr(self.hass.config, "time_zone", None),
@@ -1512,18 +1623,22 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                     comp_stopped_ts=self._comp_stopped_ts,
                     zone_schedule_h=zone_schedule_h,
                     adaptive_cold_setback=self.adaptive_cold_setback_enabled,
-                    zone_eco_cool=self.zone_eco_targets_cool,
-                    zone_presets=self.zone_preset_modes,
-                    mid_cycle_closed_ts=self._mid_cycle_closed_ts,
+                    zone_eco_cool=dict(self.zone_eco_targets_cool),
+                    zone_presets=dict(self.zone_preset_modes),
+                    mid_cycle_closed_ts=dict(self._mid_cycle_closed_ts),
                     prev_required_water_temp_c=self._req_water_temp_ema,
                     tick_dt_s=dt_s,
                     gain_watts_now=gain_watts_now,
-                    gain_profiles=self.gain_profiles,
+                    gain_profiles=dict(self.gain_profiles),
                     duty_learner=self.duty_learner,
                     q_int_rad_now=q_int_rad_now,
-                    probe_actions=probe_actions or None,
+                    probe_actions=dict(probe_actions) if probe_actions else None,
                     hp_curve_control_enabled=self.hp_curve_control_enabled,
                 )
+                if hasattr(self.hass, "async_add_executor_job"):
+                    decision = await self.hass.async_add_executor_job(decide_fn)
+                else:
+                    decision = decide_fn()
             except Exception as err:
                 _LOGGER.exception("MPC optimizer failed; activating fallback hysteresis")
                 solver_error = f"Optimizer {type(err).__name__}: {err}"
@@ -1767,6 +1882,12 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             )
             return False
 
+        if not self._is_hass_running():
+            _LOGGER.debug(
+                "Home Assistant is starting/stopping — deferring actuator writes"
+            )
+            return False
+
         # Actuate physical relays atomically per zone
         need_save = False
         for z in self.system_config.zones:
@@ -1883,17 +2004,18 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self, zone_id: str, mode: str, preset: str, temp_c: float
     ) -> None:
         """Update the Comfort or Eco temperature for heating or cooling."""
+        val = round(float(temp_c), 1)
         is_eco = str(preset).lower() == PRESET_ECO
         if str(mode).lower() == "cool":
             if is_eco:
-                self.zone_eco_targets_cool[zone_id] = float(temp_c)
+                self.zone_eco_targets_cool[zone_id] = val
             else:
-                self.zone_targets_cool[zone_id] = float(temp_c)
+                self.zone_targets_cool[zone_id] = val
         else:
             if is_eco:
-                self.zone_eco_targets_heat[zone_id] = float(temp_c)
+                self.zone_eco_targets_heat[zone_id] = val
             else:
-                self.zone_targets_heat[zone_id] = float(temp_c)
+                self.zone_targets_heat[zone_id] = val
         self._apply_runtime_zone_overrides()
         await self.async_save_storage()
         await self.async_request_refresh()
