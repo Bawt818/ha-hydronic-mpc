@@ -2822,6 +2822,118 @@ def test_regime_a_slew_rate_and_defrost_physical_floor():
     assert abs((c_two - c_one) - cfg.tuning.switch_penalty) < 1e-6
 
 
+def test_direct_target_water_temp_control_and_ashp_frost_boost_cap():
+    from engine.mpc.hp_control import compute_hp_offset_control
+
+    z = ZoneConfig(
+        id="living",
+        name="Living",
+        temp_entity="sensor.t_liv",
+        valve_entities=["switch.v_liv"],
+        hydraulic_weight=4.0,
+        target_heat_c=21.0,
+    )
+    cfg = SystemConfig(
+        latitude=52.23,
+        longitude=21.01,
+        zones=[z],
+        tuning=TuningConfig(
+            heat_source_type="ashp_inverter",
+            nominal_hp_power_w=10000.0,
+            always_on_weight=0.0,
+            hp_min_water_temp_c=24.0,
+            hp_max_water_temp_c=38.0,
+            hp_boost_offset_k=2.0,
+            hp_suppress_offset_k=-2.0,
+            hp_write_cooldown_hours=1.0,
+            hp_max_writes_per_day=12,
+        ),
+    )
+    t0 = datetime(2026, 1, 15, 10, 0, tzinfo=timezone.utc)
+    now_ts = t0.timestamp()
+
+    # 1) Direct target tracking takes precedence over offset mode and clamps to [24, 38]
+    tel_direct = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 20.8},
+        zone_humidities={"living": 45.0},
+        valve_open={"living": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=4000.0,
+        flow_in_temp=31.0,
+        flow_out_temp=27.0,
+        outdoor_temp=2.0,
+        hp_offset_k=0.0,
+        hp_target_write_temp_c=30.0,
+    )
+    res_track = compute_hp_offset_control(
+        cfg, tel_direct, [21.0], [20.7], [21.3], now_ts, [],
+        all_open_valves={"living": True}, demand_open_valves={"living": True},
+        cur_ops=[20.8], required_water_temp_c=33.0, demand_open_w=4.0,
+        is_heating_now=True,
+    )
+    assert res_track.recommended_offset_k is None
+    assert res_track.recommended_target_temp_c == 33.0
+    assert res_track.reason == "direct_target_tracking"
+
+    # Clamping high
+    res_clamp = compute_hp_offset_control(
+        cfg, tel_direct, [21.0], [20.7], [21.3], now_ts, [],
+        all_open_valves={"living": True}, demand_open_valves={"living": True},
+        cur_ops=[20.8], required_water_temp_c=45.0, demand_open_w=4.0,
+        is_heating_now=True,
+    )
+    assert res_clamp.recommended_target_temp_c == 38.0
+
+    # Cooldown blocks write
+    res_cool = compute_hp_offset_control(
+        cfg, tel_direct, [21.0], [20.7], [21.3], now_ts, [now_ts - 600.0],
+        all_open_valves={"living": True}, demand_open_valves={"living": True},
+        cur_ops=[20.8], required_water_temp_c=33.0, demand_open_w=4.0,
+        is_heating_now=True,
+    )
+    assert res_cool.recommended_target_temp_c is None
+    assert res_cool.reason == "write_cooldown"
+
+    # 2) ASHP frosting-band high-load caps discretionary price_cheap_boost at +1.0 K (not +2.0 K)
+    tel_frost_hi = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 20.8},
+        zone_humidities={"living": 45.0},
+        valve_open={"living": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=8500.0,
+        hp_modulation_pct=85.0,
+        flow_in_temp=31.0,
+        flow_out_temp=27.0,
+        outdoor_temp=0.5,
+        hp_target_write_temp_c=30.0,
+    )
+    res_frost = compute_hp_offset_control(
+        cfg, tel_frost_hi, [21.0], [20.7], [21.3], now_ts, [],
+        all_open_valves={"living": True}, demand_open_valves={"living": True},
+        cur_ops=[20.8], required_water_temp_c=32.0, demand_open_w=4.0,
+        is_heating_now=True, price_precharge_0=True, price_factor_0=0.70,
+        thermal_cost_factor_0=0.70, has_price_variation=True, in_defrost_band=True,
+    )
+    assert res_frost.reason == "price_cheap_boost"
+    assert res_frost.recommended_target_temp_c == 33.0  # 32.0 + 1.0 cap
+
+    # 3) Unified thermal_cost_factor_0 suppresses price_cheap_boost when freezing COP makes cost >= 0.80
+    res_no_boost = compute_hp_offset_control(
+        cfg, tel_frost_hi, [21.0], [20.7], [21.3], now_ts, [],
+        all_open_valves={"living": True}, demand_open_valves={"living": True},
+        cur_ops=[20.8], required_water_temp_c=32.0, demand_open_w=4.0,
+        is_heating_now=True, price_precharge_0=True, price_factor_0=0.70,
+        thermal_cost_factor_0=1.20, has_price_variation=True, in_defrost_band=True,
+    )
+    assert res_no_boost.reason == "price_peak_suppress"
+    assert res_no_boost.recommended_target_temp_c is not None
+    assert res_no_boost.recommended_target_temp_c < 32.0
+
+
 
 
 

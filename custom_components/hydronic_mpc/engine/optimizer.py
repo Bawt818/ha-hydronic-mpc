@@ -563,6 +563,10 @@ class HydronicMPCOptimizer:
             price_precharge_0=bool(bounds.price_precharge_h and bounds.price_precharge_h[0]),
             price_factor_0=ctx.price_factor_h[0] if ctx.price_factor_h else 1.0,
             price_tier=ctx.price_tier,
+            thermal_cost_factor_0=ctx.thermal_cost_h[0] if ctx.thermal_cost_h else 1.0,
+            mod_regime_frac=ctx.mod_regime_frac,
+            in_defrost_band=ctx.in_defrost_band,
+            has_price_variation=ctx.has_price_variation,
         )
 
         schedule_phase = classify_schedule_phase(ctx, bounds, final_valves)
@@ -579,6 +583,7 @@ class HydronicMPCOptimizer:
             predicted_6h_peak_c={z.id: rollout.best_peaks[i] for i, z in enumerate(config.zones)},
             active_flow_fraction=(ctx.ao_w + open_w + ctx.open_unctrl_w) / max(0.1, total_w),
             recommended_hp_offset_k=hp_ctrl.recommended_offset_k,
+            recommended_target_temp_c=hp_ctrl.recommended_target_temp_c,
             reason=reason,
             solve_time_ms=(time.perf_counter() - t_start) * 1000.0,
             schedule_phase=schedule_phase,

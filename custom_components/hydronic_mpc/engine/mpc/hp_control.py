@@ -20,6 +20,7 @@ class HpControlResult:
     reason: str
     base_offset_k: float | None = None
     pulse_offset_k: float | None = None
+    recommended_target_temp_c: float | None = None
 
 
 def _zone_steady_heat_w(
@@ -418,6 +419,28 @@ def _is_price_boost_eligible(
     return False
 
 
+def _effective_boost_max(
+    config: SystemConfig,
+    telemetry: TelemetrySnapshot,
+    in_defrost_band: bool,
+) -> float:
+    """Return discretionary PV/price boost cap (K), limiting ASHP frosting-band high-load spikes."""
+    tuning = config.tuning
+    profile = tuning.heat_source_profile
+    boost_max = max(0.0, tuning.hp_boost_offset_k)
+    if profile.is_air_source and profile.is_modulating and in_defrost_band:
+        high_load = (
+            (telemetry.hp_modulation_pct is not None and telemetry.hp_modulation_pct >= 70.0)
+            or (
+                telemetry.hp_heat_output_w is not None
+                and telemetry.hp_heat_output_w >= 0.70 * tuning.nominal_hp_power_w
+            )
+        )
+        if high_load:
+            return min(boost_max, 1.0)
+    return boost_max
+
+
 def _compute_base_offset(
     config: SystemConfig,
     telemetry: TelemetrySnapshot,
@@ -438,6 +461,10 @@ def _compute_base_offset(
     price_tier: str = "disabled",
     price_factor_0: float = 1.0,
     pv_cov_0: float = 0.0,
+    thermal_cost_factor_0: float = 1.0,
+    mod_regime_frac: float = 0.0,
+    in_defrost_band: bool = False,
+    has_price_variation: bool = False,
 ) -> tuple[float, str, bool]:
     """Layer 1: Compute steady-state / horizon base curve offset (K)."""
     tuning = config.tuning
@@ -445,7 +472,9 @@ def _compute_base_offset(
     is_inverter = tuning.heat_source_profile.is_modulating
     suppress_min = min(0.0, tuning.hp_suppress_offset_k)
     boost_max = max(0.0, tuning.hp_boost_offset_k)
+    discretionary_boost_max = _effective_boost_max(config, telemetry, in_defrost_band)
     upper_bound = boost_max if (no_aoz or is_inverter) else 0.0
+    eff_cost_0 = thermal_cost_factor_0 if has_price_variation else price_factor_0
 
     all_open_indices = [
         i
@@ -497,6 +526,20 @@ def _compute_base_offset(
                 )
                 underheat_cap = 3.0 if underheat_gain > 2.0 else 2.0
                 raw_offset += clamp(underheat_gain * eff_underheat, 0.0, underheat_cap)
+            elif (
+                is_inverter
+                and mod_regime_frac >= 0.5
+                and demand_indices
+                and cur_ops is not None
+                and max_overheat <= 0.1
+                and eff_underheat <= 0.05
+                and min(cur_ops[i] - low_0[i] for i in demand_indices) > 0.25
+                and min(
+                    peaks_6h[i] - 0.5 * (low_0[i] + high_0[i]) for i in demand_indices
+                )
+                > 0.15
+            ):
+                raw_offset -= 0.5
             raw_clamped = clamp(raw_offset, suppress_min, upper_bound)
             if (
                 not pv_boost_eligible
@@ -522,27 +565,35 @@ def _compute_base_offset(
         base_offset = 0.0
         reason = "idle"
         if min_surplus > 0.45:
-            base_offset = suppress_min
+            if is_inverter:
+                step_sup = round(clamp(2.0 * min_surplus, 0.5, abs(suppress_min)) * 2.0) / 2.0
+                base_offset = clamp(-step_sup, suppress_min, 0.0)
+            else:
+                base_offset = suppress_min
             reason = "surplus_suppress"
         elif mean_surplus < -0.40 and (is_inverter or not telemetry.compressor_on):
-            base_offset = boost_max
+            if is_inverter:
+                step_bst = round(clamp(2.0 * abs(mean_surplus), 0.5, boost_max) * 2.0) / 2.0
+                base_offset = clamp(step_bst, 0.0, boost_max)
+            else:
+                base_offset = boost_max
             reason = "deficit_boost"
 
     if pv_boost_eligible:
-        base_offset = max(base_offset, boost_max)
+        base_offset = max(base_offset, discretionary_boost_max)
         reason = "pv_surplus_boost"
     elif price_boost_eligible:
-        base_offset = max(base_offset, boost_max)
+        base_offset = max(base_offset, discretionary_boost_max)
         reason = "price_cheap_boost"
     elif (
-        price_tier == "expensive"
-        and price_factor_0 >= 1.15
+        (price_tier == "expensive" or (has_price_variation and eff_cost_0 >= 1.15))
+        and eff_cost_0 >= 1.15
         and pv_cov_0 <= 0.25
         and eff_underheat <= 0.1
         and suppress_min < 0.0
         and reason not in ("no_demand_suppress", "min_safe_flow_suppress", "surplus_suppress")
     ):
-        price_excess = clamp((price_factor_0 - 1.15) / 0.5, 0.25, 1.0)
+        price_excess = clamp((eff_cost_0 - 1.15) / 0.5, 0.25, 1.0)
         target_suppress = clamp(round(suppress_min * price_excess * 2.0) / 2.0, suppress_min, 0.0)
         if target_suppress < base_offset:
             base_offset = target_suppress
@@ -733,6 +784,162 @@ def _evaluate_cycle_trim(
     return None, False, False
 
 
+def _compute_direct_target_temp(
+    config: SystemConfig,
+    telemetry: TelemetrySnapshot,
+    peaks_6h: list[float],
+    low_0: list[float],
+    high_0: list[float],
+    cur_target_c: float,
+    required_water_temp_c: float | None,
+    all_open_valves: dict[str, bool] | None,
+    demand_open_valves: dict[str, bool] | None,
+    demand_open_w: float,
+    open_uncontrolled_w: float,
+    pv_boost_eligible: bool,
+    price_boost_eligible: bool,
+    cur_ops: list[float] | None,
+    price_tier: str,
+    price_factor_0: float,
+    pv_cov_0: float,
+    thermal_cost_factor_0: float,
+    mod_regime_frac: float,
+    in_defrost_band: bool,
+    has_price_variation: bool,
+    cooldown_ok: bool,
+    budget_ok: bool,
+    can_enter_offset: bool,
+) -> HpControlResult:
+    """Direct absolute flow/return water-temperature setpoint controller (°C)."""
+    tuning = config.tuning
+    is_inverter = tuning.heat_source_profile.is_modulating
+    no_aoz = max(0.0, tuning.always_on_weight) <= 1e-6
+    min_c = float(tuning.hp_min_water_temp_c)
+    max_c = max(min_c + 1.0, float(tuning.hp_max_water_temp_c))
+    suppress_min = min(0.0, tuning.hp_suppress_offset_k)
+    discretionary_boost_max = _effective_boost_max(config, telemetry, in_defrost_band)
+    eff_cost_0 = thermal_cost_factor_0 if has_price_variation else price_factor_0
+
+    all_open_indices = [
+        i
+        for i, z in enumerate(config.zones)
+        if z.hvac_mode == "heat" and all_open_valves and all_open_valves.get(z.id, False)
+    ]
+    demand_indices = [
+        i
+        for i in all_open_indices
+        if demand_open_valves and demand_open_valves.get(config.zones[i].id, False)
+    ]
+    max_overheat = max(
+        (peaks_6h[i] - high_0[i] for i in all_open_indices),
+        default=0.0,
+    )
+    max_underheat = max(
+        (low_0[i] - peaks_6h[i] for i in demand_indices),
+        default=0.0,
+    )
+    idle_deficit = (
+        max((low_0[i] - cur_ops[i] for i in demand_indices), default=0.0)
+        if (not telemetry.compressor_on and cur_ops is not None)
+        else 0.0
+    )
+    eff_underheat = max(max_underheat, idle_deficit)
+
+    if no_aoz and demand_open_w <= 1e-6 and open_uncontrolled_w <= 1e-6:
+        target_c = min_c
+        reason = "min_safe_flow_suppress" if all_open_indices else "no_demand_suppress"
+    elif required_water_temp_c is not None:
+        raw_c = float(required_water_temp_c)
+        if max_overheat > 0.1 and eff_underheat <= 0.1:
+            raw_c -= clamp(2.0 * max_overheat, 0.0, 2.0)
+        elif eff_underheat > 0.1:
+            underheat_gain = 4.0 if (not telemetry.compressor_on) else 2.0
+            underheat_cap = 3.0 if underheat_gain > 2.0 else 2.0
+            raw_c += clamp(underheat_gain * eff_underheat, 0.0, underheat_cap)
+        elif (
+            is_inverter
+            and mod_regime_frac >= 0.5
+            and demand_indices
+            and cur_ops is not None
+            and max_overheat <= 0.1
+            and eff_underheat <= 0.05
+            and min(cur_ops[i] - low_0[i] for i in demand_indices) > 0.25
+            and min(peaks_6h[i] - 0.5 * (low_0[i] + high_0[i]) for i in demand_indices) > 0.15
+        ):
+            raw_c -= 0.5
+
+        if pv_boost_eligible:
+            raw_c += discretionary_boost_max
+            reason = "pv_surplus_boost"
+        elif price_boost_eligible:
+            raw_c += discretionary_boost_max
+            reason = "price_cheap_boost"
+        elif (
+            (price_tier == "expensive" or (has_price_variation and eff_cost_0 >= 1.15))
+            and eff_cost_0 >= 1.15
+            and pv_cov_0 <= 0.25
+            and eff_underheat <= 0.1
+            and suppress_min < 0.0
+        ):
+            price_excess = clamp((eff_cost_0 - 1.15) / 0.5, 0.25, 1.0)
+            raw_c += suppress_min * price_excess
+            reason = "price_peak_suppress"
+        else:
+            reason = "direct_target_tracking"
+
+        target_c = clamp(round(raw_c * 2.0) / 2.0, min_c, max_c)
+    else:
+        return HpControlResult(
+            recommended_offset_k=None,
+            cycle_trim_active=False,
+            cycle_trim_offset_k=None,
+            reason="on_target",
+            recommended_target_temp_c=None,
+        )
+
+    if abs(target_c - cur_target_c) < 0.45:
+        return HpControlResult(
+            recommended_offset_k=None,
+            cycle_trim_active=False,
+            cycle_trim_offset_k=None,
+            reason="on_target",
+            recommended_target_temp_c=None,
+        )
+
+    idle_underheat_rescue = (
+        (not telemetry.compressor_on)
+        and (target_c > cur_target_c)
+        and (eff_underheat >= 0.20)
+    )
+    if not cooldown_ok and not idle_underheat_rescue:
+        return HpControlResult(
+            recommended_offset_k=None,
+            cycle_trim_active=False,
+            cycle_trim_offset_k=None,
+            reason="write_cooldown",
+            recommended_target_temp_c=None,
+        )
+
+    is_lowering = target_c < cur_target_c
+    allowed = is_lowering or budget_ok or can_enter_offset
+    if not allowed:
+        return HpControlResult(
+            recommended_offset_k=None,
+            cycle_trim_active=False,
+            cycle_trim_offset_k=None,
+            reason="daily_budget_reached",
+            recommended_target_temp_c=None,
+        )
+
+    return HpControlResult(
+        recommended_offset_k=None,
+        cycle_trim_active=False,
+        cycle_trim_offset_k=None,
+        reason=reason,
+        recommended_target_temp_c=target_c,
+    )
+
+
 def compute_hp_offset_control(
     config: SystemConfig,
     telemetry: TelemetrySnapshot,
@@ -755,8 +962,12 @@ def compute_hp_offset_control(
     price_precharge_0: bool = False,
     price_factor_0: float = 1.0,
     price_tier: str = "disabled",
+    thermal_cost_factor_0: float = 1.0,
+    mod_regime_frac: float = 0.0,
+    in_defrost_band: bool = False,
+    has_price_variation: bool = False,
 ) -> HpControlResult:
-    """Compute two-layer bounded HP curve offset recommendation and cycle-trim state."""
+    """Compute two-layer bounded HP curve offset, direct target temp, and cycle-trim state."""
     tuning = config.tuning
     if not tuning.heat_source_profile.supports_curve_control:
         return HpControlResult(
@@ -765,7 +976,8 @@ def compute_hp_offset_control(
             cycle_trim_offset_k=None,
             reason="unsupported_heat_source",
         )
-    if telemetry.hp_offset_k is None:
+    use_direct_target = telemetry.hp_target_write_temp_c is not None
+    if (not use_direct_target) and telemetry.hp_offset_k is None:
         return HpControlResult(
             recommended_offset_k=None,
             cycle_trim_active=cycle_trim_active,
@@ -790,7 +1002,56 @@ def compute_hp_offset_control(
         or (not recent)
         or ((now_ts - max(recent)) >= tuning.hp_write_cooldown_hours * 3600.0)
     )
-    cur_offset = telemetry.hp_offset_k
+
+    if use_direct_target:
+        if not any(z.hvac_mode == "heat" for z in config.zones):
+            return HpControlResult(None, False, None, "no_heat_zones")
+        pv_boost_eligible = _is_pv_boost_eligible(
+            config,
+            telemetry,
+            pv_cov_0,
+            demand_open_valves,
+            cur_ops,
+            open_uncontrolled_w,
+        )
+        eff_cost_0 = thermal_cost_factor_0 if has_price_variation else price_factor_0
+        price_boost_eligible = _is_price_boost_eligible(
+            config,
+            telemetry,
+            price_precharge_0,
+            eff_cost_0,
+            demand_open_valves,
+            cur_ops,
+            open_uncontrolled_w,
+        )
+        return _compute_direct_target_temp(
+            config,
+            telemetry,
+            peaks_6h,
+            low_0,
+            high_0,
+            float(telemetry.hp_target_write_temp_c),  # type: ignore[arg-type]
+            required_water_temp_c,
+            all_open_valves,
+            demand_open_valves,
+            demand_open_w,
+            open_uncontrolled_w,
+            pv_boost_eligible,
+            price_boost_eligible,
+            cur_ops,
+            price_tier,
+            price_factor_0,
+            pv_cov_0,
+            thermal_cost_factor_0,
+            mod_regime_frac,
+            in_defrost_band,
+            has_price_variation,
+            cooldown_ok,
+            budget_ok,
+            can_enter_offset,
+        )
+
+    cur_offset = telemetry.hp_offset_k  # type: ignore[assignment]
 
     # Layer 2: Fixed-speed cycle-fatigue & mild-day split pulse
     early_result, bypass_cooldown, bypass_budget = _evaluate_cycle_trim(
@@ -827,11 +1088,12 @@ def compute_hp_offset_control(
         cur_ops,
         open_uncontrolled_w,
     )
+    eff_cost_0 = thermal_cost_factor_0 if has_price_variation else price_factor_0
     price_boost_eligible = _is_price_boost_eligible(
         config,
         telemetry,
         price_precharge_0,
-        price_factor_0,
+        eff_cost_0,
         demand_open_valves,
         cur_ops,
         open_uncontrolled_w,
@@ -858,6 +1120,10 @@ def compute_hp_offset_control(
         price_tier=price_tier,
         price_factor_0=price_factor_0,
         pv_cov_0=pv_cov_0,
+        thermal_cost_factor_0=thermal_cost_factor_0,
+        mod_regime_frac=mod_regime_frac,
+        in_defrost_band=in_defrost_band,
+        has_price_variation=has_price_variation,
     )
 
     if abs(target_offset - cur_offset) < 0.4:
