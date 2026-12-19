@@ -375,3 +375,34 @@ def test_golden_episode_t_amb_round_trip_and_mixed_merge():
     assert merged.t_amb is not None
     assert len(merged.t_amb) == len(merged.timestamps)
 
+
+def test_high_watt_duration_gate_allows_brief_spike_blocks_sustained_burn() -> None:
+    """Spikes < 30 min do not veto episodes; sustained >= 30 min events do."""
+    cfg = _make_config()
+
+    # Brief 15-min (3 steps at 5-min dt) >= 1500 W spike in the middle of a 24h window.
+    def brief_spike_fn(step: int) -> list[float]:
+        if 100 <= step < 103:
+            return [1650.0, 0.0]
+        return [0.0, 0.0]
+
+    ds_brief = _simulate_dataset(cfg, hours=24, q_int_fn=brief_spike_fn)
+    eps_brief = extract_candidate_episodes(ds_brief, cfg, pre_quiet_hours=0)
+    assert len(eps_brief) == 1
+
+    # Sustained 30-min (6 steps) >= 1500 W event vetoes the 24h window.
+    def sustained_burn_fn(step: int) -> list[float]:
+        if 100 <= step < 106:
+            return [1650.0, 0.0]
+        return [0.0, 0.0]
+
+    ds_sustained = _simulate_dataset(cfg, hours=24, q_int_fn=sustained_burn_fn)
+    eps_sustained = extract_candidate_episodes(ds_sustained, cfg, pre_quiet_hours=0)
+    assert eps_sustained == []
+
+    # Same 30-min event inside the 24h pre-quiet margin also vetoes the following 24h episode.
+    ds_pre = _simulate_dataset(cfg, hours=48, q_int_fn=sustained_burn_fn)
+    eps_pre = extract_candidate_episodes(ds_pre, cfg, pre_quiet_hours=24)
+    assert eps_pre == []
+
+

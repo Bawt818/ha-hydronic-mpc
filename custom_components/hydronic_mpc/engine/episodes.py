@@ -276,6 +276,7 @@ def extract_candidate_episodes(
     stride_hours: int = EPISODE_STRIDE_HOURS,
     pre_quiet_hours: int = PRE_EPISODE_QUIET_HOURS,
     high_watt_gain_threshold_w: float = 1500.0,
+    high_watt_min_minutes: float = 30.0,
     min_valid_fraction: float = 0.95,
     min_zone_unmasked_fraction: float = 0.85,
     min_mean_unmasked_fraction: float = 0.92,
@@ -284,8 +285,10 @@ def extract_candidate_episodes(
     """Scan ``dataset`` for clean, high-excitation 24h Golden Episodes.
 
     Enforces a ``pre_quiet_hours`` (default 24h) quiet margin prior to each
-    episode's start so residual radiant heat from fireplaces/ovens has
-    dissipated and slab initialization begins near equilibrium.
+    episode's start so residual radiant heat from sustained fireplaces/ovens
+    has dissipated and slab initialization begins near equilibrium. Brief
+    high-watt spikes shorter than ``high_watt_min_minutes`` (default 30 min)
+    are ignored so short kitchen/appliance bursts do not veto entire windows.
     """
     n_steps = len(dataset.timestamps)
     n_zones = len(config.zones)
@@ -302,12 +305,26 @@ def extract_candidate_episodes(
     # Run sensorless disturbance detector once across the input dataset.
     auto_zlm, auto_atz, _ = _detect_unmodeled_disturbances(config, dataset)
 
-    # Identify steps with an active high-watt gain or auto-detected disturbance
-    # so we can enforce both in-window cleanliness and pre-episode quiet margin.
-    high_gain_step = [
+    # Identify steps belonging to a sustained high-watt gain run (>= high_watt_min_minutes)
+    # or auto-detected disturbance so brief appliance spikes do not veto clean windows.
+    raw_high = [
         any(abs(v) >= high_watt_gain_threshold_w for v in dataset.q_int[t])
         for t in range(n_steps)
     ]
+    min_run_steps = max(
+        1, int(math.ceil(max(0.0, high_watt_min_minutes) * 60.0 / dataset.dt_s))
+    )
+    high_gain_step = [False] * n_steps
+    run_start: int | None = None
+    for t in range(n_steps + 1):
+        is_hi = t < n_steps and raw_high[t]
+        if is_hi and run_start is None:
+            run_start = t
+        elif (not is_hi) and run_start is not None:
+            if (t - run_start) >= min_run_steps:
+                for k in range(run_start, t):
+                    high_gain_step[k] = True
+            run_start = None
     base_zlm = dataset.zone_loss_mask
     auto_spike_step = [False] * n_steps
     for t in range(n_steps):
