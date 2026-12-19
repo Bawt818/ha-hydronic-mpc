@@ -180,6 +180,9 @@ series:
     stroke_width: 0
     opacity: 0.18
     color: "#ef4444"
+    show:
+      in_header: false
+      legend_value: false
     transform: "return x === 'on' ? 1 : 0;"
 ```
 
