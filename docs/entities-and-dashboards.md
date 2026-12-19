@@ -53,6 +53,7 @@ Hydronic Coupled MPC creates **one central Hub device** and **one Device per con
 | :--- | :---: | :--- |
 | **Recommended Valve** | `opening` | `ON` = MPC recommends opening this zone's valve(s), `OFF` = closed. Compare against your physical relay in Shadow Mode. |
 | **Dew Point Guard Active** | `problem` | `ON` = emergency cooling valve shutoff active because supply water temperature is within `dew_point_margin_c` of the room's dew point. |
+| **Fallback Mode** *(hub)* | `problem` | `ON` = automatic hysteresis fallback is active because an active zone's temperature sensor has been unavailable longer than `sensor_unavailable_timeout_minutes` (zones in `off` mode are ignored) or the observer/MPC solver raised an error. Also triggers an auto-dismissing `persistent_notification`. Attributes include `fallback_reason`, `degraded_zones`, `degraded_zone_names`, `solver_error`, `consecutive_solver_errors`, `last_solver_error_utc`, and `zone_reasons`. |
 
 ### Per-Zone Diagnostic Sensors (`sensor`)
 
@@ -96,8 +97,13 @@ Hydronic Coupled MPC creates **one central Hub device** and **one Device per con
 | `mid_cycle_open_blocked` | Closed | Kept closed while a mature heating cycle is already running (`mid_cycle_open_penalty`) to avoid perturbing the active cycle (bypassed only for deep `> 0.50 °C` deficits, hard safe-flow, or a 10-minute warm-loop reopen grace after a brief mid-cycle closure). |
 | `dwell_hold_closed` | Closed | Recently closed and held closed until `min_dwell_minutes` elapses. |
 | `hvac_off` | Closed | Zone `climate` entity is set to `off` (or season mode does not match zone HVAC mode). |
-| `sensor_unhealthy_hold` | Hold | Room temperature sensor is unavailable/stale; holding last safe valve state. |
-| `sensor_unhealthy_overheat` | Closed | Room temperature sensor is unavailable/stale and estimated temperature exceeds `hard_overheat_c`; closed as a fail-safe. |
+| `sensor_unhealthy_hysteresis_open` | Open | Active room temperature sensor is unavailable/stale past `sensor_unavailable_timeout_minutes`; valve opened by bang-bang hysteresis fallback using EKF open-loop operative temperature. |
+| `sensor_unhealthy_hysteresis_closed` | Closed | Active room temperature sensor is unavailable/stale past `sensor_unavailable_timeout_minutes`; valve closed by bang-bang hysteresis fallback using EKF open-loop operative temperature. |
+| `sensor_unhealthy_overheat` | Closed | Room temperature sensor is unavailable/stale and estimated temperature exceeds `target + hard_overheat_c`; closed immediately bypassing `min_dwell_minutes`. |
+| `fallback_hysteresis_open` | Open | Observer/MPC solver error fallback opened the valve using live or last-known room temperature. |
+| `fallback_hysteresis_closed` | Closed | Observer/MPC solver error fallback closed the valve using live or last-known room temperature. |
+| `fallback_overheat` | Closed | Observer/MPC solver error fallback closed the valve immediately because temperature exceeded `target + hard_overheat_c`. |
+| `fallback_hold_no_temp` | Hold | Observer/MPC solver error fallback has no finite live or last-known temperature for this zone; holding last valve state. |
 | `probe_heat` | Open | Active SysID zone probe is in its heating pulse phase (requests heat-pump demand). |
 | `probe_heat_piggyback` | Open | Active `piggyback_only` zone probe is open because another room is already demanding heat. |
 | `probe_heat_waiting_hp` | Closed | Active `piggyback_only` zone probe is in heat phase, waiting for another room to demand heat. |

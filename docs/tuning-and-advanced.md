@@ -160,9 +160,14 @@ Hydronic Coupled MPC combines two complementary layers of model learning:
   - Wrong `always_on_weight` or `hydraulic_weight` proportions, or `hp_status_entity` not excluding DHW cycles.
   - Missing `pass_through_weight` on a hallway/bedroom where transit pipes run under the floor.
 
-### What happens if a room temperature sensor goes `unavailable`?
-- The EKF marks `sensor_healthy = false` for that zone and continues predicting from the physics model.
-- The optimizer freezes the valve in a safe hold (`sensor_unhealthy_hold`), or forces the valve closed (`sensor_unhealthy_overheat`) if estimated air temperature exceeds `target + hard_overheat_c` (`+0.8 °C`).
+### What happens if a room temperature sensor goes `unavailable` or the solver throws an error?
+- **Active room sensor unavailable past `sensor_unavailable_timeout_minutes` (default `60 min`):**
+  - The EKF marks `sensor_healthy = false` and continues predicting open-loop operative temperature from the physics model.
+  - Affected active zones (heating or cooling; `hvac_mode == off` zones and hub `season_mode == off` are ignored) switch to bang-bang hysteresis fallback (`±fallback_hysteresis_c`, default `0.3 °C`) respecting `min_dwell_minutes`, `min_safe_flow_weight`, cooling `dew_point_guard_enabled`, and immediate `hard_overheat_c` (`+0.8 °C`) shutoff bypassing dwell. Healthy zones continue normal MPC.
+  - Reason codes report `sensor_unhealthy_hysteresis_open`, `sensor_unhealthy_hysteresis_closed`, or `sensor_unhealthy_overheat`.
+- **Observer or MPC solver exception:**
+  - The coordinator catches the exception so updates stay online, switches all active zones to pure hysteresis fallback (`engine/fallback.py`) using live sensor temperature → persisted last-known temperature → neutral hold, preserves `min_safe_flow_weight`, and leaves heat-source curve/offset untouched (`None`).
+- **Alerting:** Both conditions turn on `binary_sensor.<hub>_fallback_mode` (`device_class: problem`) and create a deduplicated `persistent_notification` that auto-dismisses once normal operation resumes.
 
 ---
 

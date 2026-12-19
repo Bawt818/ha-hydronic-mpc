@@ -230,6 +230,8 @@ See [Scheduling & PV Pre-Charging](scheduling-and-pv.md) for full behavioral det
 | **Post-DHW Alignment** | Alignment Bonus Weight | `post_dhw_bonus` | `0.06` |
 | **Cooling Safety** | Enable Emergency Dew-Point Valve Shutoff | `dew_point_guard_enabled` | `false` |
 | **Cooling Safety** | Cooling Dew-Point Safety Margin (°C) | `dew_point_margin_c` | `1.5` (passive GSHP) / `2.0` (active ASHP) |
+| **Fallback & Sensor Safety** | Sensor Unavailable Timeout (minutes) | `sensor_unavailable_timeout_minutes` | `60` |
+| **Fallback & Sensor Safety** | Fallback Hysteresis Half-Band (°C) | `fallback_hysteresis_c` | `0.3` |
 | **Expert Weights** | Cold/Cloudy Keep-Open Bonus | `cold_keep_open_bonus` | `0.22` |
 | **Expert Weights** | Minimum Active Flow Penalty | `min_flow_penalty` | `0.02` |
 | **Expert Weights** | Valve Switch Penalty | `switch_penalty` | `0.015` |
