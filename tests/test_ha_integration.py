@@ -5816,6 +5816,137 @@ def test_coordinator_discards_legacy_v1_gain_profiles_on_load():
     asyncio.run(_run())
 
 
+def test_direct_target_water_temp_config_actuation_and_sensor_attrs():
+    """Direct target water-temp entity validates bounds, actuates with min/max clamping, takes precedence over offset, and exposes hub sensor attrs."""
+    states_map = {
+        "binary_sensor.comp": ("on", {}),
+        "sensor.hp_status": ("heating", {}),
+        "sensor.hp_heat": ("5000", {"unit_of_measurement": "W"}),
+        "sensor.t_out": ("0.0", {}),
+        "sensor.t_liv": ("20.2", {}),
+        "switch.liv_1": ("on", {}),
+        "number.hp_target": ("30.0", {"min": 25.0, "max": 33.5}),
+        "number.hp_offset": ("0.0", {"min": -5.0, "max": 5.0}),
+    }
+
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        cs_mod = importlib.import_module("custom_components.hydronic_mpc.config_schemas")
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        sensor_mod = importlib.import_module("custom_components.hydronic_mpc.sensor")
+        models_mod = importlib.import_module("custom_components.hydronic_mpc.engine.models")
+
+        # 1) Tuning validation catches min >= max
+        assert (
+            cs_mod.validate_tuning_input(
+                {
+                    "post_dhw_delay_minutes": 10,
+                    "post_dhw_window_end_minutes": 40,
+                    "cycle_soft_trim_minutes": 60,
+                    "cycle_hard_trim_minutes": 75,
+                    "cycle_soft_trim_offset_k": -2.0,
+                    "cycle_hard_trim_offset_k": -3.0,
+                    "hp_min_water_temp_c": 35.0,
+                    "hp_max_water_temp_c": 30.0,
+                }
+            )
+            == "invalid_water_temp_bounds"
+        )
+
+        # 2) Direct target write entity actuates clamped to entity max (33.5) and beats hp_offset_entity
+        calls = []
+        hass = HomeAssistant(states_map)
+        hass.data = {}
+
+        async def _fake_call(domain, service, data, blocking=False):
+            calls.append((domain, service, data))
+
+        hass.services.async_call = _fake_call
+        base_data = {
+            "hub_name": "ASHP Hub",
+            "heat_source_type": "ashp_inverter",
+            "nominal_hp_power_w": 10000.0,
+            "compressor_entity": "binary_sensor.comp",
+            "hp_status_entity": "sensor.hp_status",
+            "hp_heat_output_entity": "sensor.hp_heat",
+            "outdoor_temp_entity": "sensor.t_out",
+            "hp_target_write_entity": "number.hp_target",
+            "hp_offset_entity": "number.hp_offset",
+            "zones": [
+                {
+                    "id": "living",
+                    "name": "Living",
+                    "temp_entity": "sensor.t_liv",
+                    "valve_entities": ["switch.liv_1"],
+                    "hydraulic_weight": 4.0,
+                    "u_out_wk": 150.0,
+                    "target_heat_c": 21.5,
+                }
+            ],
+            "tuning": {
+                "heat_source_type": "ashp_inverter",
+                "nominal_hp_power_w": 10000.0,
+                "min_hp_power_w": 2500.0,
+                "always_on_weight": 0.0,
+                "hp_min_water_temp_c": 22.0,
+                "hp_max_water_temp_c": 40.0,
+                "hp_write_cooldown_hours": 0.0,
+                "hp_max_writes_per_day": 0,
+            },
+        }
+        entry = ConfigEntry("entry_direct", dict(base_data))
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        coord.shadow_mode = False
+        coord.hp_curve_control_enabled = True
+
+        data = await coord._async_update_data()
+        coord.data = data
+        # Fallback: hp_target_temp picks up hp_target_write_temp_c when read-only sensor unset
+        assert data.telemetry.hp_target_temp == 30.0
+        assert data.telemetry.hp_target_write_temp_c == 30.0
+
+        # Actuate explicit decision above entity max=33.5 to verify clamping + precedence over offset
+        calls.clear()
+        dec = models_mod.ControlDecision(
+            season_mode="heating",
+            recommended_valves={"living": True},
+            dew_point_locked={"living": False},
+            predicted_6h_peak_c={"living": 21.2},
+            active_flow_fraction=1.0,
+            recommended_hp_offset_k=1.5,
+            recommended_target_temp_c=36.0,
+            modulation_regime="modulating",
+            mod_regime_frac=1.0,
+            effective_min_hp_power_w=2450.0,
+            thermal_cost_factor_now=0.92,
+        )
+        await coord._apply_decision(dec, data.telemetry, 1000.0)
+        num_calls = [c for c in calls if c[0] == "number" and c[1] == "set_value"]
+        assert len(num_calls) == 1
+        assert num_calls[0][2]["entity_id"] == "number.hp_target"
+        assert num_calls[0][2]["value"] == 33.5
+
+        # 3) Hub sensor attributes expose new diagnostic fields
+        coord.data = coord_mod.CoordinatorData(
+            estimates=data.estimates,
+            decision=dec,
+            telemetry=data.telemetry,
+            timestamp_utc=data.timestamp_utc,
+            hp_writes_today=1,
+            weather=data.weather,
+            duty_cycle_summary=data.duty_cycle_summary,
+        )
+        ent = sensor_mod.HubDiagnosticSensor(coord, entry, "required_water_temp")
+        attrs = ent.extra_state_attributes
+        assert attrs["recommended_target_temp_c"] == 36.0
+        assert attrs["modulation_regime"] == "modulating"
+        assert attrs["mod_regime_frac"] == 1.0
+        assert attrs["effective_min_hp_power_w"] == 2450.0
+        assert attrs["thermal_cost_factor_now"] == 0.92
+
+    asyncio.run(_run())
+
+
 
 
 

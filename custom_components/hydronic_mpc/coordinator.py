@@ -32,6 +32,7 @@ from .const import (
     CONF_HP_HEAT_OUTPUT_ENTITY,
     CONF_HP_MODULATION_ENTITY,
     CONF_HP_OFFSET_ENTITY,
+    CONF_HP_TARGET_WRITE_ENTITY,
     CONF_HP_STATUS_ENTITY,
     CONF_HP_TARGET_TEMP_ENTITY,
     CONF_HUB,
@@ -1025,6 +1026,10 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         brine_in_c = read_float(hass, self._hub_val(CONF_BRINE_IN_ENTITY))
         hp_target_ent = self._hub_val(CONF_HP_TARGET_TEMP_ENTITY)
         hp_target_temp_c = read_float(hass, hp_target_ent)
+        hp_target_write_ent = self._hub_val(CONF_HP_TARGET_WRITE_ENTITY)
+        hp_target_write_c = read_float(hass, hp_target_write_ent)
+        if hp_target_temp_c is None and hp_target_write_c is not None:
+            hp_target_temp_c = hp_target_write_c
         hp_target_temp_unavail = bool(hp_target_ent) and (hp_target_temp_c is None)
 
         cool_ent = self._hub_val(CONF_COOLING_ACTIVE_ENTITY)
@@ -1128,6 +1133,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             brine_in_temp=brine_in_c,
             hp_target_temp=hp_target_temp_c,
             hp_target_temp_unavailable=hp_target_temp_unavail,
+            hp_target_write_temp_c=hp_target_write_c,
             seconds_since_dhw_end=seconds_since_dhw_end,
             uncontrolled_valve_open=uncontrolled_valve_open,
             has_active_entity=has_active_ent,
@@ -1442,6 +1448,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             duty_learner=self.duty_learner,
             q_int_rad_now=q_int_rad_now,
             probe_actions=probe_actions or None,
+            hp_curve_control_enabled=self.hp_curve_control_enabled,
         )
         self._last_in_setback_ramp = (
             decision.season_mode == "heating"
@@ -1553,7 +1560,15 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 self.last_valve_change_ts[z.id] = now_ts
                 need_save = True
 
-        # Optional bounded HP curve control & cycle-shaper state sync
+        # Optional bounded HP curve offset OR direct target water-temp control
+        target_write_entity = self._hub_val(CONF_HP_TARGET_WRITE_ENTITY)
+        target_write_state = (
+            self.hass.states.get(target_write_entity) if target_write_entity else None
+        )
+        target_write_available = (
+            target_write_state is not None
+            and str(target_write_state.state).lower() not in _UNAVAILABLE
+        )
         corr_entity = self._hub_val(CONF_HP_OFFSET_ENTITY)
         corr_state = self.hass.states.get(corr_entity) if corr_entity else None
         corr_available = (
@@ -1562,23 +1577,53 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         if (
             self.hp_curve_control_enabled
             and self.system_config.tuning.heat_source_profile.supports_curve_control
-            and corr_entity
-            and corr_available
-            and decision.recommended_hp_offset_k is not None
         ):
-            await self.hass.services.async_call(
-                "number",
-                "set_value",
-                {
-                    "entity_id": corr_entity,
-                    "value": decision.recommended_hp_offset_k,
-                },
-                blocking=True,
-            )
-            self.hp_write_history.append(now_ts)
-            need_save = True
+            if (
+                target_write_entity
+                and target_write_available
+                and decision.recommended_target_temp_c is not None
+            ):
+                val = float(decision.recommended_target_temp_c)
+                attrs = getattr(target_write_state, "attributes", {}) or {}
+                if attrs.get("min") is not None:
+                    try:
+                        val = max(float(attrs["min"]), val)
+                    except (TypeError, ValueError):
+                        pass
+                if attrs.get("max") is not None:
+                    try:
+                        val = min(float(attrs["max"]), val)
+                    except (TypeError, ValueError):
+                        pass
+                await self.hass.services.async_call(
+                    "number",
+                    "set_value",
+                    {
+                        "entity_id": target_write_entity,
+                        "value": round(val, 1),
+                    },
+                    blocking=True,
+                )
+                self.hp_write_history.append(now_ts)
+                need_save = True
+            elif (
+                corr_entity
+                and corr_available
+                and decision.recommended_hp_offset_k is not None
+            ):
+                await self.hass.services.async_call(
+                    "number",
+                    "set_value",
+                    {
+                        "entity_id": corr_entity,
+                        "value": decision.recommended_hp_offset_k,
+                    },
+                    blocking=True,
+                )
+                self.hp_write_history.append(now_ts)
+                need_save = True
 
-        if self.hp_curve_control_enabled and corr_entity:
+        if self.hp_curve_control_enabled and corr_entity and not target_write_entity:
             if corr_available:
                 was_active = self._cycle_trim_active
                 self._cycle_trim_active = decision.cycle_trim_active

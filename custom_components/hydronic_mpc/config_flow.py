@@ -60,6 +60,7 @@ from .const import (
     CONF_GRID_EXPORT_ENTITY,
     CONF_HEAT_SOURCE_TYPE,
     CONF_HP_OFFSET_ENTITY,
+    CONF_HP_TARGET_WRITE_ENTITY,
     CONF_HUB,
     CONF_HUB_NAME,
     CONF_LEGACY_LUXTRONIK_CORRECTION_ENTITY,
@@ -1004,7 +1005,10 @@ class HydronicMPCOptionsFlow(OptionsFlow):
             raw_tuning[CONF_HEAT_SOURCE_TYPE] = merged_hub[CONF_HEAT_SOURCE_TYPE]
         t = TuningConfig.from_dict(raw_tuning).to_dict()
         cur_source = t[CONF_HEAT_SOURCE_TYPE]
-        has_curve_ctrl = bool(merged_hub.get(CONF_HP_OFFSET_ENTITY))
+        has_curve_ctrl = bool(
+            merged_hub.get(CONF_HP_OFFSET_ENTITY)
+            or merged_hub.get(CONF_HP_TARGET_WRITE_ENTITY)
+        )
         has_cooling = bool(merged_hub.get(CONF_COOLING_ACTIVE_ENTITY)) or any(
             z.get("humidity_entity") for z in draft[CONF_ZONES]
         )

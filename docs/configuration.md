@@ -48,11 +48,12 @@ Core telemetry for the heat source, outdoor weather, and optional curve control.
 | **Cloud Coverage Sensor (%)** | `cloud_coverage_entity` | Overrides the weather entity's current cloud percentage (`0–100%`) for step-0 solar estimation. |
 | **Solar Irradiance Sensor (W/m²)** | `solar_irradiance_entity` | Direct pyranometer / weather-station GHI measurement (`W/m²`) for step-0 solar gain. |
 
-### Heat Pump Curve / Target Offset Control (Optional)
+### Heat Pump Curve / Target Temperature Control (Optional)
 
 | Field | Key | Description |
 | :--- | :--- | :--- |
 | **Heat Pump Curve / Target Offset Entity** | `hp_offset_entity` | Writable `number.*` entity for parallel heating-curve shift in Kelvin (e.g., Luxtronik return-temp offset or generic HP offset). Only written when **Shadow Mode** is OFF **and** **Allow Bounded Heat Pump Curve Control** is ON. |
+| **Heat Pump Direct Target Water Temperature Entity** | `hp_target_write_entity` | Optional writable `number.*` entity for absolute target flow/return temperature in °C. Takes precedence over `hp_offset_entity` when configured and available; clamped to `[hp_min_water_temp_c, hp_max_water_temp_c]` and the entity's own `min`/`max` attributes. |
 
 ---
 
@@ -209,11 +210,13 @@ See [Scheduling & PV Pre-Charging](scheduling-and-pv.md) for full behavioral det
 | **Core Hydraulics** | Soft Minimum Active Flow Weight (Small-Zone Batching) | `min_active_flow_weight` | `2.5` |
 | **Core Hydraulics** | Minimum Valve Dwell Time (minutes) | `min_dwell_minutes` | `25` |
 | **HP Curve Control** | Target Water Temperature Reference | `hp_target_temp_ref` | `return` (`gshp_fixed`) / `flow` (others) |
-| **HP Curve Control** | Max Curve Writes per 24h (0 = unlimited) | `hp_max_writes_per_day` | `6` |
-| **HP Curve Control** | Curve Write Cooldown (hours, 0 = none) | `hp_write_cooldown_hours` | `3.0` |
+| **HP Curve Control** | Max Writes per 24h (0 = unlimited) | `hp_max_writes_per_day` | `6` (keep conservative on EEPROM HPs; RAM/Modbus inverters can use `24–48` or `0`) |
+| **HP Curve Control** | Write Cooldown (hours, 0 = none) | `hp_write_cooldown_hours` | `3.0` (RAM/Modbus inverters can use `0.5–1.0`) |
 | **HP Curve Control** | Overheat Suppress Offset (K) | `hp_suppress_offset_k` | `-2.0` |
 | **HP Curve Control** | Underheat / PV Boost Offset (K) | `hp_boost_offset_k` | `0.5` |
 | **HP Curve Control** | Required Water Temp Calibration Offset (K) | `hp_water_temp_margin_k` | `0.0` |
+| **HP Curve Control** | Direct Target Min Water Temperature (°C) | `hp_min_water_temp_c` | `22.0` |
+| **HP Curve Control** | Direct Target Max Water Temperature (°C) | `hp_max_water_temp_c` | `40.0` |
 | **Fixed-Speed Cycle Shaper** | Enable Rolling-Fatigue Cycle Shaper | `cycle_trim_enabled` | `false` |
 | **Fixed-Speed Cycle Shaper** | Compressor Fatigue Half-Life (minutes) | `cycle_fatigue_half_life_minutes` | `45` |
 | **Fixed-Speed Cycle Shaper** | Soft Mild-Day Split Trigger (minutes) | `cycle_soft_trim_minutes` | `60` |

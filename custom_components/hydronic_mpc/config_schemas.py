@@ -39,6 +39,7 @@ from .const import (
     CONF_HP_HEAT_OUTPUT_ENTITY,
     CONF_HP_MODULATION_ENTITY,
     CONF_HP_OFFSET_ENTITY,
+    CONF_HP_TARGET_WRITE_ENTITY,
     CONF_HP_STATUS_ENTITY,
     CONF_HP_TARGET_TEMP_ENTITY,
     CONF_HUB_NAME,
@@ -119,7 +120,10 @@ _HUB_SECTION_ENTITIES: tuple[tuple[str, tuple[tuple[str, str | list[str]], ...]]
     ),
     (
         "hp_curve_control",
-        ((CONF_HP_OFFSET_ENTITY, "number"),),
+        (
+            (CONF_HP_OFFSET_ENTITY, "number"),
+            (CONF_HP_TARGET_WRITE_ENTITY, "number"),
+        ),
     ),
 )
 
@@ -157,6 +161,8 @@ _HP_CURVE_NUMERIC_SPECS: tuple[tuple[str, float, float, float], ...] = (
     ("hp_suppress_offset_k", -5.0, 0.0, 0.5),
     ("hp_boost_offset_k", 0.0, 5.0, 0.5),
     ("hp_water_temp_margin_k", -3.0, 3.0, 0.1),
+    ("hp_min_water_temp_c", 18.0, 35.0, 0.5),
+    ("hp_max_water_temp_c", 25.0, 55.0, 0.5),
 )
 
 _CYCLE_TRIM_NUMERIC_SPECS: tuple[tuple[str, float, float, float], ...] = (
@@ -319,7 +325,15 @@ def _hub_section_entities(profile: HeatSourceProfile) -> tuple[tuple[str, tuple[
         ),
     ]
     if profile.supports_curve_control:
-        sections.append(("hp_curve_control", ((CONF_HP_OFFSET_ENTITY, "number"),)))
+        sections.append(
+            (
+                "hp_curve_control",
+                (
+                    (CONF_HP_OFFSET_ENTITY, "number"),
+                    (CONF_HP_TARGET_WRITE_ENTITY, "number"),
+                ),
+            )
+        )
     return tuple(sections)
 
 
@@ -1136,6 +1150,8 @@ def validate_tuning_input(t: dict[str, Any]) -> str | None:
         or float(t["cycle_hard_trim_offset_k"]) > float(t["cycle_soft_trim_offset_k"])
     ):
         return "invalid_cycle_trim"
+    if float(t.get("hp_min_water_temp_c", 22.0)) >= float(t.get("hp_max_water_temp_c", 40.0)):
+        return "invalid_water_temp_bounds"
     return None
 
 

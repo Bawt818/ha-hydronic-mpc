@@ -156,12 +156,14 @@
             }
           },
           "hp_curve_control": {
-            "name": "Heat Pump Curve / Target Offset Control",
+            "name": "Heat Pump Curve / Target Temperature Control",
             "data": {
-              "hp_offset_entity": "Heat Pump Curve / Target Offset Entity"
+              "hp_offset_entity": "Heat Pump Curve / Target Offset Entity",
+              "hp_target_write_entity": "Heat Pump Direct Target Water Temperature Entity"
             },
             "data_description": {
-              "hp_offset_entity": "Writable number entity for parallel curve shift in K (e.g., number.hp_curve_offset)."
+              "hp_offset_entity": "Writable number entity for parallel curve shift in K (e.g., number.hp_curve_offset).",
+              "hp_target_write_entity": "Optional writable number entity for absolute target flow/return temperature in °C (takes precedence over curve offset when set)."
             }
           }
         }
@@ -216,12 +218,14 @@
             }
           },
           "hp_curve_control": {
-            "name": "Boiler Flow Curve / Offset Control",
+            "name": "Boiler Flow Curve / Target Temperature Control",
             "data": {
-              "hp_offset_entity": "Boiler Curve / Target Offset Entity"
+              "hp_offset_entity": "Boiler Curve / Target Offset Entity",
+              "hp_target_write_entity": "Boiler Direct Target Flow Temperature Entity"
             },
             "data_description": {
-              "hp_offset_entity": "Writable number entity for parallel curve shift in K (if supported by your boiler integration)."
+              "hp_offset_entity": "Writable number entity for parallel curve shift in K (if supported by your boiler integration).",
+              "hp_target_write_entity": "Optional writable number entity for absolute target flow temperature in °C (takes precedence over curve offset when set)."
             }
           }
         }
@@ -330,6 +334,7 @@
     "error": {
       "invalid_dhw_window": "Post-DHW start delay must be strictly less than window end time.",
       "invalid_cycle_trim": "Soft trim trigger must be <= hard trim trigger, and hard trim offset must be <= soft trim offset.",
+      "invalid_water_temp_bounds": "Minimum target water temperature must be strictly less than maximum target water temperature.",
       "invalid_azimuth_range": "Unobstructed azimuth min must be strictly less than azimuth max.",
       "invalid_history_start": "History cutoff must be a valid ISO date or datetime (e.g., 2026-12-14 or 2026-12-14T18:00:00).",
       "same_coupling_zones": "Zone A and Zone B must be different rooms.",
@@ -395,12 +400,14 @@
             }
           },
           "hp_curve_control": {
-            "name": "Heat Pump Curve / Target Offset Control",
+            "name": "Heat Pump Curve / Target Temperature Control",
             "data": {
-              "hp_offset_entity": "Heat Pump Curve / Target Offset Entity"
+              "hp_offset_entity": "Heat Pump Curve / Target Offset Entity",
+              "hp_target_write_entity": "Heat Pump Direct Target Water Temperature Entity"
             },
             "data_description": {
-              "hp_offset_entity": "Writable number entity for parallel curve shift in K (e.g., number.hp_curve_offset)."
+              "hp_offset_entity": "Writable number entity for parallel curve shift in K (e.g., number.hp_curve_offset).",
+              "hp_target_write_entity": "Optional writable number entity for absolute target flow/return temperature in °C (takes precedence over curve offset when set)."
             }
           }
         }
@@ -438,12 +445,14 @@
             }
           },
           "hp_curve_control": {
-            "name": "Boiler Flow Curve / Offset Control",
+            "name": "Boiler Flow Curve / Target Temperature Control",
             "data": {
-              "hp_offset_entity": "Boiler Curve / Target Offset Entity"
+              "hp_offset_entity": "Boiler Curve / Target Offset Entity",
+              "hp_target_write_entity": "Boiler Direct Target Flow Temperature Entity"
             },
             "data_description": {
-              "hp_offset_entity": "Writable number entity for parallel curve shift in K (if supported by your boiler integration)."
+              "hp_offset_entity": "Writable number entity for parallel curve shift in K (if supported by your boiler integration).",
+              "hp_target_write_entity": "Optional writable number entity for absolute target flow temperature in °C (takes precedence over curve offset when set)."
             }
           }
         }
@@ -972,14 +981,20 @@
         },
         "sections": {
           "hp_curve_control": {
-            "name": "Heat Pump Curve / Target Offset",
+            "name": "Heat Pump Curve / Target Temperature",
             "data": {
               "hp_target_temp_ref": "Target Water Temperature Reference",
-              "hp_max_writes_per_day": "Max Curve Writes per 24h (0 = unlimited)",
-              "hp_write_cooldown_hours": "Curve Write Cooldown (hours, 0 = none)",
+              "hp_max_writes_per_day": "Max Writes per 24h (0 = unlimited)",
+              "hp_write_cooldown_hours": "Write Cooldown (hours, 0 = none)",
               "hp_suppress_offset_k": "Overheat Suppress Offset (K)",
               "hp_boost_offset_k": "Underheat / PV Boost Offset (K)",
-              "hp_water_temp_margin_k": "Required Water Temp Calibration Offset (K)"
+              "hp_water_temp_margin_k": "Required Water Temp Calibration Offset (K)",
+              "hp_min_water_temp_c": "Direct Target Min Water Temperature (°C)",
+              "hp_max_water_temp_c": "Direct Target Max Water Temperature (°C)"
+            },
+            "data_description": {
+              "hp_max_writes_per_day": "Keep conservative (e.g., 6) on heat pumps that persist settings to EEPROM/NVRAM; RAM/Modbus/MQTT inverter units can use higher limits (24-48 or 0).",
+              "hp_write_cooldown_hours": "Keep conservative (e.g., 3h) on EEPROM-backed heat pumps; RAM/Modbus/MQTT inverter units can use shorter cooldowns (0.5-1h)."
             }
           },
           "cycle_trim": {
