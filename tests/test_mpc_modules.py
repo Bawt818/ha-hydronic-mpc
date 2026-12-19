@@ -2745,6 +2745,83 @@ def test_ashp_no_buffer_defrost_pads_to_min_active_flow():
     assert dec.min_safe_flow_active is True
 
 
+def test_regime_a_slew_rate_and_defrost_physical_floor():
+    from engine.mpc.rollout import _score_candidate_terminal
+
+    z1 = ZoneConfig(id="a", name="A", temp_entity="sensor.a", valve_entities=["switch.a"], hydraulic_weight=3.0, u_out_wk=120.0)
+    z2 = ZoneConfig(id="b", name="B", temp_entity="sensor.b", valve_entities=["switch.b"], hydraulic_weight=3.0, u_out_wk=120.0)
+    z3 = ZoneConfig(id="c", name="C", temp_entity="sensor.c", valve_entities=["switch.c"], hydraulic_weight=1.0, u_out_wk=40.0)
+    cfg = SystemConfig(
+        latitude=52.23,
+        longitude=21.01,
+        zones=[z1, z2, z3],
+        tuning=TuningConfig(
+            heat_source_type="ashp_inverter",
+            nominal_hp_power_w=10000.0,
+            min_hp_power_w=2500.0,
+            always_on_weight=0.0,
+            min_active_flow_weight=2.5,
+            min_flow_penalty=1.0,
+            switch_penalty=0.02,
+        ),
+    )
+    t0 = datetime(2026, 1, 15, 8, 0, tzinfo=timezone.utc)
+    obs = CoupledThermalObserver(cfg, {"a": 21.0, "b": 21.0, "c": 21.0})
+    hours = [8.0 + 0.5 * k for k in range(16)]
+
+    # Active heating in Regime A (cold, -1C -> in defrost band):
+    # cur_vec = [True, False, False] (open_w = 3.0)
+    # Compare closing A and opening C ([False, False, True], open_w=1.0 < 2.5 defrost floor)
+    # vs swapping A->B ([False, True, False], open_w=3.0 -> dW = 0)
+    tel_on = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"a": 21.0, "b": 21.0, "c": 21.0},
+        zone_humidities={"a": 45.0, "b": 45.0, "c": 45.0},
+        valve_open={"a": True, "b": False, "c": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=5000.0,
+        flow_in_temp=35.0,
+        flow_out_temp=30.0,
+        outdoor_temp=-1.0,
+    )
+    ctx_on = build_heating_context(
+        cfg, obs, tel_on, [-1.0] * 16, [[0.0, 0.0, 0.0]] * 16, [[0.0, 0.0, 0.0]] * 16, 0.0, hours, [0.0] * 16,
+        False, {"a": True, "b": False, "c": False}, {"a": 0.0, "b": 0.0, "c": 0.0}, t0.timestamp(),
+    )
+    b_on = build_comfort_bounds(ctx_on)
+    assert ctx_on.modulation_regime == "modulating"
+    assert ctx_on.in_defrost_band is True
+    # Equal-weight swap [False, True, False] (dW=0) beats big weight drop [False, False, True]
+    # even when ignoring defrost band by looking at slew cost directly
+    c_swap = _score_candidate_terminal(ctx_on, b_on, [False, True, False], [21.0, 21.0, 21.0], True)
+    c_drop = _score_candidate_terminal(ctx_on, b_on, [False, False, True], [21.0, 21.0, 21.0], True)
+    assert c_swap < c_drop - 0.50
+
+    # Cold start (is_heating_now=False, cur_vec=[False, False, False]): slew-rate penalty must NOT apply
+    tel_off = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"a": 21.0, "b": 21.0, "c": 21.0},
+        zone_humidities={"a": 45.0, "b": 45.0, "c": 45.0},
+        valve_open={"a": False, "b": False, "c": False},
+        compressor_on=False,
+        hp_status="idle",
+        hp_heat_output_w=None,
+        flow_in_temp=None,
+        flow_out_temp=None,
+        outdoor_temp=-10.0,
+    )
+    ctx_off = build_heating_context(
+        cfg, obs, tel_off, [-10.0] * 16, [[0.0, 0.0, 0.0]] * 16, [[0.0, 0.0, 0.0]] * 16, 200.0, hours, [0.0] * 16,
+        False, {"a": False, "b": False, "c": False}, {"a": 0.0, "b": 0.0, "c": 0.0}, t0.timestamp(),
+    )
+    b_off = build_comfort_bounds(ctx_off)
+    # Only switch_penalty differs between opening 1 zone vs 2 zones on cold start
+    c_one = _score_candidate_terminal(ctx_off, b_off, [True, False, False], [21.0, 21.0, 21.0], True)
+    c_two = _score_candidate_terminal(ctx_off, b_off, [True, True, False], [21.0, 21.0, 21.0], True)
+    assert abs((c_two - c_one) - cfg.tuning.switch_penalty) < 1e-6
+
+
 
 
 

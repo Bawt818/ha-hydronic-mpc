@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from ..comfort import clamp
+from ..heat_source import estimate_cop
 from ..thermal import (
     compute_ufh_power_w,
     eval_pass_through_weight,
@@ -54,7 +56,7 @@ def compute_future_valves(
     )
 
     if not ctx.schedule_enabled:
-        if ctx.has_price_variation:
+        if ctx.has_thermal_cost_var:
             price_pre = k < len(bounds.price_precharge_h) and bounds.price_precharge_h[k]
             low_k = bounds.low_h[k]
             comfort_k = bounds.comfort_h[k]
@@ -179,8 +181,14 @@ def compute_step_ufh_power(
         eff_denom = cur_total_w if cur_total_w >= cand_total_w else cand_total_w
         if eff_denom > 1e-6:
             if ctx.is_modulating:
-                floor_w = min(ctx.active_actual_w, ctx.min_hp_power_w)
-                active_per_w = 0.25 * floor_w / eff_denom
+                eff_min_w = (
+                    ctx.eff_min_hp_power_w
+                    if ctx.eff_min_hp_power_w > 0.0
+                    else ctx.min_hp_power_w
+                )
+                floor_w = min(ctx.active_actual_w, eff_min_w)
+                mod_floor_coeff = 0.40 - 0.15 * ctx.mod_regime_frac
+                active_per_w = mod_floor_coeff * floor_w / eff_denom
             else:
                 active_per_w = 0.40 * ctx.active_actual_w / eff_denom
 
@@ -364,13 +372,14 @@ def _score_candidate_terminal(
     open_soft_w = open_ctrl_w + ctx.open_unctrl_w
 
     # Comfort cycle-start co-opening: small/ready comfort zones join an active/calling cycle
+    batch_scale = 1.0 - ctx.mod_regime_frac if ctx.is_modulating else 1.0
     if ctx.schedule_enabled and not (ctx.is_heating_now and ctx.mid_cycle_mature):
         if open_soft_w >= tuning.min_active_flow_weight and any(
             u and (ctx.cur_ops[j] < bounds.low_h[0][j] or ctx.cur_vec[j])
             for j, u in enumerate(cand)
         ):
-            co_peak_headroom = 0.10 if not ctx.is_modulating else 0.0
-            co_bonus_extra = 0.06 if not ctx.is_modulating else 0.025
+            co_peak_headroom = 0.10 * batch_scale
+            co_bonus_extra = 0.025 + 0.035 * batch_scale
             ev_ready_count = sum(
                 1
                 for i, (z, u) in enumerate(zip(config.zones, cand))
@@ -451,16 +460,26 @@ def _score_candidate_terminal(
         )
         for i in range(n)
     )
-    hyd_scale = 1.0
+    open_w_0 = sum(ctx.hyd_weights[i] for i in range(n) if cand[i])
+    total_active_w_0 = ctx.ao_w + ctx.open_unctrl_w + open_w_0
+    eff_min_w = (
+        ctx.eff_min_hp_power_w if ctx.eff_min_hp_power_w > 0.0 else ctx.min_hp_power_w
+    )
+    cand_low_load_scale = 1.0
     if ctx.is_modulating:
-        open_w_0 = sum(ctx.hyd_weights[i] for i in range(n) if cand[i])
-        q_open_0 = (ctx.ao_w + ctx.open_unctrl_w + open_w_0) * ctx.q_per_w_h[0]
-        if ctx.min_hp_power_w <= 1e-6 or q_open_0 >= ctx.min_hp_power_w:
-            hyd_scale = 0.0
+        q_open_0 = total_active_w_0 * ctx.q_per_w_h[0]
+        if eff_min_w <= 1e-6 or q_open_0 >= eff_min_w:
+            cand_low_load_scale = 0.0
         else:
-            hyd_scale = max(
-                0.0, min(1.0, (ctx.min_hp_power_w - q_open_0) / ctx.min_hp_power_w)
-            )
+            cand_low_load_scale = max(0.0, min(1.0, (eff_min_w - q_open_0) / eff_min_w))
+
+    defrost_flow_scale = (
+        1.0
+        if (ctx.in_defrost_band and total_active_w_0 < tuning.min_active_flow_weight)
+        else 0.0
+    )
+    min_flow_scale = max(cand_low_load_scale, defrost_flow_scale)
+    mid_cycle_scale = max(batch_scale, cand_low_load_scale)
 
     skip_soft_for_safe_idle = ctx.force_safe_always and not any_open_wants_heat
     if (
@@ -468,12 +487,18 @@ def _score_candidate_terminal(
         and not skip_soft_for_safe_idle
         and tuning.min_active_flow_weight > 0.0
         and open_soft_w < tuning.min_active_flow_weight
-        and hyd_scale > 0.0
+        and min_flow_scale > 0.0
     ):
         deficit_ratio = (
             tuning.min_active_flow_weight - open_soft_w
         ) / max(0.1, tuning.min_active_flow_weight)
-        cost += hyd_scale * tuning.min_flow_penalty * deficit_ratio
+        cost += min_flow_scale * tuning.min_flow_penalty * deficit_ratio
+
+    # Regime A hydraulic slew-rate penalty (active only while heating to protect internal PID)
+    if ctx.is_modulating and ctx.is_heating_now and ctx.mod_regime_frac > 0.0:
+        dw_frac = abs(open_w_0 - ctx.cur_open_w) / max(0.1, ctx.max_ctrl_w)
+        slew_w = 0.25 if ctx.has_active_hp_control else 0.35
+        cost += slew_w * ctx.mod_regime_frac * (dw_frac * dw_frac)
 
     # Dwell time & mid-cycle stability penalties
     for i, z in enumerate(config.zones):
@@ -522,7 +547,7 @@ def _score_candidate_terminal(
                     and ctx.cur_ops[i] < mid_close_ceil
                     and peaks[i] <= mid_close_peak_ceil
                 ):
-                    cost += hyd_scale * tuning.mid_cycle_close_penalty
+                    cost += mid_cycle_scale * tuning.mid_cycle_close_penalty
             if ctx.is_heating_now and ctx.mid_cycle_mature and (not ctx.cur_vec[i]) and cand[i]:
                 open_thresh = (
                     bounds.comfort_h[0][i] - tuning.deadband_c - 0.25
@@ -534,7 +559,7 @@ def _score_candidate_terminal(
                     )
                 )
                 if ctx.cur_ops[i] > open_thresh and not fast_reopen:
-                    cost += hyd_scale * tuning.mid_cycle_open_penalty
+                    cost += mid_cycle_scale * tuning.mid_cycle_open_penalty
 
     return cost
 
@@ -591,13 +616,23 @@ def evaluate_candidates(
     t_out_0 = ctx.telemetry.outdoor_temp
     t_wall_0 = ctx.t_out_wall_0
     has_cop_var = ctx.has_cop_variation
-    cop_factor_h = (
-        [ctx.cop_ref / max(1.0, ctx.cop_h[k]) for k in range(n_steps)]
-        if has_cop_var
+    has_price_var = ctx.has_price_variation and tuning.price_weight > 0.0
+    has_thermal_cost_var = ctx.has_thermal_cost_var
+    th_cost_h = (
+        ctx.thermal_cost_h
+        if len(ctx.thermal_cost_h) == n_steps
+        else (ctx.price_factor_h if len(ctx.price_factor_h) == n_steps else [1.0] * n_steps)
+    )
+    profile = tuning.heat_source_profile
+    apply_mod_cop_penalty = bool(
+        ctx.is_modulating and profile.is_heat_pump and ctx.mod_regime_frac > 0.0
+    )
+    ao_unctrl_w = ctx.ao_w + ctx.open_unctrl_w
+    t_flow_base_h = (
+        [clamp(24.0 + 0.55 * max(0.0, 20.0 - t_out_h[k]), 28.0, 45.0) for k in range(n_steps)]
+        if apply_mod_cop_penalty
         else None
     )
-    has_price_var = ctx.has_price_variation and tuning.price_weight > 0.0
-    price_factor_h = ctx.price_factor_h if len(ctx.price_factor_h) == n_steps else [1.0] * n_steps
     init_ta = ctx.observer.t_air
     init_ts = ctx.observer.t_slab
     init_db = ctx.observer.d_bias
@@ -683,19 +718,53 @@ def evaluate_candidates(
                     diff = low_k[i] - t_op
                     cost += disc * zone_w_frac[i] * under_w * (diff * diff)
 
-            if (schedule_enabled and has_pv_in_horizon) or has_cop_var or has_price_var:
+            if (
+                (schedule_enabled and has_pv_in_horizon)
+                or has_thermal_cost_var
+                or apply_mod_cop_penalty
+            ):
                 q_ctrl_k = 0.0
                 for i in range(n):
                     if is_heat[i] and prev_ops[i] >= low_k[i]:
                         q_ctrl_k += q_ufh[i]
                 p_frac_k = q_ctrl_k * inv_nom_hp
                 pv_c = pv_cov_h[k] if (schedule_enabled and has_pv_in_horizon) else 0.0
-                pf_k = price_factor_h[k] if has_price_var else 1.0
-                pv_eff_k = 0.80 * min(1.0, pf_k)
-                eff_price_k = (1.0 - pv_c) * pf_k + pv_c * pv_eff_k
-                cop_factor_k = cop_factor_h[k] if cop_factor_h is not None else 1.0
+                th_k = th_cost_h[k] if has_thermal_cost_var else 1.0
+                pv_eff_k = 0.80 * min(1.0, th_k)
+                eff_th_k = (1.0 - pv_c) * th_k + pv_c * pv_eff_k
+                mod_cop_mult_k = 1.0
+                if apply_mod_cop_penalty and t_flow_base_h is not None:
+                    open_w_k = ao_unctrl_w
+                    avail_w_k = ao_unctrl_w
+                    total_step_q_w = 0.0
+                    for i in range(n):
+                        if u_k[i]:
+                            open_w_k += hyd_w[i]
+                        total_step_q_w += q_ufh[i]
+                        if (
+                            ctx.eligible[i]
+                            and prev_ops[i] <= high_k[i]
+                            and not (use_zone_sched and eco_hold_k[i])  # type: ignore[index]
+                        ):
+                            avail_w_k += hyd_w[i]
+                    step_load_frac_k = clamp(total_step_q_w * inv_nom_hp, 0.0, 1.0)
+                    area_ratio = max(0.0, avail_w_k / max(0.1, open_w_k) - 1.0)
+                    pinch_gain = 4.8 if ctx.has_active_hp_control else 4.0
+                    dt_pinch_k = (
+                        clamp(pinch_gain * step_load_frac_k * area_ratio, 0.0, 8.0)
+                        * ctx.mod_regime_frac
+                    )
+                    cop_base_k = ctx.cop_h[k] if k < len(ctx.cop_h) else 3.5
+                    cop_step_k = estimate_cop(
+                        profile,
+                        t_out_k,
+                        t_flow_base_h[k] + dt_pinch_k,
+                        ctx.telemetry.brine_in_temp,
+                        load_frac=step_load_frac_k,
+                    )
+                    mod_cop_mult_k = max(1.0, cop_base_k / max(1.0, cop_step_k))
                 energy_w = tuning.price_weight if has_price_var else 0.04
-                cost += energy_w * (cop_factor_k * eff_price_k) * p_frac_k
+                cost += energy_w * (eff_th_k * mod_cop_mult_k) * p_frac_k
             if schedule_enabled:
                 if use_zone_sched:
                     open_setback_w_k = 0.0
