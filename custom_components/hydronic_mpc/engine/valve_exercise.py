@@ -30,16 +30,16 @@ def apply_valve_exercise(
     - Initializes missing zone timestamps to ``now_ts`` so fresh installs and
       upgrades do not immediately open every valve.
 
-    Returns ``(exercising_zone_ids, last_open_changed)``.
+    Returns ``(exercising_zone_ids, exercise_state_changed)``.
+    ``exercise_state_changed`` is True only when a pulse starts or finishes
+    (routine ``last_valve_open_ts`` updates persist on the coordinator's
+    regular periodic save cadence to avoid unnecessary disk writes every tick).
     """
-    last_open_changed = False
     for z in config.zones:
         if z.id not in last_valve_open_ts:
             last_valve_open_ts[z.id] = now_ts
-            last_open_changed = True
         elif current_valves.get(z.id, False) and z.id not in exercise_started_ts:
             last_valve_open_ts[z.id] = now_ts
-            last_open_changed = True
 
     is_actively_cooling = (
         bool(telemetry.cooling_active)
@@ -59,7 +59,7 @@ def apply_valve_exercise(
         or telemetry.hp_defrost_on
     ):
         exercise_started_ts.clear()
-        return ([], last_open_changed)
+        return ([], False)
 
     interval_s = float(tuning.valve_exercise_interval_days) * 86400.0
     duration_s = float(tuning.valve_exercise_duration_minutes) * 60.0
@@ -67,22 +67,23 @@ def apply_valve_exercise(
     complete_after_s = max(0.0, duration_s - 15.0)
 
     exercising_zones: list[str] = []
+    exercise_state_changed = False
     for z in config.zones:
         if not z.valve_entities:
             exercise_started_ts.pop(z.id, None)
             continue
 
         if decision.recommended_valves.get(z.id, False):
-            exercise_started_ts.pop(z.id, None)
+            if exercise_started_ts.pop(z.id, None) is not None:
+                exercise_state_changed = True
             last_valve_open_ts[z.id] = now_ts
-            last_open_changed = True
             continue
 
         if z.id in exercise_started_ts:
             if (now_ts - exercise_started_ts[z.id]) >= complete_after_s:
                 exercise_started_ts.pop(z.id, None)
                 last_valve_open_ts[z.id] = now_ts
-                last_open_changed = True
+                exercise_state_changed = True
             else:
                 decision.recommended_valves[z.id] = True
                 decision.zone_reasons[z.id] = "valve_exercise"
@@ -90,7 +91,7 @@ def apply_valve_exercise(
         elif (now_ts - last_valve_open_ts[z.id]) >= interval_s:
             exercise_started_ts[z.id] = now_ts
             last_valve_open_ts[z.id] = now_ts
-            last_open_changed = True
+            exercise_state_changed = True
             decision.recommended_valves[z.id] = True
             decision.zone_reasons[z.id] = "valve_exercise"
             exercising_zones.append(z.id)
@@ -98,4 +99,4 @@ def apply_valve_exercise(
     if exercising_zones and decision.reason == "season_off":
         decision.reason = "valve_exercise"
 
-    return (exercising_zones, last_open_changed)
+    return (exercising_zones, exercise_state_changed)

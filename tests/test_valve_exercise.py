@@ -100,7 +100,7 @@ def test_first_run_initializes_without_firing():
 
     ex, changed = apply_valve_exercise(cfg, dec, tel, tel.valve_open, last_open, started, now)
     assert ex == []
-    assert changed is True
+    assert changed is False
     assert last_open == {"living": now, "bedroom": now}
     assert started == {}
     assert dec.recommended_valves == {"living": False, "bedroom": False}
