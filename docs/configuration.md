@@ -232,6 +232,9 @@ See [Scheduling & PV Pre-Charging](scheduling-and-pv.md) for full behavioral det
 | **Cooling Safety** | Cooling Dew-Point Safety Margin (°C) | `dew_point_margin_c` | `1.5` (passive GSHP) / `2.0` (active ASHP) |
 | **Fallback & Sensor Safety** | Sensor Unavailable Timeout (minutes) | `sensor_unavailable_timeout_minutes` | `60` |
 | **Fallback & Sensor Safety** | Fallback Hysteresis Half-Band (°C) | `fallback_hysteresis_c` | `0.3` |
+| **Anti-Seize Valve Exercise** | Enable Valve Exercise (Anti-Seize) | `valve_exercise_enabled` | `true` |
+| **Anti-Seize Valve Exercise** | Idle Interval Before Exercise (days) | `valve_exercise_interval_days` | `7` |
+| **Anti-Seize Valve Exercise** | Exercise Pulse Duration (minutes) | `valve_exercise_duration_minutes` | `5` |
 | **Expert Weights** | Cold/Cloudy Keep-Open Bonus | `cold_keep_open_bonus` | `0.22` |
 | **Expert Weights** | Minimum Active Flow Penalty | `min_flow_penalty` | `0.02` |
 | **Expert Weights** | Valve Switch Penalty | `switch_penalty` | `0.015` |

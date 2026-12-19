@@ -333,6 +333,9 @@ class TuningConfig:
     price_binary_mode: str = "off_peak_is_on"  # "off_peak_is_on" | "peak_is_on"
     sensor_unavailable_timeout_minutes: int = 60
     fallback_hysteresis_c: float = 0.3
+    valve_exercise_enabled: bool = True
+    valve_exercise_interval_days: int = 7
+    valve_exercise_duration_minutes: int = 5
 
     def __post_init__(self) -> None:
         if (
@@ -447,6 +450,12 @@ class TuningConfig:
         )
         kwargs["fallback_hysteresis_c"] = max(
             0.1, min(2.0, float(kwargs["fallback_hysteresis_c"]))
+        )
+        kwargs["valve_exercise_interval_days"] = max(
+            1, min(30, int(kwargs["valve_exercise_interval_days"]))
+        )
+        kwargs["valve_exercise_duration_minutes"] = max(
+            5, min(30, int(kwargs["valve_exercise_duration_minutes"]))
         )
         return cls(**kwargs)
 

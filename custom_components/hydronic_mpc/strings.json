@@ -1037,6 +1037,20 @@
               "fallback_hysteresis_c": "Deadband half-width around the room target during hysteresis fallback (opens at target − band, closes at target + band in heating; reversed in cooling)."
             }
           },
+          "valve_exercise": {
+            "name": "Anti-Seize Valve Exercise",
+            "description": "Periodically pulses idle zone valves to prevent thermal actuators and manifold pins from seizing during summer or long idle periods. Automatically skipped during active cooling or defrost.",
+            "data": {
+              "valve_exercise_enabled": "Enable Valve Exercise (Anti-Seize)",
+              "valve_exercise_interval_days": "Idle Interval Before Exercise (days)",
+              "valve_exercise_duration_minutes": "Exercise Pulse Duration (minutes)"
+            },
+            "data_description": {
+              "valve_exercise_enabled": "Briefly open zone valves that have remained continuously closed for longer than the configured interval.",
+              "valve_exercise_interval_days": "Number of days a valve may stay closed before a brief exercise pulse is triggered (default: 7 days).",
+              "valve_exercise_duration_minutes": "Duration of each anti-seize open pulse in minutes (default: 5 minutes)."
+            }
+          },
           "expert_weights": {
             "name": "Expert / Cost Weights",
             "description": "Dimensionless MPC objective penalties and bonuses — leave at defaults unless tuning cycle behavior.",

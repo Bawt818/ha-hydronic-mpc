@@ -48,6 +48,7 @@ flowchart LR
 - **Daytime PV Pre-Charging & Dynamic Pricing:** Stores surplus PV energy or cheap off-peak/spot electricity in the concrete slab within configurable temperature caps, and coasts through expensive price peaks.
 - **Optional Heat-Pump Curve Nudging:** Bounded adjustment of the heat pump's target curve offset for mild-weather overheat suppression, PV pre-charge boost, and brine-drop long-cycle trimming—protected by daily write budgets, cooldowns, and hysteresis.
 - **Passive & Active Cooling + Dew-Point Guard:** Supports passive brine cooling and active ASHP cooling with optional per-zone dew-point condensation lockout and PV pre-cool bias.
+- **Anti-Seize Valve Exercise:** Automatically pulses idle zone valves weekly during summer (5 min default) to prevent stuck manifold pins, while strictly skipping active cooling and defrost.
 - **Radiant Heat Sources (Fireplace / Stove):** Optional radiant internal gains with slab/air split, 45-minute thermal-tail EMA, and operative-temperature MRT boost.
 - **Built-In Diagnostics Export:** Native Home Assistant *Download diagnostics* JSON snapshot (with coordinates redacted) for fast troubleshooting.
 

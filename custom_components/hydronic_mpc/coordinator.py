@@ -97,6 +97,7 @@ from .engine.mpc.horizon import DHW_STATUSES as _DHW_STATUSES, resolve_local_tz
 from .engine.observer import CoupledThermalObserver
 from .engine.optimizer import HydronicMPCOptimizer
 from .engine.pricing import PricePoint, parse_price_attributes
+from .engine.valve_exercise import apply_valve_exercise
 from .engine.probe import (
     GuidedProbeState,
     ZoneProbeAction,
@@ -208,6 +209,8 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         }
 
         self.last_valve_change_ts: dict[str, float] = {}
+        self.last_valve_open_ts: dict[str, float] = {}
+        self._valve_exercise_started_ts: dict[str, float] = {}
         self.hp_write_history: list[float] = []
         self._last_tick_ts: float | None = None
         self._tick_count: int = 0
@@ -398,6 +401,9 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self.last_valve_change_ts = {
             str(k): float(v) for k, v in stored.get("last_valve_change_ts", {}).items()
         }
+        self.last_valve_open_ts = {
+            str(k): float(v) for k, v in stored.get("last_valve_open_ts", {}).items()
+        }
         now_ts = datetime.now(timezone.utc).timestamp()
         raw_writes = stored.get("hp_write_history")
         if raw_writes is None:
@@ -552,6 +558,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 "last_sched_mode": self._last_sched_mode,
                 "zone_hvac_modes": self.zone_hvac_modes,
                 "last_valve_change_ts": self.last_valve_change_ts,
+                "last_valve_open_ts": self.last_valve_open_ts,
                 "hp_write_history": self.hp_write_history,
                 "cycle_trim_active": self._cycle_trim_active,
                 "cycle_trim_offset_k": self._cycle_trim_offset_k,
@@ -1567,8 +1574,21 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 elif (not was_open) and now_open:
                     self._mid_cycle_closed_ts.pop(z.id, None)
 
+        _, exercise_state_changed = apply_valve_exercise(
+            self.system_config,
+            decision,
+            telemetry,
+            telemetry.valve_open,
+            self.last_valve_open_ts,
+            self._valve_exercise_started_ts,
+            now_ts,
+            shadow_mode=self.shadow_mode,
+        )
+
         self._update_shadow_valves(decision, opt_valves, now_ts)
-        await self._apply_decision(decision, telemetry, now_ts)
+        applied_saved = await self._apply_decision(decision, telemetry, now_ts)
+        if exercise_state_changed and not applied_saved:
+            await self.async_save_storage()
 
         await self._async_sync_fallback_notification(
             fallback_active=fallback_active,
@@ -1733,7 +1753,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
 
     async def _apply_decision(
         self, decision: ControlDecision, telemetry: TelemetrySnapshot, now_ts: float
-    ) -> None:
+    ) -> bool:
         if self.shadow_mode:
             self._cycle_trim_active = False
             self._cycle_trim_offset_k = None
@@ -1745,7 +1765,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 decision.recommended_target_temp_c,
                 decision.hp_control_reason,
             )
-            return
+            return False
 
         # Actuate physical relays atomically per zone
         need_save = False
@@ -1765,8 +1785,13 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                         "switch", service, {"entity_id": eid}, blocking=True
                     )
                     changed = True
+            if want_open:
+                self.last_valve_open_ts[z.id] = now_ts
             if changed:
-                self.last_valve_change_ts[z.id] = now_ts
+                # Anti-seize valve exercise must not update last_valve_change_ts,
+                # otherwise min_dwell_minutes could hold the exercised valve open.
+                if decision.zone_reasons.get(z.id) != "valve_exercise":
+                    self.last_valve_change_ts[z.id] = now_ts
                 need_save = True
 
         # Optional bounded HP curve offset OR direct target water-temp control
@@ -1852,6 +1877,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
 
         if need_save:
             await self.async_save_storage()
+        return need_save
 
     async def async_set_zone_preset_temp(
         self, zone_id: str, mode: str, preset: str, temp_c: float

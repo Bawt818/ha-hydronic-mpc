@@ -6261,6 +6261,146 @@ def test_climate_forecast_attribute():
     assert entity.extra_state_attributes["forecast"] == []
 
 
+def test_valve_exercise_tuning_schema_and_climate_idle():
+    _install_ha_mocks({})
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    climate_mod = importlib.import_module("custom_components.hydronic_mpc.climate")
+    models_mod = importlib.import_module("custom_components.hydronic_mpc.engine.models")
+    schemas_mod = importlib.import_module("custom_components.hydronic_mpc.config_schemas")
+
+    assert "valve_exercise" in schemas_mod.TUNING_SECTION_KEYS
+    tuning = models_mod.TuningConfig.from_dict(
+        {
+            "valve_exercise_enabled": False,
+            "valve_exercise_interval_days": 99,
+            "valve_exercise_duration_minutes": 1,
+        }
+    )
+    assert tuning.valve_exercise_enabled is False
+    assert tuning.valve_exercise_interval_days == 30
+    assert tuning.valve_exercise_duration_minutes == 5
+
+    defaults = models_mod.TuningConfig().to_dict()
+    schema = schemas_mod.tuning_schema(defaults, has_curve_ctrl=False, has_cooling=False)
+    assert "valve_exercise" in schema
+
+    # Climate entity reports IDLE during an anti-seize valve exercise pulse
+    zone = models_mod.ZoneConfig(
+        id="living",
+        name="Living",
+        temp_entity="sensor.t_liv",
+        valve_entities=["switch.v_liv"],
+        target_heat_c=21.0,
+    )
+    decision = models_mod.ControlDecision(
+        season_mode="off",
+        recommended_valves={"living": True},
+        dew_point_locked={"living": False},
+        predicted_6h_peak_c={"living": 22.0},
+        active_flow_fraction=0.0,
+        reason="valve_exercise",
+        zone_reasons={"living": "valve_exercise"},
+    )
+    tel = models_mod.TelemetrySnapshot(
+        timestamp_utc=datetime(2026, 7, 15, 12, 0, tzinfo=timezone.utc),
+        outdoor_temp=25.0,
+        zone_temps={"living": 23.0},
+        zone_humidities={},
+        valve_open={"living": True},
+        hp_heat_output_w=0.0,
+        flow_in_temp=22.0,
+        flow_out_temp=22.0,
+        compressor_on=True,
+        hp_status="heating",
+    )
+    coord = SimpleNamespace(
+        entry=SimpleNamespace(entry_id="e1"),
+        data=SimpleNamespace(decision=decision, telemetry=tel),
+        shadow_mode=False,
+        zone_device_info=lambda z: {},
+        zone_preset_modes={"living": "comfort"},
+        zone_hvac_modes={"living": "heat"},
+        get_zone_preset_temp=lambda zid, mode, preset: 21.0,
+        has_cooling_capability=False,
+    )
+    entity = climate_mod.HydronicZoneClimate(coord, SimpleNamespace(entry_id="e1"), zone)
+    assert entity.hvac_action == climate_mod.HVACAction.IDLE
+
+
+def test_valve_exercise_storage_and_no_dwell_lock():
+    from datetime import datetime, timezone
+
+    states_map = {
+        "sensor.t_liv": ("22.0", {}),
+        "switch.v_liv": ("off", {}),
+    }
+
+    async def _run():
+        HomeAssistant, ConfigEntry = _install_ha_mocks(states_map)
+        coord_mod = importlib.import_module("custom_components.hydronic_mpc.coordinator")
+        models_mod = importlib.import_module("custom_components.hydronic_mpc.engine.models")
+
+        hass = HomeAssistant(states_map)
+        entry = ConfigEntry(
+            entry_id="ve_test",
+            data={
+                "hub_name": "MPC",
+                "zones": [
+                    {
+                        "id": "living",
+                        "name": "Living",
+                        "temp_entity": "sensor.t_liv",
+                        "valve_entities": ["switch.v_liv"],
+                        "normally_closed": True,
+                    }
+                ],
+                "tuning": {},
+            },
+        )
+        coord = coord_mod.HydronicMPCCoordinator(hass, entry)
+        coord.last_valve_change_ts = {"living": 100.0}
+        coord.last_valve_open_ts = {"living": 200.0}
+        await coord.async_save_storage()
+
+        coord2 = coord_mod.HydronicMPCCoordinator(hass, entry)
+        await coord2.async_load_storage()
+        assert coord2.last_valve_open_ts == {"living": 200.0}
+
+        # Exercising a valve switches the relay ON, updates last_valve_open_ts,
+        # and does NOT overwrite last_valve_change_ts.
+        decision = models_mod.ControlDecision(
+            season_mode="off",
+            recommended_valves={"living": True},
+            dew_point_locked={"living": False},
+            predicted_6h_peak_c={"living": 22.0},
+            active_flow_fraction=0.0,
+            reason="valve_exercise",
+            zone_reasons={"living": "valve_exercise"},
+        )
+        tel = models_mod.TelemetrySnapshot(
+            timestamp_utc=datetime(2026, 7, 15, 12, 0, tzinfo=timezone.utc),
+            outdoor_temp=25.0,
+            zone_temps={"living": 22.0},
+            zone_humidities={},
+            valve_open={"living": False},
+            hp_heat_output_w=0.0,
+            flow_in_temp=22.0,
+            flow_out_temp=22.0,
+            compressor_on=False,
+            hp_status="idle",
+        )
+        now_ts = 500_000.0
+        coord2.shadow_mode = False
+        saved = await coord2._apply_decision(decision, tel, now_ts)
+        assert saved is True
+        assert coord2.last_valve_open_ts["living"] == now_ts
+        assert coord2.last_valve_change_ts["living"] == 100.0
+
+    asyncio.run(_run())
+
+
 
 
 

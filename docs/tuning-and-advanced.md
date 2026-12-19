@@ -169,6 +169,13 @@ Hydronic Coupled MPC combines two complementary layers of model learning:
   - The coordinator catches the exception so updates stay online, switches all active zones to pure hysteresis fallback (`engine/fallback.py`) using live sensor temperature → persisted last-known temperature → neutral hold, preserves `min_safe_flow_weight`, and leaves heat-source curve/offset untouched (`None`).
 - **Alerting:** Both conditions turn on `binary_sensor.<hub>_fallback_mode` (`device_class: problem`) and create a deduplicated `persistent_notification` that auto-dismisses once normal operation resumes.
 
+## Anti-Seize Valve Exercise (Summer Protection)
+
+During summer or long idle periods when the MPC keeps manifold loops at 0% for weeks, thermal actuators and valve pins can seize. When enabled (**Tuning → Anti-Seize Valve Exercise**, on by default), any controlled zone valve that has remained continuously closed for `valve_exercise_interval_days` (default `7` days) receives a brief open pulse for `valve_exercise_duration_minutes` (default `5` minutes).
+
+- **Active Cooling & Safety Guard:** Valve exercise never opens zones while the heat pump is actively cooling (`cooling_active`, `hp_status == "cooling"`, compressor running in cooling mode, or any zone actively open for cooling), during defrost, or in Shadow Mode. If active cooling starts mid-pulse, the exercise is aborted immediately.
+- **No Dwell Lock or False HVAC Action:** Exercise pulses do not update `last_valve_change_ts` (so `min_dwell_minutes` cannot hold an exercised valve open afterward), and the zone `climate` entity continues reporting `idle`.
+
 ---
 
 [← Entities & Dashboards](entities-and-dashboards.md) | [Back to README](../README.md) | [Next: Architecture & Thermal Physics →](architecture.md)

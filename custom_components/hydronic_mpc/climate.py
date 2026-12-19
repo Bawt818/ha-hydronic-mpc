@@ -96,6 +96,8 @@ class HydronicZoneClimate(CoordinatorEntity[HydronicMPCCoordinator], ClimateEnti
         data = self.coordinator.data
         if not data:
             return HVACAction.IDLE
+        if data.decision.zone_reasons.get(self._zone_id) == "valve_exercise":
+            return HVACAction.IDLE
         valve_rec = data.decision.recommended_valves.get(self._zone_id, False)
         valve_actual = data.telemetry.valve_open.get(self._zone_id, False)
         is_open = valve_rec if not self.coordinator.shadow_mode else valve_actual

@@ -108,6 +108,7 @@ Hydronic Coupled MPC creates **one central Hub device** and **one Device per con
 | `probe_heat_piggyback` | Open | Active `piggyback_only` zone probe is open because another room is already demanding heat. |
 | `probe_heat_waiting_hp` | Closed | Active `piggyback_only` zone probe is in heat phase, waiting for another room to demand heat. |
 | `probe_cool` | Closed | Active SysID zone probe is in its cool-down / coasting phase (excluded from `min_safe_flow_hold` padding). |
+| `valve_exercise` | Open | Anti-seize valve exercise pulse after remaining closed for `valve_exercise_interval_days` (skipped during active cooling, defrost, and Shadow Mode; `climate` reports `idle`). |
 
 ---
 
