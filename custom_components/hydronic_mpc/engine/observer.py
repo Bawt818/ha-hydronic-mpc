@@ -704,8 +704,9 @@ class CoupledThermalObserver:
                 margin_c=self.config.tuning.dew_point_margin_c,
             )
             last_seen = self._last_seen_temp_ts.get(z.id, now_ts)
+            timeout_s = self.config.tuning.sensor_unavailable_timeout_minutes * 60.0
             healthy = (telemetry.zone_temps.get(z.id) is not None) or (
-                (now_ts - last_seen) <= 3600.0
+                (now_ts - last_seen) <= timeout_s
             )
             estimates.append(
                 ZoneEstimate(

@@ -331,6 +331,8 @@ class TuningConfig:
     price_weight: float = 0.08
     price_precharge_max_c: float = 0.4
     price_binary_mode: str = "off_peak_is_on"  # "off_peak_is_on" | "peak_is_on"
+    sensor_unavailable_timeout_minutes: int = 60
+    fallback_hysteresis_c: float = 0.3
 
     def __post_init__(self) -> None:
         if (
@@ -440,6 +442,12 @@ class TuningConfig:
         )
         if kwargs["price_binary_mode"] not in ("off_peak_is_on", "peak_is_on"):
             kwargs["price_binary_mode"] = "off_peak_is_on"
+        kwargs["sensor_unavailable_timeout_minutes"] = max(
+            5, min(360, int(kwargs["sensor_unavailable_timeout_minutes"]))
+        )
+        kwargs["fallback_hysteresis_c"] = max(
+            0.1, min(2.0, float(kwargs["fallback_hysteresis_c"]))
+        )
         return cls(**kwargs)
 
 
@@ -608,3 +616,6 @@ class ControlDecision:
     mod_regime_frac: float = 0.0
     effective_min_hp_power_w: float = 0.0
     thermal_cost_factor_now: float = 1.0
+    fallback_active: bool = False
+    fallback_reason: str = "ok"  # "ok" | "sensor_unavailable" | "solver_error" | "sensor_unavailable_and_solver_error"
+    fallback_zones: list[str] = field(default_factory=list)

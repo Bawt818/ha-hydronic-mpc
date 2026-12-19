@@ -388,6 +388,13 @@ class HydronicMPCOptimizer:
             total_w = ctx.ao_w + sum(z.hydraulic_weight for z in config.zones) + ctx.total_unctrl_w
             pv_surplus_now_w = pv_surplus_h[0] if pv_surplus_h else 0.0
             pv_peak_w = max(pv_surplus_h) if pv_surplus_h else 0.0
+            unhealthy_defrost_zones = [
+                z.id
+                for i, z in enumerate(config.zones)
+                if z.hvac_mode == "heat"
+                and i < len(ctx.sensor_unhealthy)
+                and ctx.sensor_unhealthy[i]
+            ]
             return ControlDecision(
                 season_mode="heating",
                 recommended_valves=final_valves,
@@ -415,6 +422,9 @@ class HydronicMPCOptimizer:
                 mod_regime_frac=round(ctx.mod_regime_frac, 3),
                 effective_min_hp_power_w=round(ctx.eff_min_hp_power_w, 1),
                 thermal_cost_factor_now=round(ctx.thermal_cost_h[0], 3) if ctx.thermal_cost_h else 1.0,
+                fallback_active=bool(unhealthy_defrost_zones),
+                fallback_reason="sensor_unavailable" if unhealthy_defrost_zones else "ok",
+                fallback_zones=unhealthy_defrost_zones,
             )
 
         pad_prios_0 = [bounds.high_h[0][i] - ctx.cur_ops[i] for i in range(len(config.zones))]
@@ -439,6 +449,36 @@ class HydronicMPCOptimizer:
         }
         coast_oh = coast_overheats if coast_overheats is not None else rollout.best_overheats
         zone_reasons = classify_zone_reasons(ctx, bounds, final_valves, coast_map, coast_oh)
+
+        unhealthy_heat_zones = [
+            z.id
+            for i, z in enumerate(config.zones)
+            if z.hvac_mode == "heat"
+            and i < len(ctx.sensor_unhealthy)
+            and ctx.sensor_unhealthy[i]
+        ]
+        if (
+            unhealthy_heat_zones
+            and ctx.eff_ctrl_safe_w > 1e-6
+            and (ctx.force_safe_always or any(final_valves.values()))
+        ):
+            cur_open_vec = [final_valves[z.id] for z in config.zones]
+            # Prefer healthy eligible zones first for safe-flow padding
+            padded = _pad_to_safe_flow(
+                cur_open_vec, config, ctx.eligible, ctx.eff_ctrl_safe_w, pad_prios_0
+            )
+            padded_w = sum(
+                z.hydraulic_weight for i, z in enumerate(config.zones) if padded[i]
+            )
+            if padded_w + 1e-6 < ctx.eff_ctrl_safe_w:
+                all_heat_elig = [z.hvac_mode == "heat" for z in config.zones]
+                padded = _pad_to_safe_flow(
+                    padded, config, all_heat_elig, ctx.eff_ctrl_safe_w, pad_prios_0
+                )
+            for i, z in enumerate(config.zones):
+                if padded[i] and not final_valves[z.id]:
+                    final_valves[z.id] = True
+                    zone_reasons[z.id] = "min_safe_flow_hold"
 
         if probe_actions:
             other_demand_w = (
@@ -615,6 +655,9 @@ class HydronicMPCOptimizer:
             mod_regime_frac=round(ctx.mod_regime_frac, 3),
             effective_min_hp_power_w=round(ctx.eff_min_hp_power_w, 1),
             thermal_cost_factor_now=round(ctx.thermal_cost_h[0], 3) if ctx.thermal_cost_h else 1.0,
+            fallback_active=bool(unhealthy_heat_zones),
+            fallback_reason="sensor_unavailable" if unhealthy_heat_zones else "ok",
+            fallback_zones=unhealthy_heat_zones,
         )
 
 

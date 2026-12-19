@@ -1,22 +1,55 @@
 """Unhealthy-sensor fallback, per-zone heating reason classifier, and schedule phase summary."""
 from __future__ import annotations
 
+import math
+
+from ..fallback import hysteresis_valve_step
 from .bounds import ComfortBounds, HeatingContext, is_cold_keep_open_eligible
+
+
+def _is_zone_sensor_unhealthy(ctx: HeatingContext, idx: int) -> bool:
+    if idx < len(ctx.sensor_unhealthy):
+        return bool(ctx.sensor_unhealthy[idx])
+    return False
 
 
 def apply_unhealthy_fallback(
     ctx: HeatingContext,
     best_vec: list[bool],
 ) -> dict[str, bool]:
-    """Apply hard fallback for unhealthy/off zones: close if overheated else hold last."""
+    """Apply bang-bang hysteresis fallback for sensor-unhealthy zones.
+
+    Uses the EKF's open-loop operative temperature (falling back to ``t_air``
+    if non-finite) with ``hard_overheat_c`` immediate shutoff and dwell guard.
+    Non-heat zones close; actively probed zones hold ``cur_vec[i]`` until
+    ``probe_actions`` overrides them in ``optimizer.py``.
+    """
     tuning = ctx.config.tuning
     final_valves: dict[str, bool] = {}
     for i, z in enumerate(ctx.config.zones):
         if not ctx.eligible[i]:
             if z.hvac_mode != "heat":
                 final_valves[z.id] = False
-            elif ctx.observer.t_air[i] > z.target_heat_c + tuning.hard_overheat_c:
-                final_valves[z.id] = False
+            elif _is_zone_sensor_unhealthy(ctx, i):
+                t_air_i = ctx.observer.t_air[i]
+                t_op_i = ctx.cur_ops[i] if math.isfinite(ctx.cur_ops[i]) else t_air_i
+                if (
+                    max(t_op_i, t_air_i) > z.target_heat_c + tuning.hard_overheat_c
+                ):
+                    final_valves[z.id] = False
+                else:
+                    valve_on, _ = hysteresis_valve_step(
+                        t_op_i,
+                        z.target_heat_c,
+                        ctx.cur_vec[i],
+                        half_band_c=tuning.fallback_hysteresis_c,
+                        mode="heat",
+                        now_ts=ctx.now_ts,
+                        last_change_ts=ctx.last_change_ts.get(z.id, 0.0),
+                        dwell_s=ctx.dwell_s,
+                        hard_overheat_c=tuning.hard_overheat_c,
+                    )
+                    final_valves[z.id] = valve_on
             else:
                 final_valves[z.id] = ctx.cur_vec[i]
         else:
@@ -51,10 +84,15 @@ def classify_zone_reasons(
         if not ctx.eligible[i]:
             if z.hvac_mode != "heat":
                 zone_reasons[z.id] = "hvac_off"
-            elif ctx.observer.t_air[i] > z.target_heat_c + tuning.hard_overheat_c:
-                zone_reasons[z.id] = "sensor_unhealthy_overheat"
             else:
-                zone_reasons[z.id] = "sensor_unhealthy_hold"
+                t_air_i = ctx.observer.t_air[i]
+                t_op_i = ctx.cur_ops[i] if math.isfinite(ctx.cur_ops[i]) else t_air_i
+                if max(t_op_i, t_air_i) > z.target_heat_c + tuning.hard_overheat_c:
+                    zone_reasons[z.id] = "sensor_unhealthy_overheat"
+                elif is_open:
+                    zone_reasons[z.id] = "sensor_unhealthy_hysteresis_open"
+                else:
+                    zone_reasons[z.id] = "sensor_unhealthy_hysteresis_closed"
             continue
 
         held_by_dwell = (

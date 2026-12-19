@@ -103,6 +103,7 @@ class HeatingContext:
     eff_duty_h: tuple[float, ...] = ()
     eff_duty_mean: float = 0.55
     is_defrost_now: bool = False
+    sensor_unhealthy: list[bool] = field(default_factory=list)
     cop_h: tuple[float, ...] = ()
     cop_ref: float = 1.0
     t_amb: float = 21.0
@@ -194,10 +195,15 @@ def build_heating_context(
     last_seen = [observer._last_seen_temp_ts.get(z.id, now_ts) for z in config.zones]
 
     probed = probe_zone_ids or set()
+    timeout_s = tuning.sensor_unavailable_timeout_minutes * 60.0
+    sensor_unhealthy = [
+        (telemetry.zone_temps.get(z.id) is None) and ((now_ts - last_seen[i]) > timeout_s)
+        for i, z in enumerate(config.zones)
+    ]
     eligible = [
         (z.hvac_mode == "heat")
         and (z.id not in probed)
-        and ((telemetry.zone_temps.get(z.id) is not None) or (now_ts - last_seen[i] <= 3600.0))
+        and (not sensor_unhealthy[i])
         for i, z in enumerate(config.zones)
     ]
 
@@ -518,6 +524,7 @@ def build_heating_context(
         cur_vec=cur_vec,
         rhs=rhs,
         eligible=eligible,
+        sensor_unhealthy=sensor_unhealthy,
         zone_weights=zone_weights,
         total_zone_w=total_zone_w,
         win_u_pairs=win_u_pairs,
