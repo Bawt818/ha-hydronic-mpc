@@ -6183,6 +6183,84 @@ def test_default_hub_name_is_mpc():
     assert captured.get(const_mod.CONF_HUB_NAME) == "MPC"
 
 
+def test_climate_forecast_attribute():
+    _install_ha_mocks({})
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    climate_mod = importlib.import_module("custom_components.hydronic_mpc.climate")
+    models_mod = importlib.import_module("custom_components.hydronic_mpc.engine.models")
+
+    t0 = datetime(2026, 2, 10, 8, 0, tzinfo=timezone.utc)
+    zone = models_mod.ZoneConfig(
+        id="living",
+        name="Living",
+        temp_entity="sensor.t_liv",
+        valve_entities=["switch.v_liv"],
+        target_heat_c=21.0,
+    )
+    est = models_mod.ZoneEstimate(
+        zone_id="living",
+        t_air=20.5,
+        t_slab=22.0,
+        d_bias_w=0.0,
+        t_operative=20.7,
+        solar_gain_w=0.0,
+        ufh_power_w=0.0,
+        internal_gain_w=0.0,
+        u_out_scale=1.0,
+        solar_mult=1.0,
+    )
+    decision = models_mod.ControlDecision(
+        season_mode="heating",
+        recommended_valves={"living": True},
+        dew_point_locked={"living": False},
+        predicted_6h_peak_c={"living": 21.1},
+        active_flow_fraction=1.0,
+        predicted_trajectory_c={"living": [20.7, 20.85, 21.0]},
+        trajectory_step_minutes=30,
+    )
+    coord = SimpleNamespace(
+        entry=SimpleNamespace(entry_id="e1"),
+        data=SimpleNamespace(
+            timestamp_utc=t0,
+            estimates={"living": est},
+            decision=decision,
+        ),
+        shadow_mode=False,
+        zone_device_info=lambda z: {},
+        zone_preset_modes={"living": "comfort"},
+        zone_hvac_modes={"living": "heat"},
+        zone_schedule_sources={},
+        zone_next_schedule_change={},
+        get_zone_preset_temp=lambda zid, mode, preset: 19.0,
+        has_cooling_capability=False,
+    )
+    entry = SimpleNamespace(entry_id="e1")
+    entity = climate_mod.HydronicZoneClimate(coord, entry, zone)
+    attrs = entity.extra_state_attributes
+    assert len(attrs["forecast"]) == 3
+    assert attrs["forecast"][0] == {"datetime": t0.isoformat(), "temperature": 20.7}
+    assert attrs["forecast"][1] == {
+        "datetime": (t0 + timedelta(minutes=30)).isoformat(),
+        "temperature": 20.85,
+    }
+    assert attrs["forecast"][2] == {
+        "datetime": (t0 + timedelta(minutes=60)).isoformat(),
+        "temperature": 21.0,
+    }
+
+    # Empty when no heating trajectory is present
+    coord.data.decision = models_mod.ControlDecision(
+        season_mode="off",
+        recommended_valves={"living": False},
+        dew_point_locked={"living": False},
+        predicted_6h_peak_c={"living": 20.7},
+        active_flow_fraction=0.0,
+    )
+    assert entity.extra_state_attributes["forecast"] == []
+
+
 
 
 

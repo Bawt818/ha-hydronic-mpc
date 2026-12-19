@@ -2955,6 +2955,52 @@ def test_direct_target_water_temp_control_and_ashp_frost_boost_cap():
     assert res_overheat_allowed.recommended_target_temp_c < 30.0
 
 
+def test_predicted_trajectory_length_and_step():
+    from datetime import timedelta
+    from engine.models import ForecastStep, TuningConfig
+    from engine.optimizer import HydronicMPCOptimizer
+
+    z = ZoneConfig(
+        id="living",
+        name="Living",
+        temp_entity="sensor.t_liv",
+        valve_entities=["switch.v_liv"],
+        hydraulic_weight=4.0,
+        target_heat_c=21.0,
+        c_air_mj_k=2.0,
+        c_slab_mj_k=12.0,
+        g_sa_wk=260.0,
+        u_out_wk=80.0,
+    )
+    tuning = TuningConfig(horizon_hours=4, step_minutes=30)
+    cfg = SystemConfig(latitude=52.0, longitude=21.0, zones=[z], tuning=tuning)
+    obs = CoupledThermalObserver(cfg, {"living": 20.5})
+    t0 = datetime(2026, 2, 10, 8, 0, tzinfo=timezone.utc)
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        outdoor_temp=2.0,
+        zone_temps={"living": 20.5},
+        zone_humidities={},
+        valve_open={"living": True},
+        hp_heat_output_w=4000.0,
+        flow_in_temp=32.0,
+        flow_out_temp=28.0,
+        compressor_on=True,
+        hp_status="heating",
+    )
+    fc = [
+        ForecastStep(timestamp_utc=t0 + timedelta(minutes=30 * i), outdoor_temp=2.0)
+        for i in range(12)
+    ]
+    dec = HydronicMPCOptimizer().decide(
+        cfg, obs, tel, fc, {"living": True}, {"living": 0.0}, t0.timestamp(), q_int_now={"living": 0.0}
+    )
+    expected_steps = (tuning.horizon_hours * 60) // tuning.step_minutes
+    assert dec.trajectory_step_minutes == 30
+    assert "living" in dec.predicted_trajectory_c
+    assert len(dec.predicted_trajectory_c["living"]) == expected_steps + 1
+
+
 
 
 

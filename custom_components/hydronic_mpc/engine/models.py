@@ -619,3 +619,5 @@ class ControlDecision:
     fallback_active: bool = False
     fallback_reason: str = "ok"  # "ok" | "sensor_unavailable" | "solver_error" | "sensor_unavailable_and_solver_error"
     fallback_zones: list[str] = field(default_factory=list)
+    predicted_trajectory_c: dict[str, list[float]] = field(default_factory=dict)
+    trajectory_step_minutes: int = 30

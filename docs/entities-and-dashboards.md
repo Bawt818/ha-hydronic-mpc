@@ -184,7 +184,11 @@ cards:
         name: Slab
 ```
 
-### 3. Optional: HACS Scheduler Card Snippet
+### 3. ApexCharts Timeline (History + MPC Forecast)
+
+Each zone `climate.mpc_<zone>` entity exposes a `forecast` attribute containing the MPC's predicted operative temperature trajectory as a list of `{"datetime": "<ISO-8601>", "temperature": <°C>}` objects spaced by `trajectory_step_minutes` (default 30 min; empty list when not in heating mode). See the copy-pasteable `custom:apexcharts-card` YAML snippet in the [README](../README.md#dashboard-example-apexcharts-card) to plot Actual Temp, Target Temp, Simulated Slab Temp, MPC Forecast, and Valve State on one timeline.
+
+### 4. Optional: HACS Scheduler Card Snippet
 
 If you use the [HACS Scheduler Card](https://github.com/nielsfaber/scheduler-card) + Scheduler Component, schedules that call `climate.set_preset_mode` (`comfort` / `eco`) on your Hydronic Coupled MPC `climate.*` entities are **auto-discovered** for 8-hour predictive lookahead:
 

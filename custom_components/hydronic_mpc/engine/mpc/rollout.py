@@ -24,6 +24,7 @@ class RolloutResult:
     best_overheats: list[bool]
     coast_peaks: list[float] | None
     coast_overheats: list[bool] | None
+    best_trajectory: list[list[float]] | None = None
 
 
 def compute_future_valves(
@@ -580,6 +581,7 @@ def evaluate_candidates(
     coast_peaks: list[float] | None = None
     best_overheats = [ctx.cur_ops[i] > bounds.high_h[0][i] for i in range(n)]
     coast_overheats: list[bool] | None = None
+    best_trajectory: list[list[float]] | None = None
 
     thermal_params = ctx.thermal_params
     op_coeffs = ctx.op_temp_coeffs
@@ -649,6 +651,7 @@ def evaluate_candidates(
         peaks = cur_ops[:]
         overheats_6h = init_overheats[:]
         prev_ops = cur_ops
+        cand_traj: list[list[float]] = [cur_ops[:]]
 
         for k in range(n_steps):
             t_win_pre = t_out_0 if k == 0 else t_out_h[k - 1]
@@ -799,6 +802,7 @@ def evaluate_candidates(
                         cost += 0.012 * (open_setback_w_k * inv_max_ctrl_w)
 
             prev_ops = step_ops
+            cand_traj.append(step_ops)
 
         cost += _score_candidate_terminal(ctx, bounds, cand, peaks, any_open, overheats_6h)
 
@@ -810,6 +814,7 @@ def evaluate_candidates(
             best_vec = cand
             best_peaks = peaks
             best_overheats = overheats_6h
+            best_trajectory = cand_traj
 
     return RolloutResult(
         best_cost=best_cost,
@@ -818,6 +823,7 @@ def evaluate_candidates(
         best_overheats=best_overheats,
         coast_peaks=coast_peaks,
         coast_overheats=coast_overheats,
+        best_trajectory=best_trajectory,
     )
 
 

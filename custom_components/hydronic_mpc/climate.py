@@ -1,6 +1,7 @@
 """Climate entities (one per controlled UFH zone) for Hydronic Coupled MPC."""
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 
 from homeassistant.components.climate import (
@@ -112,10 +113,20 @@ class HydronicZoneClimate(CoordinatorEntity[HydronicMPCCoordinator], ClimateEnti
         est = data.estimates.get(self._zone_id)
         if not est:
             return {}
+        traj = data.decision.predicted_trajectory_c.get(self._zone_id) or []
+        step_min = max(1, int(data.decision.trajectory_step_minutes))
+        forecast = [
+            {
+                "datetime": (data.timestamp_utc + timedelta(minutes=idx * step_min)).isoformat(),
+                "temperature": round(val, 2),
+            }
+            for idx, val in enumerate(traj)
+        ]
         return {
             "operative_temperature": round(est.t_operative, 2),
             "air_temperature": round(est.t_air, 2),
             "estimated_slab_temperature": round(est.t_slab, 2),
+            "forecast": forecast,
             "envelope_radiant_offset_c": round(est.env_radiant_offset_c, 2),
             "disturbance_bias_w": round(est.d_bias_w, 1),
             "solar_gain_w": round(est.solar_gain_w, 1),

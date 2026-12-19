@@ -99,6 +99,73 @@ flowchart LR
 
 ---
 
+## Dashboard Example (ApexCharts Card)
+
+If you have the [ApexCharts Card](https://github.com/RomRider/apexcharts-card) installed via HACS, paste this card into a dashboard to plot **Actual Temp**, **Target Temp**, **Simulated Slab Temp**, the 8-hour **MPC Forecast**, and **Valve State** on one timeline. Replace `living_room` with your zone slug.
+
+```yaml
+type: custom:apexcharts-card
+header:
+  show: true
+  title: Living Room — Hydronic MPC
+graph_span: 24h
+span:
+  end: hour
+  offset: +8h
+now:
+  show: true
+  label: Now
+yaxis:
+  - id: temp
+    decimals: 1
+    apex_config:
+      title:
+        text: °C
+  - id: valve
+    show: false
+    min: 0
+    max: 1
+series:
+  - entity: climate.mpc_living_room
+    name: Actual Temp
+    attribute: air_temperature
+    yaxis_id: temp
+    stroke_width: 2
+    color: "#3b82f6"
+  - entity: climate.mpc_living_room
+    name: Target Temp
+    attribute: temperature
+    yaxis_id: temp
+    curve: stepline
+    stroke_width: 2
+    color: "#10b981"
+  - entity: sensor.mpc_living_room_slab_temperature
+    name: Simulated Slab Temp
+    yaxis_id: temp
+    stroke_width: 2
+    color: "#f59e0b"
+  - entity: climate.mpc_living_room
+    name: MPC Forecast
+    yaxis_id: temp
+    stroke_width: 2
+    stroke_dash: 5
+    color: "#8b5cf6"
+    data_generator: |
+      const fc = entity.attributes.forecast || [];
+      return fc.map((p) => [new Date(p.datetime).getTime(), p.temperature]);
+  - entity: binary_sensor.mpc_living_room_recommended_valve
+    name: Valve State
+    yaxis_id: valve
+    type: area
+    curve: stepline
+    stroke_width: 0
+    opacity: 0.18
+    color: "#ef4444"
+    transform: "return x === 'on' ? 1 : 0;"
+```
+
+---
+
 ## Documentation
 
 | Guide | What It Covers |

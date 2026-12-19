@@ -618,6 +618,14 @@ class HydronicMPCOptimizer:
         pv_surplus_now_w = pv_surplus_h[0] if pv_surplus_h else 0.0
         pv_peak_w = max(pv_surplus_h) if pv_surplus_h else 0.0
 
+        predicted_trajectory_c = (
+            {
+                z.id: [round(step[i], 2) for step in rollout.best_trajectory]
+                for i, z in enumerate(config.zones)
+            }
+            if rollout.best_trajectory is not None
+            else {}
+        )
         reason = "cold_cloudy_battery" if ctx.is_cold_cloudy else "mpc_horizon"
         return ControlDecision(
             season_mode="heating",
@@ -661,6 +669,8 @@ class HydronicMPCOptimizer:
             fallback_active=bool(unhealthy_heat_zones),
             fallback_reason="sensor_unavailable" if unhealthy_heat_zones else "ok",
             fallback_zones=unhealthy_heat_zones,
+            predicted_trajectory_c=predicted_trajectory_c,
+            trajectory_step_minutes=config.tuning.step_minutes,
         )
 
 
