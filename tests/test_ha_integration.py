@@ -6056,6 +6056,17 @@ def test_tuning_fallback_safety_schema_and_coordinator_graceful_degradation():
         assert fb_sensor.is_on is False
         assert [c for c in calls if c[0] == "persistent_notification"] == []
 
+        # Zone in hvac_mode="cool" with stale sensor during season_mode="heat" -> ignored!
+        coord.zone_hvac_modes["office"] = "cool"
+        d_cool_ignored = await coord._async_update_data()
+        coord.data = d_cool_ignored
+        assert d_cool_ignored.fallback_active is False
+        assert d_cool_ignored.fallback_reason == "ok"
+        assert d_cool_ignored.degraded_zones == []
+        assert fb_sensor.is_on is False
+        assert [c for c in calls if c[0] == "persistent_notification"] == []
+        coord.zone_hvac_modes["office"] = "off"
+
         # Living sensor goes unavailable past 15 min -> fallback ON + notification created
         calls.clear()
         states_map["sensor.t_liv"] = ("unavailable", {})
@@ -6110,6 +6121,19 @@ def test_tuning_fallback_safety_schema_and_coordinator_graceful_degradation():
         assert any(c[2]["entity_id"] == "switch.liv_1" for c in sw_on)
         assert len([c for c in calls if c[0] == "persistent_notification" and c[1] == "create"]) == 1
 
+        # Solver error while heating zone is in "eco" preset uses eco target without AttributeError
+        calls.clear()
+        coord.zone_preset_modes["living"] = "eco"
+        coord.zone_eco_targets_heat["living"] = 19.0
+        coord.last_valve_change_ts.clear()
+        # Live temp is 20.5°C, above eco 19.0 + 0.3 => closes valve
+        d_eco_err = await coord._async_update_data()
+        coord.data = d_eco_err
+        assert d_eco_err.fallback_active is True
+        assert d_eco_err.fallback_reason == "solver_error"
+        assert d_eco_err.decision.recommended_valves["living"] is False
+        coord.zone_preset_modes["living"] = "comfort"
+
         # Inject observer exception -> also caught gracefully
         calls.clear()
         coord.optimizer.decide = orig_decide
@@ -6122,7 +6146,7 @@ def test_tuning_fallback_safety_schema_and_coordinator_graceful_degradation():
         d_obs_err = await coord._async_update_data()
         coord.data = d_obs_err
         assert d_obs_err.fallback_active is True
-        assert d_obs_err.consecutive_solver_errors == 2
+        assert d_obs_err.consecutive_solver_errors == 3
         assert "singular matrix" in (d_obs_err.solver_error or "")
 
         # Recover cleanly

@@ -471,7 +471,10 @@ class HydronicMPCOptimizer:
                 z.hydraulic_weight for i, z in enumerate(config.zones) if padded[i]
             )
             if padded_w + 1e-6 < ctx.eff_ctrl_safe_w:
-                all_heat_elig = [z.hvac_mode == "heat" for z in config.zones]
+                all_heat_elig = [
+                    z.hvac_mode == "heat" and (not probe_actions or z.id not in probe_actions)
+                    for z in config.zones
+                ]
                 padded = _pad_to_safe_flow(
                     padded, config, all_heat_elig, ctx.eff_ctrl_safe_w, pad_prios_0
                 )

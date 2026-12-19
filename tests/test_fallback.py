@@ -431,3 +431,78 @@ def test_cooling_sensor_unhealthy_hysteresis_fallback():
     assert dec.recommended_valves["living"] is True
     assert dec.zone_reasons["living"] == "sensor_unhealthy_hysteresis_open"
     assert dec.recommended_valves["office"] is False
+
+
+def test_build_fallback_decision_heating_eco_preset():
+    cfg, _ = _make_system(half_band_c=0.3, living_mode="heat", office_mode="heat")
+    # eco_heat_c=None -> falls back to max(15.0, target_heat_c - night_setback_c)
+    cfg.zones[0].eco_heat_c = None
+    cfg.zones[0].night_setback_c = 2.5  # 21.5 - 2.5 = 19.0
+    # explicit eco_heat_c on office
+    cfg.zones[1].eco_heat_c = 18.5
+    tel = _make_telemetry(living_temp=19.4, office_temp=18.0, outdoor_temp=5.0)
+    dec = build_fallback_decision(
+        cfg,
+        tel,
+        {"living": True, "office": False},
+        {},
+        5000.0,
+        season_mode="heat",
+        last_known_temps={},
+        zone_presets={"living": "eco", "office": "eco"},
+        solver_error="Optimizer RuntimeError: boom",
+    )
+    # living: 19.4 >= 19.0 + 0.3 -> closes
+    assert dec.recommended_valves["living"] is False
+    assert dec.zone_reasons["living"] == "fallback_hysteresis_closed"
+    # office: 18.0 <= 18.5 - 0.3 -> opens
+    assert dec.recommended_valves["office"] is True
+    assert dec.zone_reasons["office"] == "fallback_hysteresis_open"
+
+    # zone_eco_heat dict overrides ZoneConfig.eco_heat_c
+    dec2 = build_fallback_decision(
+        cfg,
+        tel,
+        {"living": False, "office": False},
+        {},
+        5000.0,
+        season_mode="heat",
+        last_known_temps={},
+        zone_presets={"living": "eco", "office": "eco"},
+        zone_eco_heat={"living": 20.5, "office": 17.5},
+        solver_error="Optimizer RuntimeError: boom",
+    )
+    assert dec2.recommended_valves["living"] is True
+    assert dec2.recommended_valves["office"] is False
+
+
+def test_build_fallback_decision_cooling_dew_point_guard_none_temp():
+    cfg, _ = _make_system(
+        dew_point_guard_enabled=True,
+        min_safe_flow_weight=3.0,
+        min_safe_flow_mode="always",
+        living_mode="cool",
+        office_mode="cool",
+    )
+    tel = _make_telemetry(
+        living_temp=None,
+        office_temp=24.0,
+        outdoor_temp=28.0,
+        flow_in_temp=18.0,
+        living_rh=60.0,
+        office_rh=45.0,
+        cooling_active=True,
+    )
+    dec = build_fallback_decision(
+        cfg,
+        tel,
+        {"living": True, "office": False},
+        {},
+        5000.0,
+        season_mode="cool",
+        last_known_temps={},
+        degraded_zones=["living"],
+    )
+    assert dec.dew_point_locked["living"] is True
+    assert dec.recommended_valves["living"] is False
+    assert dec.zone_reasons["living"] == "dew_point_locked"

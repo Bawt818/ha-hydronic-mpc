@@ -84,7 +84,7 @@ def classify_zone_reasons(
         if not ctx.eligible[i]:
             if z.hvac_mode != "heat":
                 zone_reasons[z.id] = "hvac_off"
-            else:
+            elif _is_zone_sensor_unhealthy(ctx, i):
                 t_air_i = ctx.observer.t_air[i]
                 t_op_i = ctx.cur_ops[i] if math.isfinite(ctx.cur_ops[i]) else t_air_i
                 if max(t_op_i, t_air_i) > z.target_heat_c + tuning.hard_overheat_c:
@@ -93,6 +93,8 @@ def classify_zone_reasons(
                     zone_reasons[z.id] = "sensor_unhealthy_hysteresis_open"
                 else:
                     zone_reasons[z.id] = "sensor_unhealthy_hysteresis_closed"
+            else:
+                zone_reasons[z.id] = "at_target"
             continue
 
         held_by_dwell = (

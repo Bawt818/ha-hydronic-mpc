@@ -101,6 +101,7 @@ def build_fallback_decision(
     season_mode: str,
     last_known_temps: dict[str, float],
     zone_presets: dict[str, str] | None = None,
+    zone_eco_heat: dict[str, float] | None = None,
     zone_eco_cool: dict[str, float] | None = None,
     degraded_zones: list[str] | None = None,
     solver_error: str | None = None,
@@ -116,6 +117,7 @@ def build_fallback_decision(
     dwell_s = tuning.min_dwell_minutes * 60.0
     half_band_c = tuning.fallback_hysteresis_c
     presets = zone_presets or {}
+    eco_heat_map = zone_eco_heat or {}
     eco_cool_map = zone_eco_cool or {}
     degraded_list = list(degraded_zones or [])
 
@@ -177,7 +179,16 @@ def build_fallback_decision(
                 eligible.append(False)
                 prios.append(-99.0)
                 continue
-            target_c = z.eco_target_c if presets.get(z.id) == "eco" else z.target_heat_c
+            eco_heat = (
+                eco_heat_map[z.id]
+                if z.id in eco_heat_map
+                else (
+                    z.eco_heat_c
+                    if z.eco_heat_c is not None
+                    else max(15.0, z.target_heat_c - z.night_setback_c)
+                )
+            )
+            target_c = eco_heat if presets.get(z.id) == "eco" else z.target_heat_c
             eligible.append(True)
             valve_on, r_code = hysteresis_valve_step(
                 temp_c,
@@ -195,10 +206,13 @@ def build_fallback_decision(
             prios.append((target_c - temp_c) if temp_c is not None else -50.0)
         else:
             rh = telemetry.zone_humidities.get(z.id)
-            if tuning.dew_point_guard_enabled and temp_c is not None:
-                safe, _ = is_dew_point_safe(
-                    temp_c, rh, telemetry.flow_in_temp, margin_c=eff_dp_margin
-                )
+            if tuning.dew_point_guard_enabled:
+                if temp_c is None:
+                    safe = False
+                else:
+                    safe, _ = is_dew_point_safe(
+                        temp_c, rh, telemetry.flow_in_temp, margin_c=eff_dp_margin
+                    )
             else:
                 safe = True
             dp_locked[z.id] = not safe

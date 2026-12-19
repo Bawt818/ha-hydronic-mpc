@@ -1231,6 +1231,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
         self._shadow_valves = dict(decision.recommended_valves)
 
     async def _async_update_data(self) -> CoordinatorData:
+        self._apply_runtime_zone_overrides()
         now_utc = datetime.now(timezone.utc)
         now_ts = now_utc.timestamp()
         dt_s = (
@@ -1386,11 +1387,6 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 pause_adaptation_zones=set(probe_actions.keys()) if probe_actions else None,
             )
             estimates = {e.zone_id: e for e in estimates_list}
-            for z in self.system_config.zones:
-                if telemetry.zone_temps.get(z.id) is None and z.id in estimates:
-                    t_op_est = estimates[z.id].t_operative
-                    if math.isfinite(t_op_est):
-                        self._last_known_zone_temps[z.id] = float(t_op_est)
         except Exception as err:
             _LOGGER.exception("Observer failed; activating fallback hysteresis")
             solver_error = f"Observer {type(err).__name__}: {err}"
@@ -1466,14 +1462,23 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 if opt_valves.get(z.id, False):
                     self._mid_cycle_closed_ts.pop(z.id, None)
 
-        # Ignore zones that are turned off (and hub season_mode == "off") for sensor-unavailability alerts
+        # Ignore zones that are inactive for the current effective season
+        if self.season_mode == "off":
+            active_hvac_mode: str | None = None
+        elif self.season_mode == "cool":
+            active_hvac_mode = "cool"
+        elif self.season_mode == "heat":
+            active_hvac_mode = "heat"
+        else:
+            active_hvac_mode = "cool" if telemetry.cooling_active else "heat"
+
         degraded_zones = (
             []
-            if self.season_mode == "off"
+            if active_hvac_mode is None
             else [
                 z.id
                 for z in self.system_config.zones
-                if z.hvac_mode != "off"
+                if z.hvac_mode == active_hvac_mode
                 and z.id in estimates
                 and not estimates[z.id].sensor_healthy
             ]
@@ -1529,6 +1534,7 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
                 season_mode=self.season_mode,
                 last_known_temps=self._last_known_zone_temps,
                 zone_presets=self.zone_preset_modes,
+                zone_eco_heat=self.zone_eco_targets_heat,
                 zone_eco_cool=self.zone_eco_targets_cool,
                 degraded_zones=degraded_zones,
                 solver_error=solver_error,
@@ -1537,15 +1543,9 @@ class HydronicMPCCoordinator(DataUpdateCoordinator[CoordinatorData]):
             self._consecutive_solver_errors = 0
             self._last_solver_error = None
 
-        fallback_active = bool(solver_error is not None or degraded_zones)
-        if solver_error is not None and degraded_zones:
-            fallback_reason = "sensor_unavailable_and_solver_error"
-        elif solver_error is not None:
-            fallback_reason = "solver_error"
-        elif degraded_zones:
-            fallback_reason = "sensor_unavailable"
-        else:
-            fallback_reason = "ok"
+        fallback_active = bool(decision.fallback_active)
+        fallback_reason = decision.fallback_reason
+        degraded_zones = list(decision.fallback_zones)
 
         self._last_in_setback_ramp = (
             decision.season_mode == "heating"
