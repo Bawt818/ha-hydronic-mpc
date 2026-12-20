@@ -454,4 +454,63 @@ def test_cooldown_mask_not_double_stacked_with_pre_quiet_margin() -> None:
         assert ep.start_ts >= spike_end_ts + 24.0 * 3600.0 - 1.0
 
 
+def test_modeled_gain_does_not_false_trigger_2h_disturbance_after_cooldown() -> None:
+    """A room holding/cooling after a modeled >=500W gain must not trigger rise_2h."""
+    cfg = _make_config()
+
+    # Valve closed in zone 0; 1000W modeled gain runs for 30 min at h=6.0..6.5.
+    def q_int_fn(step: int) -> list[float]:
+        if 6 * 12 <= step < 6 * 12 + 6:
+            return [1000.0, 0.0]
+        return [0.0, 0.0]
+
+    ds = _simulate_dataset(
+        cfg,
+        hours=24,
+        q_int_fn=q_int_fn,
+        valve_fn=lambda step: [False, step % 36 < 10],
+    )
+    # Inject a realistic +0.9 C rise during the modeled gain, then gently cool from
+    # h=7.0 onward so around h=7.7..8.0 rise_2h >= 0.75 while rise_1h <= 0.0.
+    for k in range(6 * 12, len(ds.timestamps)):
+        if ds.t_meas[k][0] is None:
+            continue
+        if k < 7 * 12:
+            frac = (k - 6 * 12 + 1) / 12.0
+            ds.t_meas[k][0] = round(ds.t_meas[k][0] + 0.9 * frac, 3)
+        else:
+            drop = min(0.25, (k - 7 * 12) * 0.01)
+            ds.t_meas[k][0] = round(ds.t_meas[k][0] + 0.9 - drop, 3)
+
+    _, _, auto_h = _detect_unmodeled_disturbances(cfg, ds)
+    assert auto_h == 0.0
+
+
+def test_2h_stride_captures_tight_26h_clean_pocket() -> None:
+    """Default 2h stride finds a 26h clean pocket misaligned with a 6h grid."""
+    cfg = _make_config()
+
+    # Disturbance 1 ends at h=7 -> 24h quiet margin ends at h=31.
+    # Disturbance 2 starts at h=57 -> clean pocket is h=31..57 (26h).
+    # A 6h stride checks s=30 (too early) and s=36 (ends at 60 -> overlaps burn 2).
+    # Default 2h stride checks s=32 (ends at 56 <= 57 -> admitted).
+    def q_int_fn(step: int) -> list[float]:
+        h = step / 12.0
+        if (6.0 <= h < 7.0) or (57.0 <= h < 58.0):
+            return [3500.0, 0.0]
+        return [0.0, 0.0]
+
+    ds = _simulate_dataset(cfg, hours=72, q_int_fn=q_int_fn)
+    eps_6h = extract_candidate_episodes(ds, cfg, stride_hours=6, pre_quiet_hours=24)
+    assert eps_6h == []
+
+    eps_2h = extract_candidate_episodes(ds, cfg, pre_quiet_hours=24)
+    assert len(eps_2h) == 1
+    burn1_end_ts = ds.timestamps[0] + 7.0 * 3600.0
+    burn2_start_ts = ds.timestamps[0] + 57.0 * 3600.0
+    assert eps_2h[0].start_ts >= burn1_end_ts + 24.0 * 3600.0 - 1.0
+    assert eps_2h[0].end_ts <= burn2_start_ts + 1.0
+
+
+
 

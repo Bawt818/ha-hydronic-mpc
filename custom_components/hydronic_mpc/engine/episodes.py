@@ -18,7 +18,7 @@ from .calibration import CalibrationDataset, _detect_unmodeled_disturbances
 from .models import SystemConfig
 
 EPISODE_HOURS = 24
-EPISODE_STRIDE_HOURS = 6
+EPISODE_STRIDE_HOURS = 2
 PRE_EPISODE_QUIET_HOURS = 24
 MASK_COOLDOWN_HOURS = 18
 MAX_EPISODES = 12

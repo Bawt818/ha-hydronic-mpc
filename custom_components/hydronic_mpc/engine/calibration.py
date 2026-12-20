@@ -853,13 +853,26 @@ def _detect_unmodeled_disturbances(
             tm_1h = dataset.t_meas[t - steps_1h][i]
             rise_1h = (tm_now - tm_1h) if (tm_1h is not None and math.isfinite(tm_1h)) else 0.0
             rise_2h = 0.0
+            rise_2h_valid = False
             if t >= steps_2h and contig_valid[t] > steps_2h:
                 tm_2h = dataset.t_meas[t - steps_2h][i]
                 if tm_2h is not None and math.isfinite(tm_2h):
                     rise_2h = tm_now - tm_2h
+                if rise_2h >= 0.75 and rise_1h > 0.0:
+                    # Match the 2h rise lookback when checking modeled internal/solar
+                    # exemptions so cooling down after a modeled gain does not false-trigger.
+                    earlier_s = t - steps_2h
+                    has_earlier_gain = any(
+                        dataset.q_int[k][i] >= 500.0 for k in range(earlier_s, win_s)
+                    )
+                    has_earlier_sol = any(
+                        (dataset.q_sol_base[k][i] if is_win else dataset.ghi_eff[k]) >= 80.0
+                        for k in range(earlier_s, win_s)
+                    )
+                    rise_2h_valid = not has_earlier_gain and not has_earlier_sol
 
             if rise_1h >= 1.10 or (
-                (rise_1h >= 0.50 or rise_2h >= 0.75)
+                (rise_1h >= 0.50 or rise_2h_valid)
                 and contig_valid[t] > ufh_lookback
                 and not any(
                     dataset.valve_open[k][i] and dataset.hp_heat_w[k] > 0.0
