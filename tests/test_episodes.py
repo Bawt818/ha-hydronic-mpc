@@ -406,3 +406,52 @@ def test_high_watt_duration_gate_allows_brief_spike_blocks_sustained_burn() -> N
     assert eps_pre == []
 
 
+def test_cooldown_mask_not_double_stacked_with_pre_quiet_margin() -> None:
+    """18h cooldown tails on base_zlm/auto_spike_step must not stack into a 42h lockout."""
+    cfg = _make_config()
+
+    # Case A: Fireplace burn at h=6..10 with 18h cooldown in zone_loss_mask (h=6..28).
+    # Episode starting at h=36 (26h after burn end, 8h after cooldown end) must be admitted.
+    def q_int_fn(step: int) -> list[float]:
+        h = step / 12.0
+        if 6.0 <= h < 10.0:
+            return [3500.0, 0.0]
+        return [0.0, 0.0]
+
+    ds_a = _simulate_dataset(cfg, hours=64, q_int_fn=q_int_fn)
+    n_steps = len(ds_a.timestamps)
+    ds_a.zone_loss_mask = [
+        [not (6 * 12 <= t < 28 * 12), True] for t in range(n_steps)
+    ]
+    eps_a = extract_candidate_episodes(ds_a, cfg, pre_quiet_hours=24)
+    assert len(eps_a) >= 1
+    burn_end_ts = ds_a.timestamps[0] + 10.0 * 3600.0
+    for ep in eps_a:
+        assert ep.start_ts >= burn_end_ts + 24.0 * 3600.0 - 1.0
+
+    # Case B: Unmodeled +1.5 C spike at h=9..10 (valve closed) triggers auto_spike_step
+    # with 1h lookback + 18h cooldown (h=8..28). Episode starting at h=36 must be admitted.
+    ds_b = _simulate_dataset(
+        cfg,
+        hours=64,
+        valve_fn=lambda step: [
+            False if 9 * 12 <= step < 10 * 12 else (step % 24 < 8),
+            step % 36 < 10,
+        ],
+    )
+    for k in range(9 * 12, 10 * 12):
+        frac = (k - 9 * 12 + 1) / 12.0
+        if ds_b.t_meas[k][0] is not None:
+            ds_b.t_meas[k][0] = round(ds_b.t_meas[k][0] + 1.5 * frac, 3)
+    # Keep the elevated reading briefly so the 1h rise check sees >= 1.1 C at h=10.
+    if ds_b.t_meas[10 * 12][0] is not None:
+        ds_b.t_meas[10 * 12][0] = round(ds_b.t_meas[10 * 12][0] + 1.5, 3)
+
+    eps_b = extract_candidate_episodes(ds_b, cfg, pre_quiet_hours=24)
+    assert len(eps_b) >= 1
+    spike_end_ts = ds_b.timestamps[0] + 10.0 * 3600.0
+    for ep in eps_b:
+        assert ep.start_ts >= spike_end_ts + 24.0 * 3600.0 - 1.0
+
+
+

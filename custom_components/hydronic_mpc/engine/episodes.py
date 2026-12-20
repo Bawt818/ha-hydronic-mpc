@@ -20,6 +20,7 @@ from .models import SystemConfig
 EPISODE_HOURS = 24
 EPISODE_STRIDE_HOURS = 6
 PRE_EPISODE_QUIET_HOURS = 24
+MASK_COOLDOWN_HOURS = 18
 MAX_EPISODES = 12
 
 BUCKET_CAPS: dict[str, int] = {
@@ -299,6 +300,14 @@ def extract_candidate_episodes(
     ep_steps = max(12, episode_hours * steps_per_hour)
     stride_steps = max(1, stride_hours * steps_per_hour)
     pre_steps = max(0, pre_quiet_hours * steps_per_hour)
+    # zone_loss_mask and auto_spike_step already include an 18h post-event
+    # cooldown tail; only require the remaining margin before s so the total
+    # quiet window stays at pre_quiet_hours instead of stacking to 42h.
+    mask_pre_steps = (
+        max(1, max(0, pre_quiet_hours - MASK_COOLDOWN_HOURS) * steps_per_hour)
+        if pre_steps > 0
+        else 0
+    )
     if n_steps < ep_steps:
         return []
 
@@ -357,12 +366,23 @@ def extract_candidate_episodes(
         if any(high_gain_step[t] for t in range(lookback_s, e)):
             s += stride_steps
             continue
-        if any(auto_spike_step[t] for t in range(lookback_s, s)):
+        # Both auto_spike_step and base_zlm already carry an 18h post-event
+        # cooldown tail, so only check the remaining margin before s.
+        mask_lookback_s = max(0, s - mask_pre_steps)
+        if mask_pre_steps > 0 and any(
+            auto_spike_step[t] for t in range(mask_lookback_s, s)
+        ):
             s += stride_steps
             continue
         # Also reject if base zone_loss_mask was already actively masked just before s
-        if base_zlm is not None and any(
-            not all(base_zlm[t]) for t in range(lookback_s, s) if dataset.valid_step[t]
+        if (
+            mask_pre_steps > 0
+            and base_zlm is not None
+            and any(
+                not all(base_zlm[t])
+                for t in range(mask_lookback_s, s)
+                if dataset.valid_step[t]
+            )
         ):
             s += stride_steps
             continue
