@@ -2006,15 +2006,26 @@ def test_climate_operative_current_temp_and_brine_trim_persistence():
         coord1.data = d1
         entry.runtime_data = coord1
 
-        # 1. Climate native_current_temperature reports operative temp, while air_temperature attribute preserves t_air
+        # 1. Climate native_current_temperature reports operative temp, while operative_temp sensor preserves t_air
         clims = []
         await climate_mod.async_setup_entry(hass, entry, clims.extend)
         clim = clims[0]
+        sensor_mod = importlib.import_module("custom_components.hydronic_mpc.sensor")
+        op_sensor = sensor_mod.ZoneDiagnosticSensor(
+            coord1, entry, coord1.system_config.zones[0], "operative_temp"
+        )
         est = d1.estimates["living"]
         assert round(est.t_operative, 2) != round(est.t_air, 2)
         assert clim.native_current_temperature == round(est.t_operative, 2)
-        assert clim.extra_state_attributes["air_temperature"] == round(est.t_air, 2)
-        assert clim.extra_state_attributes["operative_temperature"] == round(est.t_operative, 2)
+        assert op_sensor.native_value == round(est.t_operative, 2)
+        assert op_sensor.extra_state_attributes["air_temperature"] == round(est.t_air, 2)
+        assert set(clim.extra_state_attributes.keys()) == {
+            "effective_lower_target_c",
+            "effective_upper_target_c",
+            "schedule_source",
+            "next_schedule_change",
+            "sensor_healthy",
+        }
 
         # 2. Accumulate fatigue, save, then reload into a fresh coordinator
         coord1._comp_started_ts -= 1800.0
@@ -2196,13 +2207,14 @@ def test_envelope_radiant_climate_attr_and_tuning_default():
         await coord.async_config_entry_first_refresh()
         entry.runtime_data = coord
 
-        added = []
-        await climate_mod.async_setup_entry(hass, entry, added.extend)
-        clim = added[0]
-        attrs = clim.extra_state_attributes
+        sensor_mod = importlib.import_module("custom_components.hydronic_mpc.sensor")
+        op_sensor = sensor_mod.ZoneDiagnosticSensor(
+            coord, entry, coord.system_config.zones[0], "operative_temp"
+        )
+        attrs = op_sensor.extra_state_attributes
         assert "envelope_radiant_offset_c" in attrs
         assert attrs["envelope_radiant_offset_c"] < -0.15
-        assert attrs["operative_temperature"] < attrs["air_temperature"]
+        assert op_sensor.native_value < attrs["air_temperature"]
 
     asyncio.run(_run())
 
@@ -6226,6 +6238,8 @@ def test_climate_forecast_attribute():
     from types import SimpleNamespace
 
     climate_mod = importlib.import_module("custom_components.hydronic_mpc.climate")
+    sensor_mod = importlib.import_module("custom_components.hydronic_mpc.sensor")
+    binary_mod = importlib.import_module("custom_components.hydronic_mpc.binary_sensor")
     models_mod = importlib.import_module("custom_components.hydronic_mpc.engine.models")
 
     t0 = datetime(2026, 2, 10, 8, 0, tzinfo=timezone.utc)
@@ -6247,12 +6261,14 @@ def test_climate_forecast_attribute():
         internal_gain_w=0.0,
         u_out_scale=1.0,
         solar_mult=1.0,
+        dew_point_c=11.34,
     )
     decision = models_mod.ControlDecision(
         season_mode="heating",
         recommended_valves={"living": True},
         dew_point_locked={"living": False},
         predicted_6h_peak_c={"living": 21.1},
+        coast_6h_peak_c={"living": 20.9},
         active_flow_fraction=1.0,
         predicted_trajectory_c={"living": [20.7, 20.85, 21.0]},
         trajectory_step_minutes=30,
@@ -6274,8 +6290,19 @@ def test_climate_forecast_attribute():
         has_cooling_capability=False,
     )
     entry = SimpleNamespace(entry_id="e1")
-    entity = climate_mod.HydronicZoneClimate(coord, entry, zone)
-    attrs = entity.extra_state_attributes
+    clim = climate_mod.HydronicZoneClimate(coord, entry, zone)
+    assert set(clim.extra_state_attributes.keys()) == {
+        "effective_lower_target_c",
+        "effective_upper_target_c",
+        "schedule_source",
+        "next_schedule_change",
+        "sensor_healthy",
+    }
+
+    fc_sensor = sensor_mod.ZoneDiagnosticSensor(coord, entry, zone, "mpc_forecast")
+    assert fc_sensor.native_value == 21.1
+    attrs = fc_sensor.extra_state_attributes
+    assert attrs["coast_6h_peak_c"] == 20.9
     assert len(attrs["forecast"]) == 3
     assert attrs["forecast"][0] == {"datetime": t0.isoformat(), "temperature": 20.7}
     assert attrs["forecast"][1] == {
@@ -6287,6 +6314,12 @@ def test_climate_forecast_attribute():
         "temperature": 21.0,
     }
 
+    # Dew-point attribute moved to dew_point_guard_active binary sensor
+    dp_bs = binary_mod.ZoneValveBinarySensor(coord, entry, zone, "dew_point_guard_active")
+    assert dp_bs.extra_state_attributes == {"dew_point_c": 11.34}
+    rv_bs = binary_mod.ZoneValveBinarySensor(coord, entry, zone, "recommended_valve")
+    assert rv_bs.extra_state_attributes == {}
+
     # Empty when no heating trajectory is present
     coord.data.decision = models_mod.ControlDecision(
         season_mode="off",
@@ -6295,7 +6328,7 @@ def test_climate_forecast_attribute():
         predicted_6h_peak_c={"living": 20.7},
         active_flow_fraction=0.0,
     )
-    assert entity.extra_state_attributes["forecast"] == []
+    assert fc_sensor.extra_state_attributes["forecast"] == []
 
 
 def test_valve_exercise_tuning_schema_and_climate_idle():
@@ -6547,8 +6580,9 @@ def test_startup_guard_stop_flush_humidity_persistence_and_climate_fixes():
         assert saved_run is True
         assert any(c[0] == "switch" and c[1] == "turn_on" for c in hass.services.calls)
 
-        # Climate entity excludes forecast from recorder and uses is_heating_active for non-Luxtronik sources
-        assert climate_mod.HydronicZoneClimate._unrecorded_attributes == frozenset({"forecast"})
+        # Zone forecast sensor excludes forecast from recorder and climate uses is_heating_active for non-Luxtronik sources
+        sensor_mod = importlib.import_module("custom_components.hydronic_mpc.sensor")
+        assert sensor_mod.ZoneDiagnosticSensor._unrecorded_attributes == frozenset({"forecast"})
         cl = climate_mod.HydronicZoneClimate(coord, entry, coord.system_config.zones[0])
         # gas_boiler with compressor_on=True and hp_status="idle" -> still check is_heating_active:
         # idle status returns IDLE; empty status with active_on=True returns HEATING.

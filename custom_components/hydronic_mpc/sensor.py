@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -76,6 +76,50 @@ def _zone_est_value(
         return round(getattr(est, attr), ndigits)
 
     return _extract
+
+
+def _zone_operative_temp_attrs(
+    _coordinator: HydronicMPCCoordinator, data: CoordinatorData, zone_id: str
+) -> dict[str, Any]:
+    est = data.estimates.get(zone_id)
+    if not est:
+        return {}
+    return {
+        "air_temperature": round(est.t_air, 2),
+        "envelope_radiant_offset_c": round(est.env_radiant_offset_c, 2),
+    }
+
+
+def _zone_mpc_forecast_value(
+    _coordinator: HydronicMPCCoordinator, data: CoordinatorData, zone_id: str
+) -> float | None:
+    peak = data.decision.predicted_6h_peak_c.get(zone_id)
+    if peak is not None:
+        return round(peak, 2)
+    est = data.estimates.get(zone_id)
+    return round(est.t_operative, 2) if est else None
+
+
+def _zone_mpc_forecast_attrs(
+    _coordinator: HydronicMPCCoordinator, data: CoordinatorData, zone_id: str
+) -> dict[str, Any]:
+    est = data.estimates.get(zone_id)
+    traj = data.decision.predicted_trajectory_c.get(zone_id) or []
+    step_min = max(1, int(data.decision.trajectory_step_minutes))
+    forecast = [
+        {
+            "datetime": (data.timestamp_utc + timedelta(minutes=idx * step_min)).isoformat(),
+            "temperature": round(val, 2),
+        }
+        for idx, val in enumerate(traj)
+    ]
+    coast_peak = data.decision.coast_6h_peak_c.get(
+        zone_id, est.t_operative if est else None
+    )
+    return {
+        "forecast": forecast,
+        "coast_6h_peak_c": round(coast_peak, 2) if coast_peak is not None else None,
+    }
 
 
 def _zone_decision_reason_attrs(
@@ -438,6 +482,17 @@ ZONE_SENSOR_SPECS: dict[str, _ZoneSensorSpec] = {
             value_fn=_zone_est_value("t_operative", 2),
             device_class=SensorDeviceClass.TEMPERATURE,
             unit=UnitOfTemperature.CELSIUS,
+            attrs_fn=_zone_operative_temp_attrs,
+        ),
+        _ZoneSensorSpec(
+            key="mpc_forecast",
+            name="MPC Forecast",
+            value_fn=_zone_mpc_forecast_value,
+            device_class=SensorDeviceClass.TEMPERATURE,
+            unit=UnitOfTemperature.CELSIUS,
+            entity_category=EntityCategory.DIAGNOSTIC,
+            suggested_display_precision=2,
+            attrs_fn=_zone_mpc_forecast_attrs,
         ),
         _ZoneSensorSpec(
             key="solar_gain_w",
@@ -604,6 +659,7 @@ class ZoneDiagnosticSensor(CoordinatorEntity[HydronicMPCCoordinator], SensorEnti
     """Per-zone observer & MPC diagnostic sensor."""
 
     _attr_has_entity_name = True
+    _unrecorded_attributes = frozenset({"forecast"})
 
     def __init__(
         self,
@@ -649,6 +705,7 @@ class HubDiagnosticSensor(CoordinatorEntity[HydronicMPCCoordinator], SensorEntit
     """System-wide hydraulic and observer diagnostic sensor."""
 
     _attr_has_entity_name = True
+    _unrecorded_attributes = frozenset({"forecast"})
 
     def __init__(
         self,

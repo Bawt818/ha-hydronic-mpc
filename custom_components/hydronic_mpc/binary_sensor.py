@@ -181,3 +181,17 @@ class ZoneValveBinarySensor(CoordinatorEntity[HydronicMPCCoordinator], BinarySen
         if self._kind == "recommended_valve":
             return bool(data.decision.recommended_valves.get(self._zone_id, False))
         return bool(data.decision.dew_point_locked.get(self._zone_id, False))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        if self._kind != "dew_point_guard_active":
+            return {}
+        data = self.coordinator.data
+        if not data:
+            return {}
+        est = data.estimates.get(self._zone_id)
+        if not est:
+            return {}
+        return {
+            "dew_point_c": round(est.dew_point_c, 2) if est.dew_point_c is not None else None
+        }
