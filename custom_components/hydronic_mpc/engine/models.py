@@ -10,6 +10,7 @@ from .heat_source import (
     get_heat_source_profile,
     normalize_heat_source_type,
 )
+from .pricing import PricePoint
 
 
 @dataclass
@@ -78,6 +79,7 @@ class GainConfig:
     secondary_fraction: float = 0.0
     predict_habitual: bool = False
     is_radiant: bool = False
+    thermal_lag_min: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -89,6 +91,15 @@ class GainConfig:
             active_states = [s.strip() for s in raw_states.split(",") if s.strip()]
         else:
             active_states = [str(s).strip() for s in raw_states if str(s).strip()]
+        raw_lag = data.get("thermal_lag_min")
+        thermal_lag_min: float | None = None
+        if raw_lag is not None:
+            try:
+                lag_val = float(raw_lag)
+                if lag_val >= 0.0:
+                    thermal_lag_min = lag_val
+            except (TypeError, ValueError):
+                pass
         return cls(
             id=str(data["id"]),
             name=str(data["name"]),
@@ -102,6 +113,7 @@ class GainConfig:
             secondary_fraction=float(data.get("secondary_fraction", 0.0)),
             predict_habitual=bool(data.get("predict_habitual", False)),
             is_radiant=bool(data.get("is_radiant", False)),
+            thermal_lag_min=thermal_lag_min,
         )
 
 
@@ -162,6 +174,7 @@ class ZoneConfig:
     c_air_mj_k: float = 1.2
     g_sa_wk: float = 190.0
     u_out_wk: float = 15.0
+    ambient_coupling_wk: float = 0.0
     base_gain_w: float = 30.0
     fallback_solar_area_m2: float = 0.0
     operative_alpha: float = 0.72
@@ -176,6 +189,7 @@ class ZoneConfig:
     eco_heat_c: float | None = None
     eco_cool_c: float | None = None
     adaptive_cold_setback: bool = True
+    history_start: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -207,6 +221,7 @@ class ZoneConfig:
             c_air_mj_k=max(0.1, float(data.get("c_air_mj_k", 1.2))),
             g_sa_wk=max(10.0, float(data.get("g_sa_wk", 190.0))),
             u_out_wk=max(1.0, float(data.get("u_out_wk", 15.0))),
+            ambient_coupling_wk=max(0.0, float(data.get("ambient_coupling_wk", 0.0))),
             base_gain_w=float(data.get("base_gain_w", 30.0)),
             fallback_solar_area_m2=min(
                 20.0, max(0.0, float(data.get("fallback_solar_area_m2", 0.0)))
@@ -223,6 +238,7 @@ class ZoneConfig:
             eco_heat_c=float(data["eco_heat_c"]) if data.get("eco_heat_c") is not None else None,
             eco_cool_c=float(data["eco_cool_c"]) if data.get("eco_cool_c") is not None else None,
             adaptive_cold_setback=bool(data.get("adaptive_cold_setback", True)),
+            history_start=(str(data.get("history_start") or "").strip() or None),
         )
 
 
@@ -289,6 +305,8 @@ class TuningConfig:
     hp_suppress_offset_k: float = -2.0
     hp_boost_offset_k: float = 0.5
     hp_water_temp_margin_k: float = 0.0
+    hp_min_water_temp_c: float = 22.0
+    hp_max_water_temp_c: float = 40.0
     evening_start_hour: float = 17.5
     night_start_hour: float = 23.5
     morning_end_hour: float = 9.0
@@ -310,6 +328,14 @@ class TuningConfig:
     post_dhw_delay_minutes: int = 10
     post_dhw_window_end_minutes: int = 40
     post_dhw_bonus: float = 0.06
+    price_weight: float = 0.08
+    price_precharge_max_c: float = 0.4
+    price_binary_mode: str = "off_peak_is_on"  # "off_peak_is_on" | "peak_is_on"
+    sensor_unavailable_timeout_minutes: int = 60
+    fallback_hysteresis_c: float = 0.3
+    valve_exercise_enabled: bool = True
+    valve_exercise_interval_days: int = 7
+    valve_exercise_duration_minutes: int = 5
 
     def __post_init__(self) -> None:
         if (
@@ -395,6 +421,13 @@ class TuningConfig:
         kwargs["hp_water_temp_margin_k"] = max(
             -3.0, min(3.0, float(kwargs["hp_water_temp_margin_k"]))
         )
+        kwargs["hp_min_water_temp_c"] = max(
+            18.0, min(35.0, float(kwargs["hp_min_water_temp_c"]))
+        )
+        kwargs["hp_max_water_temp_c"] = max(
+            kwargs["hp_min_water_temp_c"] + 1.0,
+            min(55.0, float(kwargs["hp_max_water_temp_c"])),
+        )
         kwargs["cycle_fatigue_half_life_minutes"] = max(
             5, int(kwargs["cycle_fatigue_half_life_minutes"])
         )
@@ -405,6 +438,24 @@ class TuningConfig:
         kwargs["cycle_hard_trim_offset_k"] = min(
             float(kwargs["cycle_hard_trim_offset_k"]),
             float(kwargs["cycle_soft_trim_offset_k"]),
+        )
+        kwargs["price_weight"] = max(0.0, min(0.5, float(kwargs["price_weight"])))
+        kwargs["price_precharge_max_c"] = max(
+            0.0, min(1.5, float(kwargs["price_precharge_max_c"]))
+        )
+        if kwargs["price_binary_mode"] not in ("off_peak_is_on", "peak_is_on"):
+            kwargs["price_binary_mode"] = "off_peak_is_on"
+        kwargs["sensor_unavailable_timeout_minutes"] = max(
+            5, min(360, int(kwargs["sensor_unavailable_timeout_minutes"]))
+        )
+        kwargs["fallback_hysteresis_c"] = max(
+            0.1, min(2.0, float(kwargs["fallback_hysteresis_c"]))
+        )
+        kwargs["valve_exercise_interval_days"] = max(
+            1, min(30, int(kwargs["valve_exercise_interval_days"]))
+        )
+        kwargs["valve_exercise_duration_minutes"] = max(
+            5, min(30, int(kwargs["valve_exercise_duration_minutes"]))
         )
         return cls(**kwargs)
 
@@ -421,6 +472,7 @@ class SystemConfig:
     gains: list[GainConfig] = field(default_factory=list)
     couplings: list[CouplingConfig] = field(default_factory=list)
     tuning: TuningConfig = field(default_factory=TuningConfig)
+    ambient_temp_c: float = 21.0
 
     def zone_index(self) -> dict[str, int]:
         return {z.id: idx for idx, z in enumerate(self.zones)}
@@ -435,6 +487,7 @@ class SystemConfig:
             "gains": [g.to_dict() for g in self.gains],
             "couplings": [c.to_dict() for c in self.couplings],
             "tuning": self.tuning.to_dict(),
+            "ambient_temp_c": self.ambient_temp_c,
         }
 
     @classmethod
@@ -451,6 +504,7 @@ class SystemConfig:
             gains=[GainConfig.from_dict(g) for g in data.get("gains", [])],
             couplings=[CouplingConfig.from_dict(c) for c in data.get("couplings", [])],
             tuning=TuningConfig.from_dict(data.get("tuning")),
+            ambient_temp_c=float(data.get("ambient_temp_c", 21.0)),
         )
 
 
@@ -468,6 +522,7 @@ class TelemetrySnapshot:
     flow_in_temp: float | None
     flow_out_temp: float | None
     outdoor_temp: float
+    ambient_temp: float | None = None
     cooling_active: bool = False
     shutter_closures: dict[str, float] = field(default_factory=dict)  # cover entity -> [0..1]
     cloud_coverage_pct: float | None = None
@@ -482,6 +537,7 @@ class TelemetrySnapshot:
     brine_in_temp: float | None = None
     hp_target_temp: float | None = None
     hp_target_temp_unavailable: bool = False
+    hp_target_write_temp_c: float | None = None
     seconds_since_dhw_end: float | None = None
     uncontrolled_valve_open: dict[str, bool] = field(default_factory=dict)
     solar_override_wm2: float | None = None
@@ -492,6 +548,10 @@ class TelemetrySnapshot:
     hp_flow_rate_l_min: float | None = None
     hp_modulation_pct: float | None = None
     has_defrost_entity: bool = False
+    price_current: float | None = None
+    price_forecast: list[PricePoint] = field(default_factory=list)
+    price_binary_is_cheap: bool | None = None
+    price_source: str = "disabled"
 
 
 @dataclass
@@ -554,3 +614,19 @@ class ControlDecision:
     min_safe_flow_active: bool = False
     open_controlled_weight: float = 0.0
     open_uncontrolled_weight: float = 0.0
+    price_tier: str = "disabled"
+    price_factor_now: float = 1.0
+    price_current: float | None = None
+    price_horizon_mean: float | None = None
+    price_source: str = "disabled"
+    price_forecast_slots: int = 0
+    recommended_target_temp_c: float | None = None
+    modulation_regime: str = "fixed_speed"
+    mod_regime_frac: float = 0.0
+    effective_min_hp_power_w: float = 0.0
+    thermal_cost_factor_now: float = 1.0
+    fallback_active: bool = False
+    fallback_reason: str = "ok"  # "ok" | "sensor_unavailable" | "solver_error" | "sensor_unavailable_and_solver_error"
+    fallback_zones: list[str] = field(default_factory=list)
+    predicted_trajectory_c: dict[str, list[float]] = field(default_factory=dict)
+    trajectory_step_minutes: int = 30

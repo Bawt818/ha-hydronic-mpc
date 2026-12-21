@@ -2536,6 +2536,539 @@ def test_closed_ramp_zone_with_future_comfort_peak_keeps_flow_credit():
     assert c_ok < c_oh - 0.10
 
 
+def test_zone_steady_heat_w_includes_ambient_coupling():
+    from engine.mpc.hp_control import _zone_steady_heat_w
+
+    z_gym = ZoneConfig(
+        id="gym",
+        name="Gym",
+        temp_entity="sensor.gym",
+        valve_entities=["switch.gym"],
+        u_out_wk=10.0,
+        ambient_coupling_wk=70.0,
+    )
+    cfg = SystemConfig(latitude=52.23, longitude=21.01, zones=[z_gym], ambient_temp_c=21.0)
+    obs = CoupledThermalObserver(cfg)
+    obs.d_bias = [0.0]
+
+    # Cool gym (18.5 C) vs warmer house core (21.0 C) at t_out=0.0:
+    # 10*(18.5 - 0) + 70*(18.5 - 21.0) = 185 - 175 = 10 W
+    q_cool = _zone_steady_heat_w(z_gym, 0, 18.5, 0.0, 0.0, 0.0, obs, t_amb=21.0)
+    assert abs(q_cool - 10.0) < 1e-9
+
+    # Warm target (22.0 C) vs house core (21.0 C) at t_out=0.0:
+    # 10*(22.0 - 0) + 70*(22.0 - 21.0) = 220 + 70 = 290 W
+    q_warm = _zone_steady_heat_w(z_gym, 0, 22.0, 0.0, 0.0, 0.0, obs, t_amb=21.0)
+    assert abs(q_warm - 290.0) < 1e-9
+
+
+def test_unified_ashp_cop_price_thermal_cost_and_regimes():
+    from datetime import timedelta
+    from engine.models import PricePoint
+
+    z1 = ZoneConfig(
+        id="living",
+        name="Living",
+        temp_entity="sensor.t_liv",
+        valve_entities=["switch.v_liv"],
+        hydraulic_weight=4.0,
+        u_out_wk=120.0,
+        target_heat_c=21.0,
+    )
+    z2 = ZoneConfig(
+        id="bed",
+        name="Bedroom",
+        temp_entity="sensor.t_bed",
+        valve_entities=["switch.v_bed"],
+        hydraulic_weight=2.0,
+        u_out_wk=60.0,
+        target_heat_c=21.0,
+    )
+    cfg = SystemConfig(
+        latitude=52.23,
+        longitude=21.01,
+        zones=[z1, z2],
+        tuning=TuningConfig(
+            heat_source_type="ashp_inverter",
+            nominal_hp_power_w=10000.0,
+            min_hp_power_w=2500.0,
+            always_on_weight=0.0,
+            price_weight=0.08,
+            price_precharge_max_c=0.5,
+        ),
+    )
+    obs = CoupledThermalObserver(cfg, {"living": 21.0, "bed": 21.0})
+    t0 = datetime(2026, 1, 15, 3, 0, tzinfo=timezone.utc)
+    hours = [((t0 + timedelta(minutes=30 * k)).hour + (t0 + timedelta(minutes=30 * k)).minute / 60.0) for k in range(24)]
+
+    # Cold night (-8 C) -> warm afternoon (+12 C) -> cold evening (-8 C)
+    t_out_h = [-8.0 if (k < 10 or k >= 18) else 12.0 for k in range(24)]
+
+    # Quadrant test: when price spike (2.40 vs 0.80 = 3x) dominates COP gain (+12C vs -8C ~ 2x),
+    # warm afternoon spike must NOT precharge.
+    prices = [
+        PricePoint(
+            start_utc=t0 + timedelta(minutes=30 * k),
+            end_utc=t0 + timedelta(minutes=30 * (k + 1)),
+            price=(0.80 if (k < 10 or k >= 18) else 2.40),
+        )
+        for k in range(24)
+    ]
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.0, "bed": 21.0},
+        zone_humidities={"living": 45.0, "bed": 45.0},
+        valve_open={"living": True, "bed": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=None,
+        flow_in_temp=35.0,
+        flow_out_temp=30.0,
+        outdoor_temp=-8.0,
+        price_source="forecast",
+        price_current=0.80,
+        price_forecast=prices,
+    )
+    ctx_cold = build_heating_context(
+        cfg, obs, tel, t_out_h, [[0.0, 0.0]] * 24, [[0.0, 0.0]] * 24, 0.0, hours, [0.0] * 24,
+        False, {"living": True, "bed": False}, {"living": 0.0, "bed": 0.0}, t0.timestamp(),
+    )
+    bounds_cold = build_comfort_bounds(ctx_cold)
+    # Cold night net demand >> P_min -> Regime A ("modulating")
+    assert ctx_cold.modulation_regime == "modulating"
+    assert ctx_cold.mod_regime_frac == 1.0
+    assert ctx_cold.has_thermal_cost_var is True
+    # Cheap price (0.80) at freezing COP vs expensive (1.60) at high COP -> warm afternoon spike must not precharge
+    assert bounds_cold.price_precharge_h[12] is False
+
+    # Now flip: cheap (+12C warm afternoon) vs expensive (-8C cold night/evening) -> warm afternoon MUST precharge
+    prices_good = [
+        PricePoint(
+            start_utc=t0 + timedelta(minutes=30 * k),
+            end_utc=t0 + timedelta(minutes=30 * (k + 1)),
+            price=(1.50 if (k < 10 or k >= 18) else 0.70),
+        )
+        for k in range(24)
+    ]
+    tel_good = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.0, "bed": 21.0},
+        zone_humidities={"living": 45.0, "bed": 45.0},
+        valve_open={"living": True, "bed": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=None,
+        flow_in_temp=35.0,
+        flow_out_temp=30.0,
+        outdoor_temp=-8.0,
+        price_source="forecast",
+        price_current=1.50,
+        price_forecast=prices_good,
+    )
+    ctx_good = build_heating_context(
+        cfg, obs, tel_good, t_out_h, [[0.0, 0.0]] * 24, [[0.0, 0.0]] * 24, 0.0, hours, [0.0] * 24,
+        False, {"living": True, "bed": False}, {"living": 0.0, "bed": 0.0}, t0.timestamp(),
+    )
+    bounds_good = build_comfort_bounds(ctx_good)
+    assert ctx_good.thermal_cost_h[12] < ctx_good.thermal_cost_h[0] * 0.45
+    assert bounds_good.price_precharge_h[12] is True
+    assert bounds_good.high_h[12][0] > 21.3
+
+    # Mild shoulder season (+14 C, high P_min) -> Regime B ("low_load_batching")
+    tel_mild = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.0, "bed": 21.0},
+        zone_humidities={"living": 45.0, "bed": 45.0},
+        valve_open={"living": False, "bed": False},
+        compressor_on=False,
+        hp_status="idle",
+        hp_heat_output_w=None,
+        flow_in_temp=None,
+        flow_out_temp=None,
+        outdoor_temp=14.0,
+    )
+    ctx_mild = build_heating_context(
+        cfg, obs, tel_mild, [14.0] * 24, [[0.0, 0.0]] * 24, [[0.0, 0.0]] * 24, 0.0, hours, [0.0] * 24,
+        False, {"living": False, "bed": False}, {"living": 0.0, "bed": 0.0}, t0.timestamp(),
+    )
+    assert ctx_mild.modulation_regime == "low_load_batching"
+    assert ctx_mild.mod_regime_frac == 0.0
+    assert ctx_mild.eff_min_hp_power_w > 2500.0
+
+
+def test_ashp_no_buffer_defrost_pads_to_min_active_flow():
+    from datetime import timedelta
+    from engine.optimizer import HydronicMPCOptimizer
+    from engine.models import ForecastStep
+
+    z1 = ZoneConfig(
+        id="living", name="Living", temp_entity="sensor.t_liv", valve_entities=["switch.v_liv"], hydraulic_weight=3.0
+    )
+    z2 = ZoneConfig(
+        id="bath", name="Bath", temp_entity="sensor.t_bath", valve_entities=["switch.v_bath"], hydraulic_weight=1.0
+    )
+    cfg = SystemConfig(
+        latitude=52.23,
+        longitude=21.01,
+        zones=[z1, z2],
+        tuning=TuningConfig(
+            heat_source_type="ashp_inverter",
+            nominal_hp_power_w=10000.0,
+            always_on_weight=0.0,
+            min_safe_flow_weight=0.0,
+            min_active_flow_weight=2.5,
+        ),
+    )
+    t0 = datetime(2026, 1, 15, 6, 0, tzinfo=timezone.utc)
+    obs = CoupledThermalObserver(cfg, {"living": 20.5, "bath": 20.5})
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 20.5, "bath": 20.5},
+        zone_humidities={"living": 45.0, "bath": 45.0},
+        valve_open={"living": False, "bath": True},
+        compressor_on=True,
+        hp_status="defrost",
+        hp_heat_output_w=None,
+        flow_in_temp=None,
+        flow_out_temp=None,
+        hp_defrost_on=True,
+        outdoor_temp=0.0,
+    )
+    fcast = [ForecastStep(timestamp_utc=t0 + timedelta(hours=k), outdoor_temp=0.0) for k in range(12)]
+    dec = HydronicMPCOptimizer().decide(
+        cfg, obs, tel, fcast, {"living": False, "bath": True}, {"living": 0.0, "bath": 0.0}, t0.timestamp()
+    )
+    assert dec.reason == "defrost_hold"
+    assert dec.recommended_valves["bath"] is True
+    assert dec.recommended_valves["living"] is True
+    assert dec.open_controlled_weight >= 2.5
+    assert dec.min_safe_flow_active is True
+
+
+def test_regime_a_slew_rate_and_defrost_physical_floor():
+    from engine.mpc.rollout import _score_candidate_terminal
+
+    z1 = ZoneConfig(id="a", name="A", temp_entity="sensor.a", valve_entities=["switch.a"], hydraulic_weight=3.0, u_out_wk=120.0)
+    z2 = ZoneConfig(id="b", name="B", temp_entity="sensor.b", valve_entities=["switch.b"], hydraulic_weight=3.0, u_out_wk=120.0)
+    z3 = ZoneConfig(id="c", name="C", temp_entity="sensor.c", valve_entities=["switch.c"], hydraulic_weight=1.0, u_out_wk=40.0)
+    cfg = SystemConfig(
+        latitude=52.23,
+        longitude=21.01,
+        zones=[z1, z2, z3],
+        tuning=TuningConfig(
+            heat_source_type="ashp_inverter",
+            nominal_hp_power_w=10000.0,
+            min_hp_power_w=2500.0,
+            always_on_weight=0.0,
+            min_active_flow_weight=2.5,
+            min_flow_penalty=1.0,
+            switch_penalty=0.02,
+        ),
+    )
+    t0 = datetime(2026, 1, 15, 8, 0, tzinfo=timezone.utc)
+    obs = CoupledThermalObserver(cfg, {"a": 21.0, "b": 21.0, "c": 21.0})
+    hours = [8.0 + 0.5 * k for k in range(16)]
+
+    # Active heating in Regime A (cold, -1C -> in defrost band):
+    # cur_vec = [True, False, False] (open_w = 3.0)
+    # Compare closing A and opening C ([False, False, True], open_w=1.0 < 2.5 defrost floor)
+    # vs swapping A->B ([False, True, False], open_w=3.0 -> dW = 0)
+    tel_on = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"a": 21.0, "b": 21.0, "c": 21.0},
+        zone_humidities={"a": 45.0, "b": 45.0, "c": 45.0},
+        valve_open={"a": True, "b": False, "c": False},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=5000.0,
+        flow_in_temp=35.0,
+        flow_out_temp=30.0,
+        outdoor_temp=-1.0,
+    )
+    ctx_on = build_heating_context(
+        cfg, obs, tel_on, [-1.0] * 16, [[0.0, 0.0, 0.0]] * 16, [[0.0, 0.0, 0.0]] * 16, 0.0, hours, [0.0] * 16,
+        False, {"a": True, "b": False, "c": False}, {"a": 0.0, "b": 0.0, "c": 0.0}, t0.timestamp(),
+    )
+    b_on = build_comfort_bounds(ctx_on)
+    assert ctx_on.modulation_regime == "modulating"
+    assert ctx_on.in_defrost_band is True
+    # Equal-weight swap [False, True, False] (dW=0) beats big weight drop [False, False, True]
+    # even when ignoring defrost band by looking at slew cost directly
+    c_swap = _score_candidate_terminal(ctx_on, b_on, [False, True, False], [21.0, 21.0, 21.0], True)
+    c_drop = _score_candidate_terminal(ctx_on, b_on, [False, False, True], [21.0, 21.0, 21.0], True)
+    assert c_swap < c_drop - 0.50
+
+    # Cold start (is_heating_now=False, cur_vec=[False, False, False]): slew-rate penalty must NOT apply
+    tel_off = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"a": 21.0, "b": 21.0, "c": 21.0},
+        zone_humidities={"a": 45.0, "b": 45.0, "c": 45.0},
+        valve_open={"a": False, "b": False, "c": False},
+        compressor_on=False,
+        hp_status="idle",
+        hp_heat_output_w=None,
+        flow_in_temp=None,
+        flow_out_temp=None,
+        outdoor_temp=-10.0,
+    )
+    ctx_off = build_heating_context(
+        cfg, obs, tel_off, [-10.0] * 16, [[0.0, 0.0, 0.0]] * 16, [[0.0, 0.0, 0.0]] * 16, 200.0, hours, [0.0] * 16,
+        False, {"a": False, "b": False, "c": False}, {"a": 0.0, "b": 0.0, "c": 0.0}, t0.timestamp(),
+    )
+    b_off = build_comfort_bounds(ctx_off)
+    # Only switch_penalty differs between opening 1 zone vs 2 zones on cold start
+    c_one = _score_candidate_terminal(ctx_off, b_off, [True, False, False], [21.0, 21.0, 21.0], True)
+    c_two = _score_candidate_terminal(ctx_off, b_off, [True, True, False], [21.0, 21.0, 21.0], True)
+    assert abs((c_two - c_one) - cfg.tuning.switch_penalty) < 1e-6
+
+
+def test_direct_target_water_temp_control_and_ashp_frost_boost_cap():
+    from engine.mpc.hp_control import compute_hp_offset_control
+
+    z = ZoneConfig(
+        id="living",
+        name="Living",
+        temp_entity="sensor.t_liv",
+        valve_entities=["switch.v_liv"],
+        hydraulic_weight=4.0,
+        target_heat_c=21.0,
+    )
+    cfg = SystemConfig(
+        latitude=52.23,
+        longitude=21.01,
+        zones=[z],
+        tuning=TuningConfig(
+            heat_source_type="ashp_inverter",
+            nominal_hp_power_w=10000.0,
+            always_on_weight=0.0,
+            hp_min_water_temp_c=24.0,
+            hp_max_water_temp_c=38.0,
+            hp_boost_offset_k=2.0,
+            hp_suppress_offset_k=-2.0,
+            hp_write_cooldown_hours=1.0,
+            hp_max_writes_per_day=12,
+        ),
+    )
+    t0 = datetime(2026, 1, 15, 10, 0, tzinfo=timezone.utc)
+    now_ts = t0.timestamp()
+
+    # 1) Direct target tracking takes precedence over offset mode and clamps to [24, 38]
+    tel_direct = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 20.8},
+        zone_humidities={"living": 45.0},
+        valve_open={"living": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=4000.0,
+        flow_in_temp=31.0,
+        flow_out_temp=27.0,
+        outdoor_temp=2.0,
+        hp_offset_k=0.0,
+        hp_target_write_temp_c=30.0,
+    )
+    res_track = compute_hp_offset_control(
+        cfg, tel_direct, [21.0], [20.7], [21.3], now_ts, [],
+        all_open_valves={"living": True}, demand_open_valves={"living": True},
+        cur_ops=[20.8], required_water_temp_c=33.0, demand_open_w=4.0,
+        is_heating_now=True,
+    )
+    assert res_track.recommended_offset_k is None
+    assert res_track.recommended_target_temp_c == 33.0
+    assert res_track.reason == "direct_target_tracking"
+
+    # Clamping high
+    res_clamp = compute_hp_offset_control(
+        cfg, tel_direct, [21.0], [20.7], [21.3], now_ts, [],
+        all_open_valves={"living": True}, demand_open_valves={"living": True},
+        cur_ops=[20.8], required_water_temp_c=45.0, demand_open_w=4.0,
+        is_heating_now=True,
+    )
+    assert res_clamp.recommended_target_temp_c == 38.0
+
+    # Cooldown blocks write
+    res_cool = compute_hp_offset_control(
+        cfg, tel_direct, [21.0], [20.7], [21.3], now_ts, [now_ts - 600.0],
+        all_open_valves={"living": True}, demand_open_valves={"living": True},
+        cur_ops=[20.8], required_water_temp_c=33.0, demand_open_w=4.0,
+        is_heating_now=True,
+    )
+    assert res_cool.recommended_target_temp_c is None
+    assert res_cool.reason == "write_cooldown"
+
+    # 2) ASHP frosting-band high-load caps discretionary price_cheap_boost at +1.0 K (not +2.0 K)
+    tel_frost_hi = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 20.8},
+        zone_humidities={"living": 45.0},
+        valve_open={"living": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=8500.0,
+        hp_modulation_pct=85.0,
+        flow_in_temp=31.0,
+        flow_out_temp=27.0,
+        outdoor_temp=0.5,
+        hp_target_write_temp_c=30.0,
+    )
+    res_frost = compute_hp_offset_control(
+        cfg, tel_frost_hi, [21.0], [20.7], [21.3], now_ts, [],
+        all_open_valves={"living": True}, demand_open_valves={"living": True},
+        cur_ops=[20.8], required_water_temp_c=32.0, demand_open_w=4.0,
+        is_heating_now=True, price_precharge_0=True, price_factor_0=0.70,
+        thermal_cost_factor_0=0.70, has_price_variation=True, in_defrost_band=True,
+    )
+    assert res_frost.reason == "price_cheap_boost"
+    assert res_frost.recommended_target_temp_c == 33.0  # 32.0 + 1.0 cap
+
+    # 3) Unified thermal_cost_factor_0 suppresses price_cheap_boost when freezing COP makes cost >= 0.80
+    res_no_boost = compute_hp_offset_control(
+        cfg, tel_frost_hi, [21.0], [20.7], [21.3], now_ts, [],
+        all_open_valves={"living": True}, demand_open_valves={"living": True},
+        cur_ops=[20.8], required_water_temp_c=32.0, demand_open_w=4.0,
+        is_heating_now=True, price_precharge_0=True, price_factor_0=0.70,
+        thermal_cost_factor_0=1.20, has_price_variation=True, in_defrost_band=True,
+    )
+    assert res_no_boost.reason == "price_peak_suppress"
+    assert res_no_boost.recommended_target_temp_c is not None
+    assert res_no_boost.recommended_target_temp_c < 32.0
+
+    # 4) Daily write budget blocks non-overheat downward writes in direct target mode,
+    #    but still allows genuine overheat (max_overheat > 0.3) downward override.
+    exhausted_history = [now_ts - (3600.0 * (i + 1)) for i in range(12)]
+    res_budget_blocked = compute_hp_offset_control(
+        cfg, tel_direct, [21.0], [20.7], [21.3], now_ts, exhausted_history,
+        all_open_valves={"living": True}, demand_open_valves={"living": True},
+        cur_ops=[20.8], required_water_temp_c=28.0, demand_open_w=4.0,
+        is_heating_now=True,
+    )
+    assert res_budget_blocked.recommended_target_temp_c is None
+    assert res_budget_blocked.reason == "daily_budget_reached"
+
+    res_overheat_allowed = compute_hp_offset_control(
+        cfg, tel_direct, [21.8], [20.7], [21.3], now_ts, exhausted_history,
+        all_open_valves={"living": True}, demand_open_valves={"living": True},
+        cur_ops=[21.4], required_water_temp_c=28.0, demand_open_w=4.0,
+        is_heating_now=True,
+    )
+    assert res_overheat_allowed.recommended_target_temp_c is not None
+    assert res_overheat_allowed.recommended_target_temp_c < 30.0
+
+
+def test_predicted_trajectory_length_and_step():
+    from datetime import timedelta
+    from engine.models import ForecastStep, TuningConfig
+    from engine.optimizer import HydronicMPCOptimizer
+
+    z = ZoneConfig(
+        id="living",
+        name="Living",
+        temp_entity="sensor.t_liv",
+        valve_entities=["switch.v_liv"],
+        hydraulic_weight=4.0,
+        target_heat_c=21.0,
+        c_air_mj_k=2.0,
+        c_slab_mj_k=12.0,
+        g_sa_wk=260.0,
+        u_out_wk=80.0,
+    )
+    tuning = TuningConfig(horizon_hours=4, step_minutes=30)
+    cfg = SystemConfig(latitude=52.0, longitude=21.0, zones=[z], tuning=tuning)
+    obs = CoupledThermalObserver(cfg, {"living": 20.5})
+    t0 = datetime(2026, 2, 10, 8, 0, tzinfo=timezone.utc)
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        outdoor_temp=2.0,
+        zone_temps={"living": 20.5},
+        zone_humidities={},
+        valve_open={"living": True},
+        hp_heat_output_w=4000.0,
+        flow_in_temp=32.0,
+        flow_out_temp=28.0,
+        compressor_on=True,
+        hp_status="heating",
+    )
+    fc = [
+        ForecastStep(timestamp_utc=t0 + timedelta(minutes=30 * i), outdoor_temp=2.0)
+        for i in range(12)
+    ]
+    dec = HydronicMPCOptimizer().decide(
+        cfg, obs, tel, fc, {"living": True}, {"living": 0.0}, t0.timestamp(), q_int_now={"living": 0.0}
+    )
+    expected_steps = (tuning.horizon_hours * 60) // tuning.step_minutes
+    assert dec.trajectory_step_minutes == 30
+    assert "living" in dec.predicted_trajectory_c
+    assert len(dec.predicted_trajectory_c["living"]) == expected_steps + 1
+
+
+def test_compute_pv_surplus_dhw_battery_and_live_elec_power():
+    """DHW must not add back HP draw; zero-export battery must cap at pv - baseload."""
+    from datetime import datetime, timezone
+    from engine.mpc.horizon import compute_pv_surplus_now
+    from engine.models import TelemetrySnapshot, TuningConfig
+
+    t0 = datetime(2026, 12, 19, 11, 40, tzinfo=timezone.utc)
+    tuning = TuningConfig(
+        heat_source_type="gshp_fixed",
+        pv_baseload_w=500.0,
+        pv_hp_elec_power_w=2000.0,
+    )
+
+    def _tel(**kw):
+        base = dict(
+            timestamp_utc=t0,
+            outdoor_temp=5.0,
+            zone_temps={"living": 21.0},
+            zone_humidities={},
+            valve_open={"living": True},
+            hp_heat_output_w=0.0,
+            flow_in_temp=30.0,
+            flow_out_temp=26.0,
+            compressor_on=False,
+            hp_status="no_request",
+        )
+        base.update(kw)
+        return TelemetrySnapshot(**base)
+
+    # 1) DHW active with grid import (-380 W): must report 0 W surplus (not +1510 W).
+    tel_dhw = _tel(
+        compressor_on=True,
+        hp_status="hot_water",
+        grid_export_w=-380.0,
+        pv_power_w=1510.0,
+    )
+    assert compute_pv_surplus_now(tel_dhw, tuning) == 0.0
+
+    # 2) Zero-export battery with heating ON: cap at pv_power_w - pv_baseload_w (800 - 500 = 300 W).
+    tel_zero_exp = _tel(
+        compressor_on=True,
+        hp_status="heating",
+        grid_export_w=0.0,
+        pv_power_w=800.0,
+    )
+    assert compute_pv_surplus_now(tel_zero_exp, tuning) == 300.0
+
+    # 3) Real export exceeding pv_power_w - pv_baseload_w is preserved verbatim.
+    tel_real_exp = _tel(
+        compressor_on=False,
+        hp_status="no_request",
+        grid_export_w=2000.0,
+        pv_power_w=2200.0,
+    )
+    assert compute_pv_surplus_now(tel_real_exp, tuning) == 2000.0
+
+    # 4) Live hp_elec_power_w is preferred over static pv_hp_elec_power_w during heating.
+    tel_live_elec = _tel(
+        compressor_on=True,
+        hp_status="heating",
+        grid_export_w=100.0,
+        pv_power_w=3000.0,
+        hp_elec_power_w=1200.0,
+    )
+    assert compute_pv_surplus_now(tel_live_elec, tuning) == 1300.0
+
+
+
 
 
 

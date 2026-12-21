@@ -25,6 +25,7 @@ async def async_setup_entry(
     coordinator: HydronicMPCCoordinator = entry.runtime_data
     entities: list[BinarySensorEntity] = [
         HubThermalDemandBinarySensor(coordinator, entry),
+        HubFallbackProblemBinarySensor(coordinator, entry),
     ]
     for z in coordinator.system_config.zones:
         entities.append(ZoneValveBinarySensor(coordinator, entry, z, "recommended_valve"))
@@ -98,6 +99,56 @@ class HubThermalDemandBinarySensor(
         }
 
 
+class HubFallbackProblemBinarySensor(
+    CoordinatorEntity[HydronicMPCCoordinator], BinarySensorEntity
+):
+    """PROBLEM sensor indicating fallback hysteresis mode due to sensor loss or solver error."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Fallback Mode"
+    _attr_device_class = BinarySensorDeviceClass.PROBLEM
+
+    def __init__(
+        self,
+        coordinator: HydronicMPCCoordinator,
+        entry: ConfigEntry,
+    ) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{entry.entry_id}_hub_fallback_mode"
+        self._attr_device_info = coordinator.hub_device_info()
+
+    @property
+    def is_on(self) -> bool | None:
+        data = self.coordinator.data
+        if not data:
+            return None
+        return bool(data.fallback_active)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        data = self.coordinator.data
+        if not data:
+            return {}
+        cfg = self.coordinator.system_config
+        name_map = {z.id: z.name for z in cfg.zones}
+        degraded = list(data.degraded_zones)
+        return {
+            "fallback_reason": data.fallback_reason,
+            "degraded_zones": degraded,
+            "degraded_zone_names": [name_map.get(zid, zid) for zid in degraded],
+            "sensor_unavailable_timeout_minutes": cfg.tuning.sensor_unavailable_timeout_minutes,
+            "fallback_hysteresis_c": cfg.tuning.fallback_hysteresis_c,
+            "solver_error": data.solver_error,
+            "consecutive_solver_errors": data.consecutive_solver_errors,
+            "last_solver_error_utc": (
+                data.last_solver_error_utc.isoformat()
+                if data.last_solver_error_utc is not None
+                else None
+            ),
+            "zone_reasons": dict(data.decision.zone_reasons),
+        }
+
+
 class ZoneValveBinarySensor(CoordinatorEntity[HydronicMPCCoordinator], BinarySensorEntity):
     """Shows MPC recommended valve state or dew-point condensation lock."""
 
@@ -130,3 +181,17 @@ class ZoneValveBinarySensor(CoordinatorEntity[HydronicMPCCoordinator], BinarySen
         if self._kind == "recommended_valve":
             return bool(data.decision.recommended_valves.get(self._zone_id, False))
         return bool(data.decision.dew_point_locked.get(self._zone_id, False))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        if self._kind != "dew_point_guard_active":
+            return {}
+        data = self.coordinator.data
+        if not data:
+            return {}
+        est = data.estimates.get(self._zone_id)
+        if not est:
+            return {}
+        return {
+            "dew_point_c": round(est.dew_point_c, 2) if est.dew_point_c is not None else None
+        }

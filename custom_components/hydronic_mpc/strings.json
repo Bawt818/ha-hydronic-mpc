@@ -22,12 +22,33 @@
         "flow": "Supply / Flow Water Temperature"
       }
     },
+    "price_binary_mode": {
+      "options": {
+        "off_peak_is_on": "On = Off-Peak / Cheap (Off = Peak)",
+        "peak_is_on": "On = Peak / Expensive (Off = Off-Peak)"
+      }
+    },
     "floor_type": {
       "options": {
         "tile": "Tile / Stone",
         "mixed": "Mixed (Tile & Wood)",
         "hardwood": "Hardwood / Laminate",
         "carpet": "Carpet / Heavy Rugs"
+      }
+    },
+    "slab_type": {
+      "options": {
+        "standard_screed": "Standard UFH Screed (5–7 cm)",
+        "heavy_screed": "Heavy Concrete Screed (>8 cm)",
+        "thin_screed": "Thin / Anhydrite Screed (3–4 cm)",
+        "dry_timber": "Dry System / Spreader Plates"
+      }
+    },
+    "envelope_mass": {
+      "options": {
+        "standard": "Standard Walls & Ceiling",
+        "heavy_masonry": "Heavy Masonry / Concrete",
+        "lightweight_attic": "Lightweight / Drywall / Attic"
       }
     },
     "gain_type": {
@@ -68,7 +89,8 @@
   },
   "config": {
     "error": {
-      "missing_heating_telemetry": "Provide either an active heating entity (burner/pump binary sensor or switch) OR both Supply and Return temperature sensors."
+      "missing_heating_telemetry": "Provide either an active heating entity (burner/pump binary sensor or switch) OR both Supply and Return temperature sensors.",
+      "invalid_history_start": "History cutoff must be a valid ISO date or datetime (e.g., 2026-12-14 or 2026-12-14T18:00:00)."
     },
     "step": {
       "user": {
@@ -86,6 +108,8 @@
           "compressor_entity": "Compressor Binary Sensor",
           "hp_status_entity": "Heat Pump Status Sensor",
           "outdoor_temp_entity": "Outdoor Temperature Sensor",
+          "ambient_temp_entity": "House Core / Ambient Temp Sensor (Optional)",
+          "ambient_temp_c": "House Core / Ambient Fallback Temp (°C)",
           "weather_entity": "Weather Forecast Entity",
           "flow_in_entity": "Supply Temperature Sensor",
           "flow_out_entity": "Return Temperature Sensor",
@@ -132,12 +156,14 @@
             }
           },
           "hp_curve_control": {
-            "name": "Heat Pump Curve / Target Offset Control",
+            "name": "Heat Pump Curve / Target Temperature Control",
             "data": {
-              "hp_offset_entity": "Heat Pump Curve / Target Offset Entity"
+              "hp_offset_entity": "Heat Pump Curve / Target Offset Entity",
+              "hp_target_write_entity": "Heat Pump Direct Target Water Temperature Entity"
             },
             "data_description": {
-              "hp_offset_entity": "Writable number entity for parallel curve shift in K (e.g., number.hp_curve_offset)."
+              "hp_offset_entity": "Writable number entity for parallel curve shift in K (e.g., number.hp_curve_offset).",
+              "hp_target_write_entity": "Optional writable number entity for absolute target flow/return temperature in °C (takes precedence over curve offset when set)."
             }
           }
         }
@@ -150,6 +176,8 @@
           "compressor_entity": "Burner / Heating Active Entity (Optional)",
           "hp_status_entity": "Boiler Status / Operating Mode Sensor (Optional)",
           "outdoor_temp_entity": "Outdoor Temperature Sensor",
+          "ambient_temp_entity": "House Core / Ambient Temp Sensor (Optional)",
+          "ambient_temp_c": "House Core / Ambient Fallback Temp (°C)",
           "weather_entity": "Weather Forecast Entity",
           "flow_in_entity": "Supply Temperature Sensor",
           "flow_out_entity": "Return Temperature Sensor",
@@ -190,12 +218,14 @@
             }
           },
           "hp_curve_control": {
-            "name": "Boiler Flow Curve / Offset Control",
+            "name": "Boiler Flow Curve / Target Temperature Control",
             "data": {
-              "hp_offset_entity": "Boiler Curve / Target Offset Entity"
+              "hp_offset_entity": "Boiler Curve / Target Offset Entity",
+              "hp_target_write_entity": "Boiler Direct Target Flow Temperature Entity"
             },
             "data_description": {
-              "hp_offset_entity": "Writable number entity for parallel curve shift in K (if supported by your boiler integration)."
+              "hp_offset_entity": "Writable number entity for parallel curve shift in K (if supported by your boiler integration).",
+              "hp_target_write_entity": "Optional writable number entity for absolute target flow temperature in °C (takes precedence over curve offset when set)."
             }
           }
         }
@@ -207,6 +237,8 @@
           "hub_name": "Hub Name",
           "compressor_entity": "UFH Circulation Pump Entity (Optional)",
           "outdoor_temp_entity": "Outdoor Temperature Sensor",
+          "ambient_temp_entity": "House Core / Ambient Temp Sensor (Optional)",
+          "ambient_temp_c": "House Core / Ambient Fallback Temp (°C)",
           "weather_entity": "Weather Forecast Entity",
           "flow_in_entity": "Supply Temperature Sensor",
           "flow_out_entity": "Return Temperature Sensor",
@@ -264,12 +296,20 @@
               "normally_closed": "Normally Closed Actuators (ON = Open)",
               "pass_through_weight": "Pass-Through Pipe Weight",
               "covered_floor_pct": "Floor Covered by Rugs / Furniture (%)",
-              "envelope_exposure": "Room Envelope Exposure"
+              "envelope_exposure": "Room Envelope Exposure",
+              "slab_type": "Slab Construction",
+              "envelope_mass": "Room Wall / Ceiling Mass",
+              "ambient_coupling_wk": "Unmodeled House-Core Coupling (W/K)",
+              "history_start": "Calibration History Cutoff (Optional)"
             },
             "data_description": {
               "hydraulic_weight": "Relative loop flow weight (e.g., rotameter L/min or loop count). Leave empty to auto-estimate from floor area (~area/10) and refine later with Auto-Calibrate.",
               "pass_through_weight": "Weight of transit pipes crossing this zone toward other rooms (e.g., 0.5).",
-              "envelope_exposure": "Initial heat-loss prior based on room exposure (the online observer adapts it automatically over time)."
+              "envelope_exposure": "Initial heat-loss prior based on room exposure (the online observer adapts it automatically over time).",
+              "slab_type": "Sets the initial slab thermal mass prior (C_slab). Changing this only updates C_slab and preserves calibrated U_out.",
+              "envelope_mass": "Sets the initial fast thermal mass prior (C_air). Changing this only updates C_air and preserves calibrated U_out.",
+              "ambient_coupling_wk": "Optional conductance (W/K) to the unmodeled house core (hallways, always-on bathrooms, adjacent rooms without sensors). Leave 0 for normal heated rooms; set a non-zero prior (e.g., 15-40 W/K) for unheated or interior-dominated rooms.",
+              "history_start": "Optional ISO date/time (e.g., 2026-12-14 or 2026-12-14T18:00:00). Calibration ignores temperature samples before this timestamp (useful when moving a sensor from another room)."
             }
           },
           "schedule_cooling_pv": {
@@ -294,7 +334,9 @@
     "error": {
       "invalid_dhw_window": "Post-DHW start delay must be strictly less than window end time.",
       "invalid_cycle_trim": "Soft trim trigger must be <= hard trim trigger, and hard trim offset must be <= soft trim offset.",
+      "invalid_water_temp_bounds": "Minimum target water temperature must be strictly less than maximum target water temperature.",
       "invalid_azimuth_range": "Unobstructed azimuth min must be strictly less than azimuth max.",
+      "invalid_history_start": "History cutoff must be a valid ISO date or datetime (e.g., 2026-12-14 or 2026-12-14T18:00:00).",
       "same_coupling_zones": "Zone A and Zone B must be different rooms.",
       "same_pass_through_zone": "Receiving zone and active flow source must be different.",
       "missing_state_entities": "Select at least one switch, binary sensor, or climate entity that indicates when this zone is open.",
@@ -312,7 +354,7 @@
           "manage_gains": "Manage Internal Heat Gains",
           "manage_couplings": "Manage Inter-Room Couplings",
           "hub_settings": "Hub & Heat Source Entities",
-          "schedule_pv": "Schedule & PV Self-Consumption",
+          "schedule_pv": "Schedule, PV & Dynamic Pricing",
           "tuning": "Optimizer & Safety Tuning",
           "calibrate_model": "Auto-Calibrate Model from History",
           "finish": "Save & Finish"
@@ -327,6 +369,8 @@
           "compressor_entity": "Compressor Binary Sensor",
           "hp_status_entity": "Heat Pump Status Sensor",
           "outdoor_temp_entity": "Outdoor Temperature Sensor",
+          "ambient_temp_entity": "House Core / Ambient Temp Sensor (Optional)",
+          "ambient_temp_c": "House Core / Ambient Fallback Temp (°C)",
           "weather_entity": "Weather Forecast Entity",
           "flow_in_entity": "Supply Temperature Sensor",
           "flow_out_entity": "Return Temperature Sensor"
@@ -356,12 +400,14 @@
             }
           },
           "hp_curve_control": {
-            "name": "Heat Pump Curve / Target Offset Control",
+            "name": "Heat Pump Curve / Target Temperature Control",
             "data": {
-              "hp_offset_entity": "Heat Pump Curve / Target Offset Entity"
+              "hp_offset_entity": "Heat Pump Curve / Target Offset Entity",
+              "hp_target_write_entity": "Heat Pump Direct Target Water Temperature Entity"
             },
             "data_description": {
-              "hp_offset_entity": "Writable number entity for parallel curve shift in K (e.g., number.hp_curve_offset)."
+              "hp_offset_entity": "Writable number entity for parallel curve shift in K (e.g., number.hp_curve_offset).",
+              "hp_target_write_entity": "Optional writable number entity for absolute target flow/return temperature in °C (takes precedence over curve offset when set)."
             }
           }
         }
@@ -375,6 +421,8 @@
           "compressor_entity": "Burner / Heating Active Entity (Optional)",
           "hp_status_entity": "Boiler Status / Operating Mode Sensor (Optional)",
           "outdoor_temp_entity": "Outdoor Temperature Sensor",
+          "ambient_temp_entity": "House Core / Ambient Temp Sensor (Optional)",
+          "ambient_temp_c": "House Core / Ambient Fallback Temp (°C)",
           "weather_entity": "Weather Forecast Entity",
           "flow_in_entity": "Supply Temperature Sensor",
           "flow_out_entity": "Return Temperature Sensor"
@@ -397,12 +445,14 @@
             }
           },
           "hp_curve_control": {
-            "name": "Boiler Flow Curve / Offset Control",
+            "name": "Boiler Flow Curve / Target Temperature Control",
             "data": {
-              "hp_offset_entity": "Boiler Curve / Target Offset Entity"
+              "hp_offset_entity": "Boiler Curve / Target Offset Entity",
+              "hp_target_write_entity": "Boiler Direct Target Flow Temperature Entity"
             },
             "data_description": {
-              "hp_offset_entity": "Writable number entity for parallel curve shift in K (if supported by your boiler integration)."
+              "hp_offset_entity": "Writable number entity for parallel curve shift in K (if supported by your boiler integration).",
+              "hp_target_write_entity": "Optional writable number entity for absolute target flow temperature in °C (takes precedence over curve offset when set)."
             }
           }
         }
@@ -415,6 +465,8 @@
           "hub_name": "Hub Name",
           "compressor_entity": "UFH Circulation Pump Entity (Optional)",
           "outdoor_temp_entity": "Outdoor Temperature Sensor",
+          "ambient_temp_entity": "House Core / Ambient Temp Sensor (Optional)",
+          "ambient_temp_c": "House Core / Ambient Fallback Temp (°C)",
           "weather_entity": "Weather Forecast Entity",
           "flow_in_entity": "Supply Temperature Sensor",
           "flow_out_entity": "Return Temperature Sensor"
@@ -463,12 +515,20 @@
               "normally_closed": "Normally Closed Actuators (ON = Open)",
               "pass_through_weight": "Pass-Through Pipe Weight",
               "covered_floor_pct": "Floor Covered by Rugs / Furniture (%)",
-              "envelope_exposure": "Room Envelope Exposure"
+              "envelope_exposure": "Room Envelope Exposure",
+              "slab_type": "Slab Construction",
+              "envelope_mass": "Room Wall / Ceiling Mass",
+              "ambient_coupling_wk": "Unmodeled House-Core Coupling (W/K)",
+              "history_start": "Calibration History Cutoff (Optional)"
             },
             "data_description": {
               "hydraulic_weight": "Relative loop flow weight (e.g., rotameter L/min or loop count). Leave empty to auto-estimate from floor area (~area/10) and refine later with Auto-Calibrate.",
               "pass_through_weight": "Weight of transit pipes crossing this zone toward other rooms (e.g., 0.5).",
-              "envelope_exposure": "Initial heat-loss prior based on room exposure (the online observer adapts it automatically over time)."
+              "envelope_exposure": "Initial heat-loss prior based on room exposure (the online observer adapts it automatically over time).",
+              "slab_type": "Sets the initial slab thermal mass prior (C_slab). Changing this only updates C_slab and preserves calibrated U_out.",
+              "envelope_mass": "Sets the initial fast thermal mass prior (C_air). Changing this only updates C_air and preserves calibrated U_out.",
+              "ambient_coupling_wk": "Optional conductance (W/K) to the unmodeled house core (hallways, always-on bathrooms, adjacent rooms without sensors). Leave 0 for normal heated rooms; set a non-zero prior (e.g., 15-40 W/K) for unheated or interior-dominated rooms.",
+              "history_start": "Optional ISO date/time (e.g., 2026-12-14 or 2026-12-14T18:00:00). Calibration ignores temperature samples before this timestamp (useful when moving a sensor from another room)."
             }
           },
           "schedule_cooling_pv": {
@@ -510,12 +570,20 @@
               "normally_closed": "Normally Closed Actuators (ON = Open)",
               "pass_through_weight": "Pass-Through Pipe Weight",
               "covered_floor_pct": "Floor Covered by Rugs / Furniture (%)",
-              "envelope_exposure": "Room Envelope Exposure"
+              "envelope_exposure": "Room Envelope Exposure",
+              "slab_type": "Slab Construction",
+              "envelope_mass": "Room Wall / Ceiling Mass",
+              "ambient_coupling_wk": "Unmodeled House-Core Coupling (W/K)",
+              "history_start": "Calibration History Cutoff (Optional)"
             },
             "data_description": {
               "hydraulic_weight": "Relative loop flow weight (e.g., rotameter L/min or loop count).",
               "pass_through_weight": "Weight of transit pipes crossing this zone toward other rooms (e.g., 0.5).",
-              "envelope_exposure": "Initial heat-loss prior based on room exposure (the online observer adapts it automatically over time)."
+              "envelope_exposure": "Initial heat-loss prior based on room exposure (the online observer adapts it automatically over time).",
+              "slab_type": "Sets the initial slab thermal mass prior (C_slab). Changing this only updates C_slab and preserves calibrated U_out.",
+              "envelope_mass": "Sets the initial fast thermal mass prior (C_air). Changing this only updates C_air and preserves calibrated U_out.",
+              "ambient_coupling_wk": "Optional conductance (W/K) to the unmodeled house core (hallways, always-on bathrooms, adjacent rooms without sensors). Leave 0 for normal heated rooms; set a non-zero prior (e.g., 15-40 W/K) for unheated or interior-dominated rooms.",
+              "history_start": "Optional ISO date/time (e.g., 2026-12-14 or 2026-12-14T18:00:00). Calibration ignores temperature samples before this timestamp."
             }
           },
           "schedule_cooling_pv": {
@@ -851,7 +919,7 @@
         }
       },
       "schedule_pv": {
-        "title": "Schedule & PV Self-Consumption",
+        "title": "Schedule, PV & Dynamic Pricing",
         "description": "Enabled HACS Scheduler Card schedules targeting zone thermostats are discovered automatically. Optionally select a default HA Schedule helper here (unscheduled zones hold Comfort 24/7).",
         "data": {
           "schedule_entity": "Default House Schedule Helper (Optional)",
@@ -873,6 +941,22 @@
               "pv_hp_elec_power_w": "Heat Pump Electrical Draw (W)",
               "pv_baseload_w": "Expected House Baseload (W)",
               "pv_self_consumption_bonus": "Daytime PV Pre-Charge Bonus Weight"
+            }
+          },
+          "dynamic_pricing": {
+            "name": "Dynamic Electricity Pricing",
+            "description": "Optional hourly/sub-hourly price forecast sensor (Nordpool, ENTSO-E, Tibber, EPEX Spot, Amber, Octopus) or peak/off-peak binary sensor.",
+            "data": {
+              "price_entity": "Electricity Price / Tariff Sensor (Optional)",
+              "price_weight": "Electricity Price Cost Weight",
+              "price_precharge_max_c": "Cheap-Window Pre-Charge Cap (°C)",
+              "price_binary_mode": "Binary Tariff Polarity"
+            },
+            "data_description": {
+              "price_entity": "Select a sensor with hourly/quarter-hourly price forecast attributes (e.g., raw_today/raw_tomorrow, today/tomorrow, prices) or a binary_sensor for peak/off-peak tariffs.",
+              "price_weight": "Strength of price-aware shifting in the MPC objective (0.0 disables price optimization; 0.08 default).",
+              "price_precharge_max_c": "Maximum extra operative temperature headroom (°C) allowed to pre-heat thermal mass during cheap hours ahead of an expensive peak.",
+              "price_binary_mode": "Only used when the selected entity is a binary_sensor."
             }
           }
         }
@@ -897,14 +981,20 @@
         },
         "sections": {
           "hp_curve_control": {
-            "name": "Heat Pump Curve / Target Offset",
+            "name": "Heat Pump Curve / Target Temperature",
             "data": {
               "hp_target_temp_ref": "Target Water Temperature Reference",
-              "hp_max_writes_per_day": "Max Curve Writes per 24h (0 = unlimited)",
-              "hp_write_cooldown_hours": "Curve Write Cooldown (hours, 0 = none)",
+              "hp_max_writes_per_day": "Max Writes per 24h (0 = unlimited)",
+              "hp_write_cooldown_hours": "Write Cooldown (hours, 0 = none)",
               "hp_suppress_offset_k": "Overheat Suppress Offset (K)",
               "hp_boost_offset_k": "Underheat / PV Boost Offset (K)",
-              "hp_water_temp_margin_k": "Required Water Temp Calibration Offset (K)"
+              "hp_water_temp_margin_k": "Required Water Temp Calibration Offset (K)",
+              "hp_min_water_temp_c": "Direct Target Min Water Temperature (°C)",
+              "hp_max_water_temp_c": "Direct Target Max Water Temperature (°C)"
+            },
+            "data_description": {
+              "hp_max_writes_per_day": "Keep conservative (e.g., 6) on heat pumps that persist settings to EEPROM/NVRAM; RAM/Modbus/MQTT inverter units can use higher limits (24-48 or 0).",
+              "hp_write_cooldown_hours": "Keep conservative (e.g., 3h) on EEPROM-backed heat pumps; RAM/Modbus/MQTT inverter units can use shorter cooldowns (0.5-1h)."
             }
           },
           "cycle_trim": {
@@ -933,6 +1023,32 @@
             "data": {
               "dew_point_guard_enabled": "Enable Emergency Dew-Point Valve Shutoff",
               "dew_point_margin_c": "Cooling Dew-Point Safety Margin (°C)"
+            }
+          },
+          "fallback_safety": {
+            "name": "Fallback & Sensor Safety",
+            "description": "Automatic hysteresis fallback when a room temperature sensor becomes unavailable or the MPC solver encounters an error.",
+            "data": {
+              "sensor_unavailable_timeout_minutes": "Sensor Unavailable Timeout (minutes)",
+              "fallback_hysteresis_c": "Fallback Hysteresis Half-Band (°C)"
+            },
+            "data_description": {
+              "sensor_unavailable_timeout_minutes": "How long an active room's temperature sensor may remain unavailable before entering hysteresis fallback and raising the Fallback Mode problem alert.",
+              "fallback_hysteresis_c": "Deadband half-width around the room target during hysteresis fallback (opens at target − band, closes at target + band in heating; reversed in cooling)."
+            }
+          },
+          "valve_exercise": {
+            "name": "Anti-Seize Valve Exercise",
+            "description": "Periodically pulses idle zone valves to prevent thermal actuators and manifold pins from seizing during summer or long idle periods. Automatically skipped during active cooling or defrost.",
+            "data": {
+              "valve_exercise_enabled": "Enable Valve Exercise (Anti-Seize)",
+              "valve_exercise_interval_days": "Idle Interval Before Exercise (days)",
+              "valve_exercise_duration_minutes": "Exercise Pulse Duration (minutes)"
+            },
+            "data_description": {
+              "valve_exercise_enabled": "Briefly open zone valves that have remained continuously closed for longer than the configured interval.",
+              "valve_exercise_interval_days": "Number of days a valve may stay closed before a brief exercise pulse is triggered (default: 7 days).",
+              "valve_exercise_duration_minutes": "Duration of each anti-seize open pulse in minutes (default: 5 minutes)."
             }
           },
           "expert_weights": {
@@ -971,13 +1087,13 @@
           "fit_solar": "Fit Solar Gain",
           "fit_couplings": "Fit Inter-Room Couplings",
           "fit_pass_through": "Fit Pass-Through Pipe Links",
-          "exclude_high_watt_gains": "Exclude High-Wattage Step Gains (e.g. Fireplace) + 6h Cooldown"
+          "exclude_high_watt_gains": "Exclude High-Wattage Step Gains (e.g. Fireplace) + 18h Cooldown"
         },
         "data_description": {
           "fit_hydraulic_weights": "Uncheck if you entered measured manifold rotameter flow rates (L/min) and want to keep them fixed.",
-          "fit_thermal_mass": "Fine-tune C_slab, C_air, and G_sa within ±25% of floor-area priors (off by default to keep hydraulic weights and U_out well-identified).",
+          "fit_thermal_mass": "Recommended (on by default): fine-tunes C_slab, C_air, and G_sa within ±25% of floor-area priors.",
           "fit_solar": "Fits solar_mult for zones with Windows, or a fallback GHI solar aperture for zones without Windows.",
-          "exclude_high_watt_gains": "Discards history while fixed-wattage step gains >= 1500 W (such as a fireplace or wood stove) are active plus a 6-hour cooldown so residual wall/chimney heat does not skew UFH or coupling estimates."
+          "exclude_high_watt_gains": "Discards history while fixed-wattage step gains >= 1500 W (such as a fireplace or wood stove) are active plus an 18-hour per-zone cooldown so residual wall/chimney heat does not skew UFH or coupling estimates."
         }
       },
       "calibrate_review": {

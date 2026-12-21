@@ -5,6 +5,8 @@ import copy
 from functools import partial
 from typing import Any, Awaitable, Callable
 
+import voluptuous as vol
+
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, OptionsFlow
 from homeassistant.core import callback
 from homeassistant.helpers import device_registry as dr
@@ -58,9 +60,11 @@ from .const import (
     CONF_GRID_EXPORT_ENTITY,
     CONF_HEAT_SOURCE_TYPE,
     CONF_HP_OFFSET_ENTITY,
+    CONF_HP_TARGET_WRITE_ENTITY,
     CONF_HUB,
     CONF_HUB_NAME,
     CONF_LEGACY_LUXTRONIK_CORRECTION_ENTITY,
+    CONF_PRICE_ENTITY,
     CONF_PV_FORECAST_ENTITIES,
     CONF_PV_POWER_ENTITY,
     CONF_SCHEDULE_ENTITY,
@@ -191,7 +195,17 @@ class HydronicMPCConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             existing_ids = {z["id"] for z in self._zones}
             zid = unique_id(user_input["name"], existing_ids)
-            self._zones.append(zone_payload_from_input(zid, user_input))
+            vol_invalid = getattr(vol, "Invalid", ValueError)
+            try:
+                zone_cfg = zone_payload_from_input(zid, user_input)
+            except (vol_invalid, ValueError):
+                flat = flatten_sections(user_input, ("thermal_hydraulic", "schedule_cooling_pv"))
+                return self.async_show_form(
+                    step_id="add_zone",
+                    data_schema=zone_form_schema(flat, show_add_another=True),
+                    errors={"base": "invalid_history_start"},
+                )
+            self._zones.append(zone_cfg)
             if user_input.get("add_another"):
                 return await self.async_step_add_zone()
 
@@ -481,7 +495,17 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         draft = self._get_draft()
         if user_input is not None:
             zid = unique_id(user_input["name"], {z["id"] for z in draft[CONF_ZONES]})
-            draft[CONF_ZONES].append(zone_payload_from_input(zid, user_input))
+            vol_invalid = getattr(vol, "Invalid", ValueError)
+            try:
+                zone_cfg = zone_payload_from_input(zid, user_input)
+            except (vol_invalid, ValueError):
+                flat = flatten_sections(user_input, ("thermal_hydraulic", "schedule_cooling_pv"))
+                return self.async_show_form(
+                    step_id="zone_add",
+                    data_schema=zone_form_schema(flat),
+                    errors={"base": "invalid_history_start"},
+                )
+            draft[CONF_ZONES].append(zone_cfg)
             return await self.async_step_manage_zones()
         return self.async_show_form(step_id="zone_add", data_schema=zone_form_schema())
 
@@ -501,7 +525,18 @@ class HydronicMPCOptionsFlow(OptionsFlow):
             return await self.async_step_manage_zones()
         cur = draft[CONF_ZONES][idx]
         if user_input is not None:
-            draft[CONF_ZONES][idx] = zone_payload_from_input(cur["id"], user_input, existing=cur)
+            vol_invalid = getattr(vol, "Invalid", ValueError)
+            try:
+                draft[CONF_ZONES][idx] = zone_payload_from_input(
+                    cur["id"], user_input, existing=cur
+                )
+            except (vol_invalid, ValueError):
+                flat = flatten_sections(user_input, ("thermal_hydraulic", "schedule_cooling_pv"))
+                return self.async_show_form(
+                    step_id="zone_edit_form",
+                    data_schema=zone_form_schema({**cur, **flat}),
+                    errors={"base": "invalid_history_start"},
+                )
             return await self.async_step_manage_zones()
         return self.async_show_form(step_id="zone_edit_form", data_schema=zone_form_schema(cur))
 
@@ -939,12 +974,13 @@ class HydronicMPCOptionsFlow(OptionsFlow):
         cur_hub = self._merged_hub(draft)
 
         if user_input is not None:
-            flat = flatten_sections(user_input, ("pv_settings",))
+            flat = flatten_sections(user_input, ("pv_settings", "dynamic_pricing"))
             cur_hub_next = dict(cur_hub)
             cur_hub_next[CONF_SCHEDULE_ENTITY] = flat.get(CONF_SCHEDULE_ENTITY) or None
             cur_hub_next[CONF_PV_POWER_ENTITY] = flat.get(CONF_PV_POWER_ENTITY) or None
             cur_hub_next[CONF_GRID_EXPORT_ENTITY] = flat.get(CONF_GRID_EXPORT_ENTITY) or None
             cur_hub_next[CONF_PV_FORECAST_ENTITIES] = list(flat.get(CONF_PV_FORECAST_ENTITIES) or [])
+            cur_hub_next[CONF_PRICE_ENTITY] = flat.get(CONF_PRICE_ENTITY) or None
 
             for k in SCHEDULE_PV_TUNING_KEYS:
                 if k in flat:
@@ -969,7 +1005,10 @@ class HydronicMPCOptionsFlow(OptionsFlow):
             raw_tuning[CONF_HEAT_SOURCE_TYPE] = merged_hub[CONF_HEAT_SOURCE_TYPE]
         t = TuningConfig.from_dict(raw_tuning).to_dict()
         cur_source = t[CONF_HEAT_SOURCE_TYPE]
-        has_curve_ctrl = bool(merged_hub.get(CONF_HP_OFFSET_ENTITY))
+        has_curve_ctrl = bool(
+            merged_hub.get(CONF_HP_OFFSET_ENTITY)
+            or merged_hub.get(CONF_HP_TARGET_WRITE_ENTITY)
+        )
         has_cooling = bool(merged_hub.get(CONF_COOLING_ACTIVE_ENTITY)) or any(
             z.get("humidity_entity") for z in draft[CONF_ZONES]
         )
@@ -1050,7 +1089,7 @@ class HydronicMPCOptionsFlow(OptionsFlow):
             sys_cfg = build_system_config_from_dict(self.hass, draft, merged_hub)
             cal_opts = CalibrationOptions(
                 fit_hydraulic_weights=bool(user_input.get("fit_hydraulic_weights", True)),
-                fit_thermal_mass=bool(user_input.get("fit_thermal_mass", False)),
+                fit_thermal_mass=bool(user_input.get("fit_thermal_mass", True)),
                 fit_couplings=bool(user_input.get("fit_couplings", True)),
                 fit_pass_through=bool(user_input.get("fit_pass_through", True)),
                 fit_solar=bool(user_input.get("fit_solar", True)),

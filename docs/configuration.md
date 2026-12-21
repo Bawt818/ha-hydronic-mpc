@@ -22,6 +22,8 @@ Core telemetry for the heat source, outdoor weather, and optional curve control.
 | **Active Heating Entity** | `compressor_entity` | `binary_sensor.*` (required for HPs) or `binary_sensor.*`/`switch.*` (optional for `boiler` and `district_shared` if Supply + Return sensors are configured). |
 | **Status Sensor** | `hp_status_entity` | `sensor.*` reporting mode (`heating`, `hot_water`, `cooling`, `no_request`, etc.). Required for HPs, optional for `boiler`, omitted for `district_shared`. |
 | **Outdoor Temperature Sensor** | `outdoor_temp_entity` | `sensor.*` for live outdoor temperature (°C). |
+| **House Core / Ambient Temp Sensor** *(Optional)* | `ambient_temp_entity` | Optional `sensor.*` (e.g. MVHR extract air or central hallway) used as the reference temperature $T_{\text{amb}}$ for zones with `ambient_coupling_wk > 0`. |
+| **House Core / Ambient Fallback Temp (°C)** | `ambient_temp_c` | `21.0` °C default used when `ambient_temp_entity` is unset or temporarily unavailable. |
 | **Weather Forecast Entity** | `weather_entity` | `weather.*` providing hourly forecasts for the 8-hour MPC horizon. |
 | **Supply Temperature Sensor** | `flow_in_entity` | `sensor.*` for UFH supply water temperature (°C). Required (with `flow_out_entity`) for `boiler`/`district_shared` if no active entity is set; also used for dew-point guard. |
 | **Return Temperature Sensor** | `flow_out_entity` | `sensor.*` for UFH return water temperature (°C). |
@@ -46,11 +48,12 @@ Core telemetry for the heat source, outdoor weather, and optional curve control.
 | **Cloud Coverage Sensor (%)** | `cloud_coverage_entity` | Overrides the weather entity's current cloud percentage (`0–100%`) for step-0 solar estimation. |
 | **Solar Irradiance Sensor (W/m²)** | `solar_irradiance_entity` | Direct pyranometer / weather-station GHI measurement (`W/m²`) for step-0 solar gain. |
 
-### Heat Pump Curve / Target Offset Control (Optional)
+### Heat Pump Curve / Target Temperature Control (Optional)
 
 | Field | Key | Description |
 | :--- | :--- | :--- |
 | **Heat Pump Curve / Target Offset Entity** | `hp_offset_entity` | Writable `number.*` entity for parallel heating-curve shift in Kelvin (e.g., Luxtronik return-temp offset or generic HP offset). Only written when **Shadow Mode** is OFF **and** **Allow Bounded Heat Pump Curve Control** is ON. |
+| **Heat Pump Direct Target Water Temperature Entity** | `hp_target_write_entity` | Optional writable `number.*` entity for absolute target flow/return temperature in °C. Takes precedence over `hp_offset_entity` when configured and available; clamped to `[hp_min_water_temp_c, hp_max_water_temp_c]` and the entity's own `min`/`max` attributes. |
 
 ---
 
@@ -80,6 +83,10 @@ Add, edit, or remove controlled UFH zones, or open **Manage Uncontrolled Zones**
 | **Pass-Through Pipes** *(Manage Zones → Manage Pass-Through Pipes)* | `pass_through_links` | `[]` | Configure transit pipe heat gain in a zone triggered by flow to a specific source (**Always-Open Zones**, another controlled zone, or an uncontrolled zone)—works even with `0` AOZ. |
 | **Floor Covered by Rugs / Furniture (%)** | `covered_floor_pct` | `0` | `0–90%`. Reduces slab-to-air conductance and shifts operative temperature slightly more toward air temperature. |
 | **Room Envelope Exposure** | `envelope_exposure` (`envelope_loss_factor`) | `normal` (`1.0`) | Preset for initial heat-loss prior: `interior` (`0.75`), `normal` (`1.0`), `exposed` (`1.3` — attic, skylight, 3+ exterior walls), or `poorly_insulated` (`1.6` — conservatory). |
+| **Slab Construction** | `slab_type` | `standard_screed` (`0.42 MJ/K/m²`) | Sets initial slab thermal mass (`c_slab_mj_k`): `standard_screed` (5–7 cm), `heavy_screed` (`0.60`), `thin_screed` (`0.25`), or `dry_timber` (`0.12`). Changing this only updates `c_slab_mj_k` and preserves calibrated `u_out_wk` / `g_sa_wk`. |
+| **Room Wall / Ceiling Mass** | `envelope_mass` | `standard` (`0.14 MJ/K/m²`) | Sets initial fast thermal mass (`c_air_mj_k`): `standard`, `heavy_masonry` (`0.22`), or `lightweight_attic` (`0.08` — drywall/attic). Changing this only updates `c_air_mj_k`. |
+| **Unmodeled House-Core Coupling (W/K)** | `ambient_coupling_wk` | `0.0` | Optional conductance $G_{\text{amb}}$ (W/K) to unmodeled heated spaces (hallways, always-on bathrooms, core rooms without sensors) at $T_{\text{amb}}$. Leave `0.0` for normal heated rooms; set a non-zero prior (e.g. `15–40` W/K) for unheated or interior-dominated rooms so calibration does not misattribute house-core heat to outdoor loss or hydraulic weight. |
+| **Calibration History Cutoff** | `history_start` | `null` | Optional ISO-8601 date/datetime (e.g., `2026-12-14` or `2026-12-14T18:00:00`). Offline calibration masks temperature samples before this timestamp for this zone only (useful when relocating a sensor from another room). |
 
 ### Schedule, Cooling & PV (Optional)
 
@@ -168,7 +175,7 @@ Defines thermal conductance edges $G_{ij}$ (W/K) between adjacent rooms that exc
 
 ---
 
-## 6. Schedule & PV Self-Consumption *(Optional)*
+## 6. Schedule, PV & Dynamic Pricing *(Optional)*
 
 | Field | Key | Default | Description |
 | :--- | :--- | :---: | :--- |
@@ -182,6 +189,10 @@ Defines thermal conductance edges $G_{ij}$ (W/K) between adjacent rooms that exc
 | **Heat Pump Electrical Draw (W)** | `pv_hp_elec_power_w` | `2000.0` | Typical electrical draw of the heat pump during heating (W). |
 | **Expected House Baseload (W)** | `pv_baseload_w` | `400.0` | Typical non-HP household baseload (W). |
 | **Daytime PV Pre-Charge Bonus Weight** | `pv_self_consumption_bonus` | `0.22` | MPC incentive weight to open eligible valves during PV surplus. |
+| **Electricity Price / Tariff Sensor** | `price_entity` | *(none)* | Optional forecast `sensor.*` (Nordpool, ENTSO-E, Tibber, EPEX Spot, Amber, Octopus, etc.) or peak/off-peak `binary_sensor.*`. |
+| **Electricity Price Cost Weight** | `price_weight` | `0.08` | Strength of price-aware energy weighting in the MPC objective (`0.0–0.5`; `0.0` disables). |
+| **Cheap-Window Pre-Charge Cap (°C)** | `price_precharge_max_c` | `0.4` | Maximum extra operative temperature headroom (`0.0–1.5 °C`) allowed to pre-heat slabs during cheap hours ahead of a peak. |
+| **Binary Tariff Polarity** | `price_binary_mode` | `off_peak_is_on` | Polarity when `price_entity` is a `binary_sensor`: `off_peak_is_on` (`on` = cheap) or `peak_is_on` (`on` = expensive). |
 
 See [Scheduling & PV Pre-Charging](scheduling-and-pv.md) for full behavioral details.
 
@@ -199,11 +210,13 @@ See [Scheduling & PV Pre-Charging](scheduling-and-pv.md) for full behavioral det
 | **Core Hydraulics** | Soft Minimum Active Flow Weight (Small-Zone Batching) | `min_active_flow_weight` | `2.5` |
 | **Core Hydraulics** | Minimum Valve Dwell Time (minutes) | `min_dwell_minutes` | `25` |
 | **HP Curve Control** | Target Water Temperature Reference | `hp_target_temp_ref` | `return` (`gshp_fixed`) / `flow` (others) |
-| **HP Curve Control** | Max Curve Writes per 24h (0 = unlimited) | `hp_max_writes_per_day` | `6` |
-| **HP Curve Control** | Curve Write Cooldown (hours, 0 = none) | `hp_write_cooldown_hours` | `3.0` |
+| **HP Curve Control** | Max Writes per 24h (0 = unlimited) | `hp_max_writes_per_day` | `6` (keep conservative on EEPROM HPs; RAM/Modbus inverters can use `24–48` or `0`) |
+| **HP Curve Control** | Write Cooldown (hours, 0 = none) | `hp_write_cooldown_hours` | `3.0` (RAM/Modbus inverters can use `0.5–1.0`) |
 | **HP Curve Control** | Overheat Suppress Offset (K) | `hp_suppress_offset_k` | `-2.0` |
 | **HP Curve Control** | Underheat / PV Boost Offset (K) | `hp_boost_offset_k` | `0.5` |
 | **HP Curve Control** | Required Water Temp Calibration Offset (K) | `hp_water_temp_margin_k` | `0.0` |
+| **HP Curve Control** | Direct Target Min Water Temperature (°C) | `hp_min_water_temp_c` | `22.0` |
+| **HP Curve Control** | Direct Target Max Water Temperature (°C) | `hp_max_water_temp_c` | `40.0` |
 | **Fixed-Speed Cycle Shaper** | Enable Rolling-Fatigue Cycle Shaper | `cycle_trim_enabled` | `false` |
 | **Fixed-Speed Cycle Shaper** | Compressor Fatigue Half-Life (minutes) | `cycle_fatigue_half_life_minutes` | `45` |
 | **Fixed-Speed Cycle Shaper** | Soft Mild-Day Split Trigger (minutes) | `cycle_soft_trim_minutes` | `60` |
@@ -217,6 +230,11 @@ See [Scheduling & PV Pre-Charging](scheduling-and-pv.md) for full behavioral det
 | **Post-DHW Alignment** | Alignment Bonus Weight | `post_dhw_bonus` | `0.06` |
 | **Cooling Safety** | Enable Emergency Dew-Point Valve Shutoff | `dew_point_guard_enabled` | `false` |
 | **Cooling Safety** | Cooling Dew-Point Safety Margin (°C) | `dew_point_margin_c` | `1.5` (passive GSHP) / `2.0` (active ASHP) |
+| **Fallback & Sensor Safety** | Sensor Unavailable Timeout (minutes) | `sensor_unavailable_timeout_minutes` | `60` |
+| **Fallback & Sensor Safety** | Fallback Hysteresis Half-Band (°C) | `fallback_hysteresis_c` | `0.3` |
+| **Anti-Seize Valve Exercise** | Enable Valve Exercise (Anti-Seize) | `valve_exercise_enabled` | `true` |
+| **Anti-Seize Valve Exercise** | Idle Interval Before Exercise (days) | `valve_exercise_interval_days` | `7` |
+| **Anti-Seize Valve Exercise** | Exercise Pulse Duration (minutes) | `valve_exercise_duration_minutes` | `5` |
 | **Expert Weights** | Cold/Cloudy Keep-Open Bonus | `cold_keep_open_bonus` | `0.22` |
 | **Expert Weights** | Minimum Active Flow Penalty | `min_flow_penalty` | `0.02` |
 | **Expert Weights** | Valve Switch Penalty | `switch_penalty` | `0.015` |
@@ -224,7 +242,7 @@ See [Scheduling & PV Pre-Charging](scheduling-and-pv.md) for full behavioral det
 | **Expert Weights** | Mid-Cycle Valve Open Penalty | `mid_cycle_open_penalty` | `0.5` |
 
 > [!NOTE]
-> Once a heating cycle is mature (`>= 5 min`), `mid_cycle_open_penalty` remains enforced even if smaller zones close mid-cycle, preventing large cold loops from dumping chilled water near the end of a compressor run (except for emergency deficits `> 0.50 °C` below floor, hard safe-flow padding, or a one-time 10-minute warm-loop grace if the same zone closed mid-cycle).
+> Once a heating cycle is mature (`>= 10 min`), `mid_cycle_open_penalty` remains enforced even if smaller zones close mid-cycle, preventing large cold loops from dumping chilled water near the end of a compressor run (except for emergency deficits `> 0.50 °C` below floor, hard safe-flow padding, or a one-time 10-minute warm-loop grace if the same zone closed mid-cycle).
 | **Expert Weights** | Cold Wall/Window Radiant Factor | `envelope_radiant_coeff` | `1.0` |
 
 See [Tuning, Advanced Features & Troubleshooting](tuning-and-advanced.md) for what each parameter does and when to adjust it.
@@ -235,16 +253,19 @@ See [Tuning, Advanced Features & Troubleshooting](tuning-and-advanced.md) for wh
 
 Open **Configure → Auto-Calibrate Model from History** to fit your installation's thermal and hydraulic parameters directly from Home Assistant Recorder history in pure Python (no external packages required):
 
-- **Settings:** Choose history window (`3–30` days, default `10`), and toggle which parameter groups to optimize (`fit_hydraulic_weights`, `fit_solar`, plus `fit_couplings`, `fit_pass_through`, `exclude_high_watt_gains`, and optional ±25% `fit_thermal_mass` which is off by default). Uncheck **Fit Hydraulic Loop Weights** if you entered exact rotameter flow readings.
-- **High-Wattage Step-Gain Exclusion:** When `exclude_high_watt_gains` is enabled (default), periods where fixed-wattage `state_step` gains ≥ 1500 W (such as a wood stove or fireplace) are active plus a 6-hour thermal cooldown tail are excluded from the loss without breaking multi-day slab continuity.
+- **Settings:** Choose history window (`3–30` days, default `10`), and toggle which parameter groups to optimize (`fit_hydraulic_weights`, `fit_thermal_mass`, `fit_solar`, plus `fit_couplings`, `fit_pass_through`, and `exclude_high_watt_gains`). `fit_thermal_mass` (±25% fine-tuning of `C_slab`, `C_air`, and `G_sa`) is recommended and enabled by default. Uncheck **Fit Hydraulic Loop Weights** if you entered exact rotameter flow readings.
+- **High-Wattage Step-Gain Exclusion:** When `exclude_high_watt_gains` is enabled (default), periods where fixed-wattage `state_step` gains ≥ 1500 W (such as a wood stove or fireplace) are active plus an 18-hour per-zone thermal cooldown tail are excluded from the loss without breaking multi-day slab continuity.
 - **Windowless Solar Fallback:** Zones with configured **Windows & Shutters** fit `solar_mult`; zones without configured windows fit an effective GHI solar aperture (`fallback_solar_area_m2`) that is automatically superseded as soon as you add real windows later.
 - **Validation & Guarded Apply:** Splits usable history 70% train / 30% held-out validation, reports Baseline vs. Calibrated 4h/6h/open-loop RMSE and a parameter diff, and defaults **Apply** to OFF if held-out 4h RMSE did not improve.
 - **1-Click Revert:** Applying saves a pre-calibration snapshot (`zones`, `uncontrolled_zones`, `couplings`, `u_out_scale`, `solar_mult`) so **Configure → Auto-Calibrate Model → Revert Last Calibration** restores everything cleanly.
 
 ### Developer Tools Actions
 
-- `hydronic_mpc.calibrate_model`: Supports `days`, fit toggles, `apply` (default `false` for safe dry-run comparisons), and `force` (default `false` to prevent applying non-improving fits). Returns full diagnostics, validation metrics, and parameter diffs as response data.
+- `hydronic_mpc.calibrate_model`: Supports `days`, `data_source` (`auto` merges stored Golden Episodes with Recorder history, `recorder` uses Recorder only, `golden` uses Golden Episodes only), optional `zones` (fit only selected zone(s) + touching couplings while keeping other zones frozen), `start_time` / `end_time` (ISO-8601 window overriding `days` and forcing `recorder`), fit toggles, `apply` (default `false` for safe dry-run comparisons), and `force` (default `false` to prevent applying non-improving fits). Returns full diagnostics, validation metrics, and parameter diffs as response data.
+- `hydronic_mpc.harvest_golden_episodes`: Scans HA Recorder history (`days`, default `10`) for clean 24h episodes with a 24h pre-episode quiet margin (ignoring brief high-watt spikes under 30 min) and banks them into the persistent Calibration Library (`clear: true` empties the library).
 - `hydronic_mpc.revert_calibration`: Restores the pre-calibration backup snapshot.
+- `hydronic_mpc.start_zone_probe` / `hydronic_mpc.stop_zone_probe`: Runs or stops a temporary Bounded Hysteresis excitation cycle on a single zone (`duration_hours`, `min_temp`, `max_temp`, `max_heat_hours`, `max_cool_hours`, `piggyback_only`) to generate clean transients for calibration.
+- `hydronic_mpc.start_guided_probe`: Rotates linearly independent valve subsets across multiple zones (`zone_ids`, `duration_hours`, `slot_hours`, `comfort_band_c`, `piggyback_only`, `overnight_only`) within comfort bounds to break hydraulic collinearity before whole-house calibration.
 
 ---
 

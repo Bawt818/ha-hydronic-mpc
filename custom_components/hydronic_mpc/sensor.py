@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -17,7 +18,11 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .coordinator import HydronicMPCCoordinator, CoordinatorData
-from .engine.gain_persistence import blended_survival, effective_tau_h
+from .engine.gain_persistence import (
+    blended_survival,
+    effective_release_tau_s,
+    effective_tau_h,
+)
 from .engine.models import ZoneConfig
 from .engine.observer import (
     SOLAR_MULT_MAX,
@@ -73,6 +78,50 @@ def _zone_est_value(
     return _extract
 
 
+def _zone_operative_temp_attrs(
+    _coordinator: HydronicMPCCoordinator, data: CoordinatorData, zone_id: str
+) -> dict[str, Any]:
+    est = data.estimates.get(zone_id)
+    if not est:
+        return {}
+    return {
+        "air_temperature": round(est.t_air, 2),
+        "envelope_radiant_offset_c": round(est.env_radiant_offset_c, 2),
+    }
+
+
+def _zone_mpc_forecast_value(
+    _coordinator: HydronicMPCCoordinator, data: CoordinatorData, zone_id: str
+) -> float | None:
+    peak = data.decision.predicted_6h_peak_c.get(zone_id)
+    if peak is not None:
+        return round(peak, 2)
+    est = data.estimates.get(zone_id)
+    return round(est.t_operative, 2) if est else None
+
+
+def _zone_mpc_forecast_attrs(
+    _coordinator: HydronicMPCCoordinator, data: CoordinatorData, zone_id: str
+) -> dict[str, Any]:
+    est = data.estimates.get(zone_id)
+    traj = data.decision.predicted_trajectory_c.get(zone_id) or []
+    step_min = max(1, int(data.decision.trajectory_step_minutes))
+    forecast = [
+        {
+            "datetime": (data.timestamp_utc + timedelta(minutes=idx * step_min)).isoformat(),
+            "temperature": round(val, 2),
+        }
+        for idx, val in enumerate(traj)
+    ]
+    coast_peak = data.decision.coast_6h_peak_c.get(
+        zone_id, est.t_operative if est else None
+    )
+    return {
+        "forecast": forecast,
+        "coast_6h_peak_c": round(coast_peak, 2) if coast_peak is not None else None,
+    }
+
+
 def _zone_decision_reason_attrs(
     coordinator: HydronicMPCCoordinator, data: CoordinatorData, zone_id: str
 ) -> dict[str, Any]:
@@ -80,7 +129,7 @@ def _zone_decision_reason_attrs(
     coast_peak = data.decision.coast_6h_peak_c.get(
         zone_id, est.t_operative if est else None
     )
-    return {
+    attrs: dict[str, Any] = {
         "recommended_valve": data.decision.recommended_valves.get(zone_id, False),
         "effective_lower_c": data.decision.effective_lower_target_c.get(zone_id),
         "effective_upper_c": data.decision.effective_upper_target_c.get(zone_id),
@@ -89,6 +138,30 @@ def _zone_decision_reason_attrs(
         "schedule_source": coordinator.zone_schedule_sources.get(zone_id),
         "next_schedule_change": coordinator.zone_next_schedule_change.get(zone_id),
     }
+    probe = getattr(coordinator, "zone_probes", {}).get(zone_id)
+    if probe is not None:
+        attrs["zone_probe"] = {
+            "phase": probe.phase,
+            "started_at": datetime.fromtimestamp(probe.started_ts, tz=timezone.utc).isoformat(),
+            "expires_at": datetime.fromtimestamp(probe.expires_ts, tz=timezone.utc).isoformat(),
+            "cycles_completed": probe.cycles_completed,
+            "piggyback_only": probe.piggyback_only,
+            "min_temp": probe.min_temp,
+            "max_temp": probe.max_temp,
+        }
+    guided = getattr(coordinator, "guided_probe", None)
+    if guided is not None and zone_id in guided.zone_ids:
+        active_sub = guided.subsets[guided.subset_index % len(guided.subsets)]
+        attrs["guided_probe"] = {
+            "active_in_slot": zone_id in active_sub,
+            "subset_index": guided.subset_index,
+            "total_subsets": len(guided.subsets),
+            "slots_completed": guided.slots_completed,
+            "piggyback_only": guided.piggyback_only,
+            "overnight_only": guided.overnight_only,
+            "expires_at": datetime.fromtimestamp(guided.expires_ts, tz=timezone.utc).isoformat(),
+        }
+    return attrs
 
 
 def _zone_u_out_scale_attrs(
@@ -145,6 +218,13 @@ def _zone_internal_gain_attrs(
         has_history = bool(
             prof is not None and prof.n_eff > 0.0 and prof.survival_probs
         )
+        rel_tau_min = round(effective_release_tau_s(gain, prof) / 60.0, 1)
+        if gain.thermal_lag_min is not None:
+            rel_source = "manual"
+        elif prof is not None and prof.learned_tau_release_s is not None:
+            rel_source = "learned"
+        else:
+            rel_source = "default"
         sources[gain.id] = {
             "name": gain.name,
             "live_w": round(live_total * share, 1),
@@ -154,6 +234,8 @@ def _zone_internal_gain_attrs(
             "survival_2h": round(blended_survival(prof, 2.0, p_fallback), 3),
             "survival_4h": round(blended_survival(prof, 4.0, p_fallback), 3),
             "effective_tau_h": round(effective_tau_h(prof, p_fallback), 2),
+            "release_tau_min": rel_tau_min,
+            "release_tau_source": rel_source,
             "n_eff": round(prof.n_eff, 1) if prof is not None else 0.0,
             "predict_habitual": bool(gain.predict_habitual),
             "mode": "history+prior" if has_history else "prior_only",
@@ -242,10 +324,21 @@ def _hub_required_water_temp_attrs(
         "hp_target_temp_c": (
             round(tel.hp_target_temp, 1) if tel.hp_target_temp is not None else None
         ),
-        "hp_offset_k": tel.hp_offset_k,
+        "hp_offset_k": (
+            round(tel.hp_offset_k, 2) if tel.hp_offset_k is not None else None
+        ),
         "hp_base_offset_k": dec.hp_base_offset_k,
         "hp_pulse_offset_k": dec.hp_pulse_offset_k,
-        "recommended_hp_offset_k": dec.recommended_hp_offset_k,
+        "recommended_hp_offset_k": (
+            round(dec.recommended_hp_offset_k, 2)
+            if dec.recommended_hp_offset_k is not None
+            else None
+        ),
+        "recommended_target_temp_c": dec.recommended_target_temp_c,
+        "modulation_regime": dec.modulation_regime,
+        "mod_regime_frac": round(dec.mod_regime_frac, 3),
+        "effective_min_hp_power_w": round(dec.effective_min_hp_power_w, 1),
+        "thermal_cost_factor_now": dec.thermal_cost_factor_now,
         "cycle_fatigue_min": tel.cycle_fatigue_min,
         "cycle_trim_active": dec.cycle_trim_active,
         "cycle_trim_offset_k": dec.cycle_trim_offset_k,
@@ -313,6 +406,25 @@ def _hub_schedule_pv_attrs(
     }
 
 
+def _hub_dynamic_pricing_attrs(
+    coordinator: HydronicMPCCoordinator, data: CoordinatorData
+) -> dict[str, Any]:
+    tuning = coordinator.system_config.tuning
+    d = data.decision
+    return {
+        "price_source": d.price_source,
+        "price_current": round(d.price_current, 4) if d.price_current is not None else None,
+        "price_horizon_mean": (
+            round(d.price_horizon_mean, 4) if d.price_horizon_mean is not None else None
+        ),
+        "price_factor_now": d.price_factor_now,
+        "price_forecast_slots": d.price_forecast_slots,
+        "price_weight": tuning.price_weight,
+        "price_precharge_max_c": tuning.price_precharge_max_c,
+        "price_binary_mode": tuning.price_binary_mode,
+    }
+
+
 def _hub_effective_duty_attrs(
     _coordinator: HydronicMPCCoordinator, data: CoordinatorData
 ) -> dict[str, Any]:
@@ -325,6 +437,32 @@ def _hub_effective_duty_attrs(
         "dt_ref_k": summary.get("dt_ref_k"),
         "source_type": summary.get("source_type"),
         "bins": summary.get("bins"),
+    }
+
+
+def _hub_golden_episodes_attrs(
+    coordinator: HydronicMPCCoordinator, _data: CoordinatorData
+) -> dict[str, Any]:
+    ep_sum = coordinator.episode_library_summary()
+    drift = coordinator.drift_summary()
+    last_ts = ep_sum.get("last_harvest_ts")
+    last_iso = (
+        datetime.fromtimestamp(float(last_ts), tz=timezone.utc).isoformat()
+        if last_ts is not None
+        else None
+    )
+    return {
+        "compatible_episodes": ep_sum.get("compatible_episodes", 0),
+        "total_episodes": ep_sum.get("total_episodes", 0),
+        "total_hours": ep_sum.get("total_hours", 0.0),
+        "buckets": ep_sum.get("buckets", {}),
+        "ready_for_calibration": ep_sum.get("ready_for_calibration", False),
+        "last_harvest_utc": last_iso,
+        "topology_hash": ep_sum.get("topology_hash"),
+        "drift_status": drift.get("status"),
+        "drift_days": drift.get("drift_days", 0),
+        "drift_reasons": drift.get("reasons", []),
+        "recalibration_recommended": drift.get("recalibration_recommended", False),
     }
 
 
@@ -344,6 +482,17 @@ ZONE_SENSOR_SPECS: dict[str, _ZoneSensorSpec] = {
             value_fn=_zone_est_value("t_operative", 2),
             device_class=SensorDeviceClass.TEMPERATURE,
             unit=UnitOfTemperature.CELSIUS,
+            attrs_fn=_zone_operative_temp_attrs,
+        ),
+        _ZoneSensorSpec(
+            key="mpc_forecast",
+            name="MPC Forecast",
+            value_fn=_zone_mpc_forecast_value,
+            device_class=SensorDeviceClass.TEMPERATURE,
+            unit=UnitOfTemperature.CELSIUS,
+            entity_category=EntityCategory.DIAGNOSTIC,
+            suggested_display_precision=2,
+            attrs_fn=_zone_mpc_forecast_attrs,
         ),
         _ZoneSensorSpec(
             key="solar_gain_w",
@@ -460,6 +609,14 @@ HUB_SENSOR_SPECS: dict[str, _HubSensorSpec] = {
             attrs_fn=_hub_schedule_pv_attrs,
         ),
         _HubSensorSpec(
+            key="dynamic_pricing_status",
+            name="Dynamic Pricing Status",
+            value_fn=lambda _c, d: d.decision.price_tier,
+            state_class=None,
+            entity_category=EntityCategory.DIAGNOSTIC,
+            attrs_fn=_hub_dynamic_pricing_attrs,
+        ),
+        _HubSensorSpec(
             key="effective_heating_duty",
             name="Effective Heating Duty",
             value_fn=lambda _c, d: d.duty_cycle_summary.get("effective_duty_pct"),
@@ -467,6 +624,14 @@ HUB_SENSOR_SPECS: dict[str, _HubSensorSpec] = {
             suggested_display_precision=1,
             entity_category=EntityCategory.DIAGNOSTIC,
             attrs_fn=_hub_effective_duty_attrs,
+        ),
+        _HubSensorSpec(
+            key="golden_episodes",
+            name="Calibration Library",
+            value_fn=lambda c, _d: c.episode_library_summary().get("compatible_episodes", 0),
+            unit="episodes",
+            entity_category=EntityCategory.DIAGNOSTIC,
+            attrs_fn=_hub_golden_episodes_attrs,
         ),
     )
 }
@@ -494,6 +659,7 @@ class ZoneDiagnosticSensor(CoordinatorEntity[HydronicMPCCoordinator], SensorEnti
     """Per-zone observer & MPC diagnostic sensor."""
 
     _attr_has_entity_name = True
+    _unrecorded_attributes = frozenset({"forecast"})
 
     def __init__(
         self,
@@ -539,6 +705,7 @@ class HubDiagnosticSensor(CoordinatorEntity[HydronicMPCCoordinator], SensorEntit
     """System-wide hydraulic and observer diagnostic sensor."""
 
     _attr_has_entity_name = True
+    _unrecorded_attributes = frozenset({"forecast"})
 
     def __init__(
         self,

@@ -23,6 +23,7 @@ class ThermalStepParams:
     dt_over_c_air: tuple[float, ...]
     g_sa: tuple[float, ...]
     u_out: tuple[float, ...]
+    ambient_coupling: tuple[float, ...]
     base_gain: tuple[float, ...]
     edge_pairs: tuple[tuple[int, int, float], ...]
 
@@ -55,6 +56,7 @@ def prepare_thermal_step_params(
             dt_over_c_air=(),
             g_sa=(),
             u_out=(),
+            ambient_coupling=(),
             base_gain=(),
             edge_pairs=(),
         )
@@ -84,6 +86,7 @@ def prepare_thermal_step_params(
             z.u_out_wk * (u_out_scales[i] if u_out_scales else 1.0)
             for i, z in enumerate(config.zones)
         ),
+        ambient_coupling=tuple(max(0.0, z.ambient_coupling_wk) for z in config.zones),
         base_gain=tuple(z.base_gain_w for z in config.zones),
         edge_pairs=tuple(edge_pairs),
     )
@@ -264,6 +267,7 @@ def step_thermal_model_prepared(
     q_int: list[float],
     t_out: float,
     q_int_rad: list[float] | None = None,
+    t_amb: float = 21.0,
 ) -> tuple[list[float], list[float], list[float]]:
     """Advance coupled 2-node thermal network using precomputed ThermalStepParams."""
     n = params.n
@@ -281,6 +285,7 @@ def step_thermal_model_prepared(
     dt_c_air = params.dt_over_c_air
     g_sa = params.g_sa
     u_out = params.u_out
+    g_amb = params.ambient_coupling
     base_gain = params.base_gain
     edge_pairs = params.edge_pairs
     decay = params.decay
@@ -316,7 +321,12 @@ def step_thermal_model_prepared(
                 q_sa_i = g_sa[i] * (ts_cur - ta_cur)
                 ts_i = ts_cur + dt_c_slab[i] * (q_slab_in[i] - q_sa_i)
                 ta_i = ta_cur + dt_c_air[i] * (
-                    q_sa_i - u_out[i] * (ta_cur - t_out) + q_cpl[i] + q_air_const[i] + db[i]
+                    q_sa_i
+                    - u_out[i] * (ta_cur - t_out)
+                    - g_amb[i] * (ta_cur - t_amb)
+                    + q_cpl[i]
+                    + q_air_const[i]
+                    + db[i]
                 )
                 db_i = db[i] * (decay_neg if db[i] < 0.0 else decay)
 
@@ -348,7 +358,11 @@ def step_thermal_model_prepared(
                 q_sa_i = g_sa[i] * (ts_cur - ta_cur)
                 ts_i = ts_cur + dt_c_slab[i] * (q_slab_in[i] - q_sa_i)
                 ta_i = ta_cur + dt_c_air[i] * (
-                    q_sa_i - u_out[i] * (ta_cur - t_out) + q_air_const[i] + db[i]
+                    q_sa_i
+                    - u_out[i] * (ta_cur - t_out)
+                    - g_amb[i] * (ta_cur - t_amb)
+                    + q_air_const[i]
+                    + db[i]
                 )
                 db_i = db[i] * (decay_neg if db[i] < 0.0 else decay)
 
@@ -392,12 +406,23 @@ def step_thermal_model(
     *,
     params: ThermalStepParams | None = None,
     q_int_rad: list[float] | None = None,
+    t_amb: float | None = None,
 ) -> tuple[list[float], list[float], list[float]]:
     """Advance coupled 2-node thermal network by dt_s seconds using sub-stepped Euler."""
     if params is None:
         params = prepare_thermal_step_params(
             config, dt_s, u_out_scales=u_out_scales, tau_d_s=tau_d_s, tau_d_neg_s=tau_d_neg_s
         )
+    eff_t_amb = config.ambient_temp_c if t_amb is None else float(t_amb)
     return step_thermal_model_prepared(
-        params, t_air, t_slab, d_bias, q_ufh, q_sol, q_int, t_out, q_int_rad=q_int_rad
+        params,
+        t_air,
+        t_slab,
+        d_bias,
+        q_ufh,
+        q_sol,
+        q_int,
+        t_out,
+        q_int_rad=q_int_rad,
+        t_amb=eff_t_amb,
     )

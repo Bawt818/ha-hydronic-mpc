@@ -101,4 +101,29 @@ If you have rooftop solar (PV), concrete UFH slabs act as a massive thermal batt
 
 ---
 
+## Dynamic Electricity Pricing
+
+If you are on a spot / Time-of-Use electricity tariff, Hydronic Coupled MPC can shift underfloor heating toward cheaper hours and coast through expensive peaks—using the same thermal-mass pre-charge mechanism as PV surplus.
+
+### Supported Sensor Formats (`Configure → Schedule, PV & Dynamic Pricing → Dynamic Electricity Pricing`)
+
+Select a single optional entity under **`price_entity`**:
+- **Hourly / sub-hourly forecast `sensor.*`** (auto-detected, currency-agnostic):
+  - **Nordpool / HACS Nordpool**: `raw_today` + `raw_tomorrow` (`start`/`end`/`value` dicts) or `today` + `tomorrow` (24-hourly or 96-quarter-hourly float lists).
+  - **ENTSO-E, Tibber, EPEX Spot, Amber, Octopus, or generic template sensors**: `prices_today` + `prices_tomorrow`, or a list under `prices`, `forecast`, `data`, `rates`, or `entries`.
+  - **Negative / zero prices** are clamped to a `0.0` cost factor; missing tomorrow slots beyond midnight are padded with the known horizon mean to avoid artificial jumps.
+- **Peak / off-peak `binary_sensor.*`**:
+  - Uses **`price_binary_mode`** (`off_peak_is_on` or `peak_is_on`) to apply a cheap (`0.60`) or expensive (`1.50`) multiplier over the 1-hour commit window.
+
+### How It Works
+
+- **Cost Weighting (`price_weight`, default `0.08`):** Scales the energy term in the MPC objective by the normalized price factor (`eff_price_k = (1 - pv_cov) * price_factor + pv_cov * 0.80`), so PV surplus still takes priority when solar covers the heat pump. Setting `price_weight = 0.0` disables price optimization.
+- **Cheap-Window Pre-Charge (`price_precharge_max_c`, default `0.4 °C`):** When cheap hours precede an upcoming price spike, eligible non-eco zones gain up to `price_precharge_max_c` of extra upper headroom (`price_precharge`) and carry that ceiling forward so stored slab heat is not penalized as `overheat_guard` during the peak.
+- **Peak Coasting & Curve Nudging:** During expensive peaks, `cold_keep_open_bonus` is suppressed so rooms can coast down to their lower comfort bound (`peak_price_coast`). When heat-pump curve control is enabled, cheap pre-charge windows can trigger `price_cheap_boost` and expensive peaks with no comfort deficit can trigger `price_peak_suppress` (respecting fixed-speed mid-cycle guards, cooldowns, and daily write limits).
+
+> [!TIP]
+> Inspect `sensor.<hub>_dynamic_pricing_status` (`cheap` / `normal` / `expensive` / `flat` / `disabled`) and its attributes (`price_source`, `price_factor_now`, `price_horizon_mean`, `price_forecast_slots`) to verify your tariff sensor is parsed as expected.
+
+---
+
 [← Configuration Reference](configuration.md) | [Back to README](../README.md) | [Next: Entities & Dashboards →](entities-and-dashboards.md)

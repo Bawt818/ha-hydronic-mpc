@@ -37,6 +37,7 @@ from .mpc.reasons import (
 )
 from .mpc.rollout import evaluate_candidates, run_coast_rollout
 from .observer import CoupledThermalObserver
+from .probe import ZoneProbeAction
 from .schedule import ZoneScheduleStep
 
 
@@ -145,6 +146,8 @@ class HydronicMPCOptimizer:
         gain_profiles: dict[str, GainPersistenceProfile] | None = None,
         duty_learner: DutyCycleLearner | None = None,
         q_int_rad_now: dict[str, float] | None = None,
+        probe_actions: dict[str, ZoneProbeAction] | None = None,
+        hp_curve_control_enabled: bool = False,
     ) -> ControlDecision:
         t_start = time.perf_counter()
         n = len(config.zones)
@@ -153,6 +156,10 @@ class HydronicMPCOptimizer:
             telemetry,
             supports_cooling=config.tuning.heat_source_profile.supports_cooling,
         )
+        if resolved == "off" and probe_actions and any(
+            a.force_valve and not a.piggyback_only for a in probe_actions.values()
+        ):
+            resolved = "heating"
         q_int_map = q_int_now or {}
 
         if n == 0 or resolved == "off":
@@ -243,6 +250,8 @@ class HydronicMPCOptimizer:
             tick_dt_s=tick_dt_s,
             duty_learner=duty_learner,
             q_int_rad_h=q_int_rad_h,
+            probe_actions=probe_actions,
+            hp_curve_control_enabled=hp_curve_control_enabled,
         )
 
     def _decide_cooling(
@@ -303,6 +312,8 @@ class HydronicMPCOptimizer:
         gain_profiles: dict[str, GainPersistenceProfile] | None = None,
         duty_learner: DutyCycleLearner | None = None,
         q_int_rad_h: list[list[float]] | None = None,
+        probe_actions: dict[str, ZoneProbeAction] | None = None,
+        hp_curve_control_enabled: bool = False,
     ) -> ControlDecision:
         ctx = build_heating_context(
             config,
@@ -323,31 +334,67 @@ class HydronicMPCOptimizer:
             mid_cycle_closed_ts=mid_cycle_closed_ts,
             duty_learner=duty_learner,
             q_int_rad_h=q_int_rad_h,
+            probe_zone_ids=set(probe_actions.keys()) if probe_actions else None,
+            hp_curve_control_enabled=hp_curve_control_enabled,
         )
         bounds = build_comfort_bounds(ctx)
 
         if ctx.is_defrost_now:
+            tuning = config.tuning
             pad_prios_0 = [bounds.high_h[0][i] - ctx.cur_ops[i] for i in range(len(config.zones))]
-            defrost_vec = [bool(ctx.cur_vec[i] and ctx.eligible[i]) for i in range(len(config.zones))]
-            if ctx.eff_ctrl_safe_w > 1e-6:
+            defrost_vec = [
+                bool(
+                    ctx.cur_vec[i]
+                    and (
+                        ctx.eligible[i]
+                        or (
+                            probe_actions is not None
+                            and z.id in probe_actions
+                            and probe_actions[z.id].force_valve
+                        )
+                    )
+                )
+                for i, z in enumerate(config.zones)
+            ]
+            defrost_min_w = max(
+                ctx.eff_ctrl_safe_w,
+                (
+                    max(0.0, tuning.min_active_flow_weight - ctx.ao_w - ctx.open_unctrl_w)
+                    if tuning.heat_source_profile.is_air_source
+                    else 0.0
+                ),
+            )
+            if defrost_min_w > 1e-6:
                 defrost_vec = _pad_to_safe_flow(
-                    defrost_vec, config, ctx.eligible, ctx.eff_ctrl_safe_w, pad_prios_0
+                    defrost_vec, config, ctx.eligible, defrost_min_w, pad_prios_0
                 )
             final_valves = apply_unhealthy_fallback(ctx, defrost_vec)
             coast_peaks, _ = run_coast_rollout(ctx, bounds)
             coast_map = {z.id: coast_peaks[i] for i, z in enumerate(config.zones)}
-            zone_reasons = {
-                z.id: (
-                    "defrost_flow_hold"
-                    if final_valves[z.id]
-                    else ("hvac_off" if not ctx.eligible[i] else "at_target")
-                )
-                for i, z in enumerate(config.zones)
-            }
+            zone_reasons: dict[str, str] = {}
+            for i, z in enumerate(config.zones):
+                if final_valves[z.id]:
+                    zone_reasons[z.id] = "defrost_flow_hold"
+                elif probe_actions and z.id in probe_actions:
+                    act = probe_actions[z.id]
+                    zone_reasons[z.id] = (
+                        "probe_cool"
+                        if (act.phase == "cool" or not act.force_valve)
+                        else "probe_heat_waiting_hp"
+                    )
+                else:
+                    zone_reasons[z.id] = "hvac_off" if not ctx.eligible[i] else "at_target"
             open_w = sum(z.hydraulic_weight for z in config.zones if final_valves[z.id])
             total_w = ctx.ao_w + sum(z.hydraulic_weight for z in config.zones) + ctx.total_unctrl_w
             pv_surplus_now_w = pv_surplus_h[0] if pv_surplus_h else 0.0
             pv_peak_w = max(pv_surplus_h) if pv_surplus_h else 0.0
+            unhealthy_defrost_zones = [
+                z.id
+                for i, z in enumerate(config.zones)
+                if z.hvac_mode == "heat"
+                and i < len(ctx.sensor_unhealthy)
+                and ctx.sensor_unhealthy[i]
+            ]
             return ControlDecision(
                 season_mode="heating",
                 recommended_valves=final_valves,
@@ -368,9 +415,16 @@ class HydronicMPCOptimizer:
                 coast_6h_peak_c=coast_map,
                 zone_reasons=zone_reasons,
                 thermal_demand=any(final_valves.values()) or (ctx.open_unctrl_w > 1e-6),
-                min_safe_flow_active=bool(ctx.eff_ctrl_safe_w > 1e-6 and any(final_valves.values())),
+                min_safe_flow_active=bool(defrost_min_w > 1e-6 and any(final_valves.values())),
                 open_controlled_weight=round(open_w, 3),
                 open_uncontrolled_weight=round(ctx.open_unctrl_w, 3),
+                modulation_regime=ctx.modulation_regime,
+                mod_regime_frac=round(ctx.mod_regime_frac, 3),
+                effective_min_hp_power_w=round(ctx.eff_min_hp_power_w, 1),
+                thermal_cost_factor_now=round(ctx.thermal_cost_h[0], 3) if ctx.thermal_cost_h else 1.0,
+                fallback_active=bool(unhealthy_defrost_zones),
+                fallback_reason="sensor_unavailable" if unhealthy_defrost_zones else "ok",
+                fallback_zones=unhealthy_defrost_zones,
             )
 
         pad_prios_0 = [bounds.high_h[0][i] - ctx.cur_ops[i] for i in range(len(config.zones))]
@@ -394,12 +448,104 @@ class HydronicMPCOptimizer:
             z.id: coast_peaks[i] for i, z in enumerate(config.zones)
         }
         coast_oh = coast_overheats if coast_overheats is not None else rollout.best_overheats
-        zone_reasons = classify_zone_reasons(ctx, bounds, final_valves, coast_map, coast_oh)
+        zone_reasons = classify_zone_reasons(
+            ctx,
+            bounds,
+            final_valves,
+            coast_map,
+            coast_oh,
+            gain_dwell_bypass=rollout.gain_dwell_bypass,
+        )
+
+        unhealthy_heat_zones = [
+            z.id
+            for i, z in enumerate(config.zones)
+            if z.hvac_mode == "heat"
+            and i < len(ctx.sensor_unhealthy)
+            and ctx.sensor_unhealthy[i]
+        ]
+        if (
+            unhealthy_heat_zones
+            and ctx.eff_ctrl_safe_w > 1e-6
+            and (ctx.force_safe_always or any(final_valves.values()))
+        ):
+            cur_open_vec = [final_valves[z.id] for z in config.zones]
+            # Prefer healthy eligible zones first for safe-flow padding
+            padded = _pad_to_safe_flow(
+                cur_open_vec, config, ctx.eligible, ctx.eff_ctrl_safe_w, pad_prios_0
+            )
+            padded_w = sum(
+                z.hydraulic_weight for i, z in enumerate(config.zones) if padded[i]
+            )
+            if padded_w + 1e-6 < ctx.eff_ctrl_safe_w:
+                all_heat_elig = [
+                    z.hvac_mode == "heat" and (not probe_actions or z.id not in probe_actions)
+                    for z in config.zones
+                ]
+                padded = _pad_to_safe_flow(
+                    padded, config, all_heat_elig, ctx.eff_ctrl_safe_w, pad_prios_0
+                )
+            for i, z in enumerate(config.zones):
+                if padded[i] and not final_valves[z.id]:
+                    final_valves[z.id] = True
+                    zone_reasons[z.id] = "min_safe_flow_hold"
+
+        if probe_actions:
+            other_demand_w = (
+                sum(
+                    z.hydraulic_weight
+                    for z in config.zones
+                    if z.id not in probe_actions
+                    and z.hvac_mode == "heat"
+                    and final_valves.get(z.id, False)
+                    and zone_reasons.get(z.id) != "min_safe_flow_hold"
+                )
+                + ctx.open_unctrl_w
+            )
+            for zid, action in probe_actions.items():
+                if zid not in final_valves:
+                    continue
+                if action.phase == "cool" or not action.force_valve:
+                    final_valves[zid] = False
+                    zone_reasons[zid] = "probe_cool"
+                elif action.piggyback_only:
+                    if other_demand_w > 1e-6:
+                        final_valves[zid] = True
+                        zone_reasons[zid] = "probe_heat_piggyback"
+                    else:
+                        final_valves[zid] = False
+                        zone_reasons[zid] = "probe_heat_waiting_hp"
+                else:
+                    final_valves[zid] = True
+                    zone_reasons[zid] = "probe_heat"
+
+            if (
+                any(zone_reasons.get(z.id) == "probe_heat" for z in config.zones)
+                and ctx.eff_ctrl_safe_w > 1e-6
+            ):
+                pad_prios = [
+                    bounds.high_h[0][i] - ctx.cur_ops[i]
+                    for i in range(len(config.zones))
+                ]
+                padded = _pad_to_safe_flow(
+                    [final_valves[z.id] for z in config.zones],
+                    config,
+                    ctx.eligible,
+                    ctx.eff_ctrl_safe_w,
+                    pad_prios,
+                )
+                for i, z in enumerate(config.zones):
+                    if padded[i] and not final_valves[z.id]:
+                        final_valves[z.id] = True
+                        zone_reasons[z.id] = "min_safe_flow_hold"
 
         open_w = sum(z.hydraulic_weight for z in config.zones if final_valves[z.id])
         total_w = ctx.ao_w + sum(z.hydraulic_weight for z in config.zones) + ctx.total_unctrl_w
         demand_open_valves = {
-            z.id: bool(final_valves[z.id] and zone_reasons.get(z.id) != "min_safe_flow_hold")
+            z.id: bool(
+                final_valves[z.id]
+                and zone_reasons.get(z.id) not in ("min_safe_flow_hold", "probe_heat_piggyback")
+            )
             for z in config.zones
         }
         demand_open_w = sum(
@@ -464,6 +610,13 @@ class HydronicMPCOptimizer:
             cycle_trim_offset_k=cycle_trim_offset_k,
             comp_stopped_ts=comp_stopped_ts,
             open_uncontrolled_w=ctx.open_unctrl_w,
+            price_precharge_0=bool(bounds.price_precharge_h and bounds.price_precharge_h[0]),
+            price_factor_0=ctx.price_factor_h[0] if ctx.price_factor_h else 1.0,
+            price_tier=ctx.price_tier,
+            thermal_cost_factor_0=ctx.thermal_cost_h[0] if ctx.thermal_cost_h else 1.0,
+            mod_regime_frac=ctx.mod_regime_frac,
+            in_defrost_band=ctx.in_defrost_band,
+            has_price_variation=ctx.has_price_variation,
         )
 
         schedule_phase = classify_schedule_phase(ctx, bounds, final_valves)
@@ -472,6 +625,14 @@ class HydronicMPCOptimizer:
         pv_surplus_now_w = pv_surplus_h[0] if pv_surplus_h else 0.0
         pv_peak_w = max(pv_surplus_h) if pv_surplus_h else 0.0
 
+        predicted_trajectory_c = (
+            {
+                z.id: [round(step[i], 2) for step in rollout.best_trajectory]
+                for i, z in enumerate(config.zones)
+            }
+            if rollout.best_trajectory is not None
+            else {}
+        )
         reason = "cold_cloudy_battery" if ctx.is_cold_cloudy else "mpc_horizon"
         return ControlDecision(
             season_mode="heating",
@@ -480,6 +641,7 @@ class HydronicMPCOptimizer:
             predicted_6h_peak_c={z.id: rollout.best_peaks[i] for i, z in enumerate(config.zones)},
             active_flow_fraction=(ctx.ao_w + open_w + ctx.open_unctrl_w) / max(0.1, total_w),
             recommended_hp_offset_k=hp_ctrl.recommended_offset_k,
+            recommended_target_temp_c=hp_ctrl.recommended_target_temp_c,
             reason=reason,
             solve_time_ms=(time.perf_counter() - t_start) * 1000.0,
             schedule_phase=schedule_phase,
@@ -501,6 +663,21 @@ class HydronicMPCOptimizer:
             min_safe_flow_active=min_safe_flow_active,
             open_controlled_weight=round(open_w, 3),
             open_uncontrolled_weight=round(ctx.open_unctrl_w, 3),
+            price_tier=ctx.price_tier,
+            price_factor_now=round(ctx.price_factor_h[0], 3) if ctx.price_factor_h else 1.0,
+            price_current=ctx.price_current,
+            price_horizon_mean=ctx.price_horizon_mean,
+            price_source=ctx.price_source,
+            price_forecast_slots=ctx.price_forecast_slots,
+            modulation_regime=ctx.modulation_regime,
+            mod_regime_frac=round(ctx.mod_regime_frac, 3),
+            effective_min_hp_power_w=round(ctx.eff_min_hp_power_w, 1),
+            thermal_cost_factor_now=round(ctx.thermal_cost_h[0], 3) if ctx.thermal_cost_h else 1.0,
+            fallback_active=bool(unhealthy_heat_zones),
+            fallback_reason="sensor_unavailable" if unhealthy_heat_zones else "ok",
+            fallback_zones=unhealthy_heat_zones,
+            predicted_trajectory_c=predicted_trajectory_c,
+            trajectory_step_minutes=config.tuning.step_minutes,
         )
 
 

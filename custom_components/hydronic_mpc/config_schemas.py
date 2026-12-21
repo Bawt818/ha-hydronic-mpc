@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from typing import Any
 
 import voluptuous as vol
@@ -21,6 +22,8 @@ from homeassistant.helpers.selector import (
 )
 
 from .const import (
+    CONF_AMBIENT_TEMP_C,
+    CONF_AMBIENT_TEMP_ENTITY,
     CONF_BRINE_IN_ENTITY,
     CONF_CLOUD_COVERAGE_ENTITY,
     CONF_COMPRESSOR_ENTITY,
@@ -29,17 +32,20 @@ from .const import (
     CONF_FLOW_OUT_ENTITY,
     CONF_GRID_EXPORT_ENTITY,
     CONF_HEAT_SOURCE_TYPE,
+    CONF_HISTORY_START,
     CONF_HP_DEFROST_ENTITY,
     CONF_HP_ELEC_POWER_ENTITY,
     CONF_HP_FLOW_RATE_ENTITY,
     CONF_HP_HEAT_OUTPUT_ENTITY,
     CONF_HP_MODULATION_ENTITY,
     CONF_HP_OFFSET_ENTITY,
+    CONF_HP_TARGET_WRITE_ENTITY,
     CONF_HP_STATUS_ENTITY,
     CONF_HP_TARGET_TEMP_ENTITY,
     CONF_HUB_NAME,
     CONF_MIN_HP_POWER_W,
     CONF_OUTDOOR_TEMP_ENTITY,
+    CONF_PRICE_ENTITY,
     CONF_PV_FORECAST_ENTITIES,
     CONF_PV_POWER_ENTITY,
     CONF_SCHEDULE_ENTITY,
@@ -48,19 +54,24 @@ from .const import (
     CONF_WEATHER_ENTITY,
     CONF_ZONES,
     DEFAULT_ALWAYS_ON_WEIGHT,
+    DEFAULT_AMBIENT_COUPLING_WK,
+    DEFAULT_AMBIENT_TEMP_C,
     DEFAULT_HEAT_SOURCE_TYPE,
     DEFAULT_HUB_NAME,
     DEFAULT_MIN_SAFE_FLOW,
     DEFAULT_NOMINAL_HP_POWER_W,
     ENVELOPE_EXPOSURE_PRESETS,
+    ENVELOPE_MASS_TYPES,
     FLOOR_TYPES,
     HEAT_SOURCE_TYPES,
     HP_TARGET_REF_MODES,
+    PRICE_BINARY_MODES,
     HP_TARGET_REF_RETURN,
     LEGACY_PRESET_AREA_M2,
     MIN_SAFE_FLOW_MODES,
     PASS_THROUGH_SOURCE_AOZ,
     SHUTTER_TYPE_PRESETS,
+    SLAB_TYPES,
     compute_zone_thermal_params,
     envelope_preset_from_factor,
     shutter_preset_from_attenuation,
@@ -109,7 +120,10 @@ _HUB_SECTION_ENTITIES: tuple[tuple[str, tuple[tuple[str, str | list[str]], ...]]
     ),
     (
         "hp_curve_control",
-        ((CONF_HP_OFFSET_ENTITY, "number"),),
+        (
+            (CONF_HP_OFFSET_ENTITY, "number"),
+            (CONF_HP_TARGET_WRITE_ENTITY, "number"),
+        ),
     ),
 )
 
@@ -128,10 +142,17 @@ _PV_NUMERIC_SPECS: tuple[tuple[str, float, float, float], ...] = (
     ("pv_self_consumption_bonus", 0.0, 1.0, 0.02),
 )
 
+_PRICE_NUMERIC_SPECS: tuple[tuple[str, float, float, float], ...] = (
+    ("price_weight", 0.0, 0.5, 0.01),
+    ("price_precharge_max_c", 0.0, 1.5, 0.05),
+)
+
 SCHEDULE_PV_TUNING_KEYS: tuple[str, ...] = (
     "morning_end_hour",
     "solar_morning_forgiveness_c",
     *(k for k, *_ in _PV_NUMERIC_SPECS),
+    *(k for k, *_ in _PRICE_NUMERIC_SPECS),
+    "price_binary_mode",
 )
 
 _HP_CURVE_NUMERIC_SPECS: tuple[tuple[str, float, float, float], ...] = (
@@ -140,6 +161,8 @@ _HP_CURVE_NUMERIC_SPECS: tuple[tuple[str, float, float, float], ...] = (
     ("hp_suppress_offset_k", -5.0, 0.0, 0.5),
     ("hp_boost_offset_k", 0.0, 5.0, 0.5),
     ("hp_water_temp_margin_k", -3.0, 3.0, 0.1),
+    ("hp_min_water_temp_c", 18.0, 35.0, 0.5),
+    ("hp_max_water_temp_c", 25.0, 55.0, 0.5),
 )
 
 _CYCLE_TRIM_NUMERIC_SPECS: tuple[tuple[str, float, float, float], ...] = (
@@ -157,6 +180,16 @@ _POST_DHW_NUMERIC_SPECS: tuple[tuple[str, float, float, float], ...] = (
     ("post_dhw_bonus", 0.0, 0.25, 0.01),
 )
 
+_FALLBACK_SAFETY_NUMERIC_SPECS: tuple[tuple[str, float, float, float], ...] = (
+    ("sensor_unavailable_timeout_minutes", 5, 360, 5),
+    ("fallback_hysteresis_c", 0.1, 2.0, 0.05),
+)
+
+_VALVE_EXERCISE_NUMERIC_SPECS: tuple[tuple[str, float, float, float], ...] = (
+    ("valve_exercise_interval_days", 1, 30, 1),
+    ("valve_exercise_duration_minutes", 5, 30, 5),
+)
+
 _EXPERT_WEIGHT_NUMERIC_SPECS: tuple[tuple[str, float, float, float], ...] = (
     ("cold_keep_open_bonus", 0.0, 2.0, 0.02),
     ("min_flow_penalty", 0.0, 2.0, 0.01),
@@ -171,6 +204,8 @@ TUNING_SECTION_KEYS: tuple[str, ...] = (
     "cycle_trim",
     "post_dhw",
     "cooling_safety",
+    "fallback_safety",
+    "valve_exercise",
     "expert_weights",
 )
 
@@ -302,13 +337,22 @@ def _hub_section_entities(profile: HeatSourceProfile) -> tuple[tuple[str, tuple[
         ),
     ]
     if profile.supports_curve_control:
-        sections.append(("hp_curve_control", ((CONF_HP_OFFSET_ENTITY, "number"),)))
+        sections.append(
+            (
+                "hp_curve_control",
+                (
+                    (CONF_HP_OFFSET_ENTITY, "number"),
+                    (CONF_HP_TARGET_WRITE_ENTITY, "number"),
+                ),
+            )
+        )
     return tuple(sections)
 
 
 def visible_optional_hub_keys(profile: HeatSourceProfile) -> tuple[str, ...]:
     """Return all optional entity keys rendered on the tailored hub form."""
-    keys: list[str] = [k for k, _ in _HUB_TOP_OPTIONAL_ENTITIES]
+    keys: list[str] = [CONF_AMBIENT_TEMP_ENTITY]
+    keys.extend(k for k, _ in _HUB_TOP_OPTIONAL_ENTITIES)
     if not profile.requires_active_entity:
         keys.append(CONF_COMPRESSOR_ENTITY)
     if not profile.requires_status_entity and profile.family != "shared":
@@ -392,6 +436,15 @@ def hub_form_schema(
     fields[req_entity_key(CONF_OUTDOOR_TEMP_ENTITY, c.get(CONF_OUTDOOR_TEMP_ENTITY))] = (
         entity_selector("sensor")
     )
+    fields[opt_entity_key(CONF_AMBIENT_TEMP_ENTITY, c.get(CONF_AMBIENT_TEMP_ENTITY))] = (
+        entity_selector("sensor")
+    )
+    fields[
+        vol.Required(
+            CONF_AMBIENT_TEMP_C,
+            default=float(c.get(CONF_AMBIENT_TEMP_C, DEFAULT_AMBIENT_TEMP_C)),
+        )
+    ] = num_selector(10.0, 28.0, 0.5)
     for k, domain in _HUB_TOP_OPTIONAL_ENTITIES:
         fields[opt_entity_key(k, c.get(k))] = entity_selector(domain)
 
@@ -470,6 +523,22 @@ def zone_form_schema(
                 ): select_selector(
                     list(ENVELOPE_EXPOSURE_PRESETS), translation_key="envelope_exposure"
                 ),
+                vol.Required(
+                    "slab_type",
+                    default=d.get("slab_type", "standard_screed"),
+                ): select_selector(list(SLAB_TYPES), translation_key="slab_type"),
+                vol.Required(
+                    "envelope_mass",
+                    default=d.get("envelope_mass", "standard"),
+                ): select_selector(list(ENVELOPE_MASS_TYPES), translation_key="envelope_mass"),
+                vol.Required(
+                    "ambient_coupling_wk",
+                    default=float(d.get("ambient_coupling_wk", DEFAULT_AMBIENT_COUPLING_WK)),
+                ): num_selector(0.0, 200.0, 1.0),
+                vol.Optional(
+                    CONF_HISTORY_START,
+                    default=str(d.get(CONF_HISTORY_START) or ""),
+                ): TextSelector(),
             }
         ),
         vol.Required("schedule_cooling_pv"): collapsed_section(
@@ -515,36 +584,58 @@ def zone_payload_from_input(
         env_factor = float(flat.get("envelope_loss_factor", 1.0))
 
     base = dict(existing or {})
-    geometry_unchanged = False
-    if existing:
-        old_area = existing.get("floor_area_m2")
-        old_type = existing.get("floor_type")
-        old_cov = existing.get("covered_floor_pct", 0.0)
-        old_env = existing.get("envelope_loss_factor", 1.0)
-        geometry_unchanged = (
-            old_area is not None
-            and abs(float(old_area) - floor_area) < 1e-6
-            and old_type == floor_type
-            and abs(float(old_cov) - covered_pct) < 1e-6
-            and abs(float(old_env) - env_factor) < 1e-6
-            and all(
-                k in existing
-                for k in ("c_slab_mj_k", "c_air_mj_k", "g_sa_wk", "u_out_wk", "operative_alpha")
-            )
+    slab_type = str(flat.get("slab_type", base.get("slab_type", "standard_screed")))
+    envelope_mass = str(flat.get("envelope_mass", base.get("envelope_mass", "standard")))
+    fresh = compute_zone_thermal_params(
+        floor_area,
+        floor_type,
+        covered_pct,
+        envelope_loss_factor=env_factor,
+        slab_type=slab_type,
+        envelope_mass=envelope_mass,
+    )
+    has_existing_thermal = bool(
+        existing
+        and existing.get("floor_area_m2") is not None
+        and all(
+            k in existing
+            for k in ("c_slab_mj_k", "c_air_mj_k", "g_sa_wk", "u_out_wk", "operative_alpha")
         )
-
-    if geometry_unchanged:
+    )
+    if has_existing_thermal:
+        assert existing is not None
+        area_changed = abs(float(existing["floor_area_m2"]) - floor_area) >= 1e-6
+        floor_changed = (
+            area_changed
+            or existing.get("floor_type") != floor_type
+            or abs(float(existing.get("covered_floor_pct", 0.0)) - covered_pct) >= 1e-6
+        )
+        env_changed = area_changed or (
+            abs(float(existing.get("envelope_loss_factor", 1.0)) - env_factor) >= 1e-6
+        )
+        slab_changed = area_changed or (
+            existing.get("slab_type", "standard_screed") != slab_type
+        )
+        mass_changed = area_changed or (
+            existing.get("envelope_mass", "standard") != envelope_mass
+        )
         thermal = {
-            "c_slab_mj_k": float(existing["c_slab_mj_k"]),
-            "c_air_mj_k": float(existing["c_air_mj_k"]),
-            "g_sa_wk": float(existing["g_sa_wk"]),
-            "u_out_wk": float(existing["u_out_wk"]),
-            "operative_alpha": float(existing["operative_alpha"]),
+            "c_slab_mj_k": (
+                fresh["c_slab_mj_k"] if slab_changed else float(existing["c_slab_mj_k"])
+            ),
+            "c_air_mj_k": (
+                fresh["c_air_mj_k"] if mass_changed else float(existing["c_air_mj_k"])
+            ),
+            "g_sa_wk": fresh["g_sa_wk"] if floor_changed else float(existing["g_sa_wk"]),
+            "u_out_wk": fresh["u_out_wk"] if env_changed else float(existing["u_out_wk"]),
+            "operative_alpha": (
+                fresh["operative_alpha"]
+                if floor_changed
+                else float(existing["operative_alpha"])
+            ),
         }
     else:
-        thermal = compute_zone_thermal_params(
-            floor_area, floor_type, covered_pct, envelope_loss_factor=env_factor
-        )
+        thermal = fresh
 
     raw_hw = flat.get("hydraulic_weight")
     if raw_hw is None or raw_hw == "":
@@ -555,6 +646,17 @@ def zone_payload_from_input(
         )
     else:
         hw = float(raw_hw)
+
+    raw_hs = str(flat.get(CONF_HISTORY_START) or "").strip()
+    if raw_hs:
+        try:
+            datetime.fromisoformat(raw_hs.replace("Z", "+00:00"))
+        except ValueError as err:
+            exc_cls = getattr(vol, "Invalid", ValueError)
+            raise exc_cls("invalid_history_start") from err
+        history_start: str | None = raw_hs
+    else:
+        history_start = None
 
     base.update(
         {
@@ -573,10 +675,24 @@ def zone_payload_from_input(
             "floor_type": floor_type,
             "covered_floor_pct": covered_pct,
             "envelope_loss_factor": env_factor,
+            "slab_type": slab_type,
+            "envelope_mass": envelope_mass,
             "c_slab_mj_k": thermal["c_slab_mj_k"],
             "c_air_mj_k": thermal["c_air_mj_k"],
             "g_sa_wk": thermal["g_sa_wk"],
             "u_out_wk": thermal["u_out_wk"],
+            "ambient_coupling_wk": round(
+                max(
+                    0.0,
+                    float(
+                        flat.get(
+                            "ambient_coupling_wk",
+                            base.get("ambient_coupling_wk", DEFAULT_AMBIENT_COUPLING_WK),
+                        )
+                    ),
+                ),
+                2,
+            ),
             "base_gain_w": float(base.get("base_gain_w", 30.0)),
             "fallback_solar_area_m2": float(base.get("fallback_solar_area_m2", 0.0)),
             "operative_alpha": thermal["operative_alpha"],
@@ -589,6 +705,7 @@ def zone_payload_from_input(
             "adaptive_cold_setback": bool(
                 flat.get("adaptive_cold_setback", base.get("adaptive_cold_setback", True))
             ),
+            CONF_HISTORY_START: history_start,
         }
     )
     base.pop("thermal_mass", None)
@@ -919,6 +1036,21 @@ def schedule_pv_schema(t: dict[str, Any], cur_hub: dict[str, Any]) -> vol.Schema
         ): entity_selector("sensor", multiple=True),
         **_num_fields(t, _PV_NUMERIC_SPECS),
     }
+    price_fields: dict[Any, Any] = {
+        opt_entity_key(CONF_PRICE_ENTITY, cur_hub.get(CONF_PRICE_ENTITY)): entity_selector(
+            ["sensor", "binary_sensor"]
+        ),
+        **_num_fields(t, _PRICE_NUMERIC_SPECS),
+        vol.Required(
+            "price_binary_mode", default=t.get("price_binary_mode", "off_peak_is_on")
+        ): SelectSelector(
+            SelectSelectorConfig(
+                options=list(PRICE_BINARY_MODES),
+                translation_key="price_binary_mode",
+                mode=SelectSelectorMode.DROPDOWN,
+            )
+        ),
+    }
     return vol.Schema(
         {
             opt_entity_key(
@@ -931,6 +1063,7 @@ def schedule_pv_schema(t: dict[str, Any], cur_hub: dict[str, Any]) -> vol.Schema
                 "solar_morning_forgiveness_c", default=t["solar_morning_forgiveness_c"]
             ): num_selector(0.0, 1.0, 0.05),
             vol.Required("pv_settings"): collapsed_section(pv_fields),
+            vol.Required("dynamic_pricing"): collapsed_section(price_fields),
         }
     )
 
@@ -1014,6 +1147,17 @@ def tuning_schema(
                 ),
             }
         )
+    fields[vol.Required("fallback_safety")] = collapsed_section(
+        _num_fields(t, _FALLBACK_SAFETY_NUMERIC_SPECS)
+    )
+    fields[vol.Required("valve_exercise")] = collapsed_section(
+        {
+            vol.Required(
+                "valve_exercise_enabled", default=bool(t["valve_exercise_enabled"])
+            ): BooleanSelector(),
+            **_num_fields(t, _VALVE_EXERCISE_NUMERIC_SPECS),
+        }
+    )
     fields[vol.Required("expert_weights")] = collapsed_section(
         _num_fields(t, _EXPERT_WEIGHT_NUMERIC_SPECS)
     )
@@ -1029,6 +1173,8 @@ def validate_tuning_input(t: dict[str, Any]) -> str | None:
         or float(t["cycle_hard_trim_offset_k"]) > float(t["cycle_soft_trim_offset_k"])
     ):
         return "invalid_cycle_trim"
+    if float(t.get("hp_min_water_temp_c", 22.0)) >= float(t.get("hp_max_water_temp_c", 40.0)):
+        return "invalid_water_temp_bounds"
     return None
 
 
@@ -1045,7 +1191,7 @@ def calibration_settings_schema(
     fields: dict[Any, Any] = {
         vol.Required("days", default=10): num_selector(3, 30, 1),
         vol.Required("fit_hydraulic_weights", default=True): BooleanSelector(),
-        vol.Required("fit_thermal_mass", default=False): BooleanSelector(),
+        vol.Required("fit_thermal_mass", default=True): BooleanSelector(),
         vol.Required("fit_solar", default=True): BooleanSelector(),
     }
     if has_couplings:

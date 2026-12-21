@@ -32,17 +32,24 @@ SOLAR_MULT_MAX = 1.45
 
 ADAPT_COMP_COOLDOWN_S = 2700.0
 ADAPT_Q_INT_COOLDOWN_S = 2700.0
-ADAPT_U_OUT_TAU_NIGHT_S = 360000.0
-ADAPT_U_OUT_TAU_DAY_S = 720000.0
+ADAPT_DBIAS_SPIKE_W = 250.0
+ADAPT_HIGH_Q_INT_W = 1000.0
+ADAPT_HEAT_SPIKE_COOLDOWN_S = 64800.0
+ADAPT_U_OUT_TAU_NIGHT_S = 144000.0
+ADAPT_U_OUT_TAU_DAY_S = 288000.0
 ADAPT_U_OUT_DEADBAND_W = 20.0
-ADAPT_SOLAR_TAU_S = 144000.0
+ADAPT_U_OUT_CONSISTENCY_TAU_S = 108000.0  # 30 h (>1 diurnal cycle)
+ADAPT_U_OUT_DAMP_MIN = 0.15
+ADAPT_SOLAR_TAU_S = 72000.0
+ADAPT_SOLAR_REF_W = 600.0
 ADAPT_SOLAR_MIN_RAW_W = 200.0
-ADAPT_SOLAR_MIN_ELEVATION_DEG = 10.0
-ADAPT_SOLAR_MIN_TRANS = 0.65
-ADAPT_SOLAR_MAX_CLOUD_PCT = 45.0
+ADAPT_SOLAR_MIN_ELEVATION_DEG = 7.0
+ADAPT_SOLAR_MIN_TRANS = 0.55
+ADAPT_SOLAR_MAX_CLOUD_PCT = 60.0
 ADAPT_SOLAR_DEADBAND_W = 25.0
 ADAPT_SOLAR_MAX_SHUTTER_ATTEN = 0.35
 ADAPT_DBIAS_BASE_TAU_S = 21600.0
+ADAPT_ZONE_UFH_ACTIVE_W = 50.0
 
 HORIZON_TARGETS: dict[str, float] = {
     "30m": 1800.0,
@@ -87,13 +94,19 @@ class CoupledThermalObserver:
         self._ol_history: deque[dict[str, Any]] = deque(maxlen=1000)
         self._last_comp_on: bool = False
         self._last_comp_on_ts: float = -1e9
+        self._last_zone_ufh_on: dict[str, bool] = {z.id: False for z in config.zones}
+        self._last_zone_ufh_ts: dict[str, float] = {z.id: -1e9 for z in config.zones}
         self._last_seen_temp_ts: dict[str, float] = {}
         self._last_q_int: dict[str, float] = {}
         self._last_q_int_burst_ts: dict[str, float] = {}
+        self._last_heat_spike_ts: dict[str, float] = {z.id: -1e9 for z in config.zones}
         self.d_bias_base: dict[str, float] = {z.id: 0.0 for z in config.zones}
+        self._u_out_err_ema: dict[str, float] = {z.id: 0.0 for z in config.zones}
+        self._u_out_abs_ema: dict[str, float] = {z.id: 0.0 for z in config.zones}
         self.u_out_adapt_status: dict[str, str] = {z.id: "idle" for z in config.zones}
         self.solar_adapt_status: dict[str, str] = {z.id: "idle" for z in config.zones}
         self._initialized_from_sensors: bool = bool(initial_temps)
+        self._uninitialized_zone_ids: set[str] = set()
         self.t_out_slow: float | None = None
 
     def _initial_cov(self) -> list[list[float]]:
@@ -114,8 +127,11 @@ class CoupledThermalObserver:
         old_u_scale = dict(self.u_out_scale)
         old_sol_mult = dict(self.solar_mult)
         old_db_base = dict(self.d_bias_base)
+        old_u_err_ema = dict(self._u_out_err_ema)
+        old_u_abs_ema = dict(self._u_out_abs_ema)
         old_u_status = dict(self.u_out_adapt_status)
         old_sol_status = dict(self.solar_adapt_status)
+        old_heat_spike_ts = dict(self._last_heat_spike_ts)
 
         self.config = config
         self.n = len(config.zones)
@@ -125,8 +141,12 @@ class CoupledThermalObserver:
         self.u_out_scale = {}
         self.solar_mult = {}
         self.d_bias_base = {}
+        self._u_out_err_ema = {}
+        self._u_out_abs_ema = {}
         self.u_out_adapt_status = {}
         self.solar_adapt_status = {}
+        current_ids = {z.id for z in config.zones}
+        self._uninitialized_zone_ids.intersection_update(current_ids)
         for z in config.zones:
             if z.id in old_idx:
                 oi = old_idx[z.id]
@@ -137,11 +157,15 @@ class CoupledThermalObserver:
                 self.t_air.append(21.0)
                 self.t_slab.append(21.3)
                 self.d_bias.append(0.0)
+                self._uninitialized_zone_ids.add(z.id)
             self.u_out_scale[z.id] = old_u_scale.get(z.id, 1.0)
             self.solar_mult[z.id] = old_sol_mult.get(z.id, 1.0)
             self.d_bias_base[z.id] = old_db_base.get(z.id, 0.0)
+            self._u_out_err_ema[z.id] = old_u_err_ema.get(z.id, 0.0)
+            self._u_out_abs_ema[z.id] = old_u_abs_ema.get(z.id, 0.0)
             self.u_out_adapt_status[z.id] = old_u_status.get(z.id, "idle")
             self.solar_adapt_status[z.id] = old_sol_status.get(z.id, "idle")
+            self._last_heat_spike_ts[z.id] = old_heat_spike_ts.get(z.id, -1e9)
 
         if len(self.P) != 3 * self.n:
             self.P = self._initial_cov()
@@ -188,7 +212,7 @@ class CoupledThermalObserver:
             u_eff = z.u_out_wk * u_scales[i]
 
             # dT_air_i / d(...)
-            F[i][i] -= step_s * (z.g_sa_wk + u_eff + sum_g[i]) / ca
+            F[i][i] -= step_s * (z.g_sa_wk + u_eff + max(0.0, z.ambient_coupling_wk) + sum_g[i]) / ca
             F[i][n + i] += step_s * z.g_sa_wk / ca
             F[i][2 * n + i] += step_s / ca
 
@@ -219,6 +243,8 @@ class CoupledThermalObserver:
         q_sol: dict[str, float],
         q_int: dict[str, float],
         q_int_rad: dict[str, float] | None = None,
+        *,
+        pause_adaptation_zones: set[str] | None = None,
     ) -> list[ZoneEstimate]:
         """Run one EKF predict + measurement update step and return zone estimates."""
         n = self.n
@@ -232,9 +258,27 @@ class CoupledThermalObserver:
                 if val is not None and math.isfinite(val):
                     self.t_air[i] = float(val)
                     self.t_slab[i] = float(val) + 0.25
+                    self._uninitialized_zone_ids.discard(z.id)
                     any_init = True
             if any_init:
                 self._initialized_from_sensors = True
+
+        if self._uninitialized_zone_ids:
+            dim = 3 * n
+            for i, z in enumerate(self.config.zones):
+                if z.id not in self._uninitialized_zone_ids:
+                    continue
+                val = telemetry.zone_temps.get(z.id)
+                if val is not None and math.isfinite(val):
+                    self.t_air[i] = float(val)
+                    self.t_slab[i] = float(val) + 0.25
+                    self.d_bias[i] = 0.0
+                    for idx, var in ((i, 0.25), (n + i, 0.15), (2 * n + i, 25000.0)):
+                        for col in range(dim):
+                            self.P[idx][col] = 0.0
+                            self.P[col][idx] = 0.0
+                        self.P[idx][idx] = var
+                    self._uninitialized_zone_ids.discard(z.id)
 
         now_ts = telemetry.timestamp_utc.timestamp()
         valves = [bool(telemetry.valve_open.get(z.id, False)) for z in self.config.zones]
@@ -303,6 +347,11 @@ class CoupledThermalObserver:
             else None
         )
         u_scales = [self.u_out_scale.get(z.id, 1.0) for z in self.config.zones]
+        t_amb = (
+            float(telemetry.ambient_temp)
+            if telemetry.ambient_temp is not None and math.isfinite(telemetry.ambient_temp)
+            else self.config.ambient_temp_c
+        )
 
         # 1. State prediction
         ta_pred, ts_pred, db_pred = step_thermal_model(
@@ -317,6 +366,7 @@ class CoupledThermalObserver:
             telemetry.outdoor_temp,
             u_out_scales=u_scales,
             q_int_rad=q_int_rad_list,
+            t_amb=t_amb,
         )
 
         # Covariance prediction: P = F P F^T + Q
@@ -391,17 +441,30 @@ class CoupledThermalObserver:
             if prev_qi is not None and abs(q_int_list[i] - prev_qi) > 100.0:
                 self._last_q_int_burst_ts[z.id] = now_ts
             self._last_q_int[z.id] = q_int_list[i]
+            if q_int_list[i] >= ADAPT_HIGH_Q_INT_W:
+                self._last_heat_spike_ts[z.id] = now_ts
 
         source_active = telemetry.compressor_on or is_heating or defrost_now
-        comp_stable = source_active == self._last_comp_on
         self._last_comp_on = source_active
         if source_active:
             self._last_comp_on_ts = now_ts
 
-        if source_active or not comp_stable:
+        zone_ufh_active_map: dict[str, bool] = {}
+        zone_ufh_stable_map: dict[str, bool] = {}
+        for i, z in enumerate(self.config.zones):
+            z_active = bool(
+                defrost_now
+                or (source_active and (valves[i] or q_ufh[i] > ADAPT_ZONE_UFH_ACTIVE_W))
+            )
+            z_stable = z_active == self._last_zone_ufh_on.get(z.id, False)
+            self._last_zone_ufh_on[z.id] = z_active
+            if z_active:
+                self._last_zone_ufh_ts[z.id] = now_ts
+            zone_ufh_active_map[z.id] = z_active
+            zone_ufh_stable_map[z.id] = z_stable
+
+        if defrost_now:
             global_reason: str | None = "compressor_active"
-        elif (now_ts - self._last_comp_on_ts) < ADAPT_COMP_COOLDOWN_S:
-            global_reason = "compressor_cooldown"
         elif dt_s < 60.0:
             global_reason = "short_step"
         else:
@@ -419,6 +482,18 @@ class CoupledThermalObserver:
             alpha_base = 1.0 - math.exp(-step_s / ADAPT_DBIAS_BASE_TAU_S)
 
             for i, z in enumerate(self.config.zones):
+                if zone_ufh_active_map[z.id] or not zone_ufh_stable_map[z.id]:
+                    self.u_out_adapt_status[z.id] = "compressor_active"
+                    self.solar_adapt_status[z.id] = "compressor_active"
+                    continue
+                if (now_ts - self._last_zone_ufh_ts.get(z.id, -1e9)) < ADAPT_COMP_COOLDOWN_S:
+                    self.u_out_adapt_status[z.id] = "compressor_cooldown"
+                    self.solar_adapt_status[z.id] = "compressor_cooldown"
+                    continue
+                if pause_adaptation_zones and z.id in pause_adaptation_zones:
+                    self.u_out_adapt_status[z.id] = "probe_paused"
+                    self.solar_adapt_status[z.id] = "probe_paused"
+                    continue
                 if i not in innov_map:
                     self.u_out_adapt_status[z.id] = "sensor_unhealthy"
                     self.solar_adapt_status[z.id] = "sensor_unhealthy"
@@ -432,10 +507,18 @@ class CoupledThermalObserver:
                 q_int_quiet = (
                     now_ts - self._last_q_int_burst_ts.get(z.id, -1e9)
                 ) >= ADAPT_Q_INT_COOLDOWN_S
+                if (
+                    q_sol_list[i] < 40.0
+                    and (self.d_bias[i] - self.d_bias_base.get(z.id, 0.0)) >= ADAPT_DBIAS_SPIKE_W
+                ):
+                    self._last_heat_spike_ts[z.id] = now_ts
+                heat_spike_quiet = (
+                    now_ts - self._last_heat_spike_ts.get(z.id, -1e9)
+                ) >= ADAPT_HEAT_SPIKE_COOLDOWN_S
                 delta_t = self.t_air[i] - telemetry.outdoor_temp
 
                 # 4a. Low-solar d_bias baseline & u_out_scale adaptation
-                if q_int_quiet and q_sol_list[i] < 40.0:
+                if q_int_quiet and heat_spike_quiet and q_sol_list[i] < 40.0:
                     prev_base = self.d_bias_base.get(z.id, 0.0)
                     self.d_bias_base[z.id] = prev_base + alpha_base * (
                         self.d_bias[i] - prev_base
@@ -443,6 +526,8 @@ class CoupledThermalObserver:
 
                 if not q_int_quiet:
                     self.u_out_adapt_status[z.id] = "q_int_burst"
+                elif not heat_spike_quiet:
+                    self.u_out_adapt_status[z.id] = "heat_spike_cooldown"
                 elif q_sol_list[i] >= 40.0:
                     self.u_out_adapt_status[z.id] = "solar_too_high"
                 elif delta_t <= 6.0:
@@ -456,12 +541,24 @@ class CoupledThermalObserver:
                     cur = self.u_out_scale.get(z.id, 1.0)
                     u_eff = max(1.0, z.u_out_wk)
                     scale_err = -eff_db_u / (u_eff * delta_t)
+                    alpha_c = 1.0 - math.exp(-step_s / ADAPT_U_OUT_CONSISTENCY_TAU_S)
+                    prev_err = self._u_out_err_ema.get(z.id, 0.0)
+                    prev_abs = self._u_out_abs_ema.get(z.id, 0.0)
+                    ema_err = prev_err + alpha_c * (scale_err - prev_err)
+                    ema_abs = prev_abs + alpha_c * (abs(scale_err) - prev_abs)
+                    self._u_out_err_ema[z.id] = ema_err
+                    self._u_out_abs_ema[z.id] = ema_abs
+                    consistency = (abs(ema_err) / ema_abs) if ema_abs > 1e-9 else 1.0
+                    consistency = max(0.0, min(1.0, consistency))
+                    damp = ADAPT_U_OUT_DAMP_MIN + (1.0 - ADAPT_U_OUT_DAMP_MIN) * (
+                        consistency * consistency
+                    )
                     tau_u = (
                         ADAPT_U_OUT_TAU_NIGHT_S
                         if q_sol_list[i] < 1.0
                         else ADAPT_U_OUT_TAU_DAY_S
                     )
-                    step_frac = step_s / tau_u
+                    step_frac = (step_s / tau_u) * damp
                     new_scale = max(
                         U_OUT_SCALE_MIN, min(U_OUT_SCALE_MAX, cur + step_frac * scale_err)
                     )
@@ -495,6 +592,8 @@ class CoupledThermalObserver:
                     self.solar_adapt_status[z.id] = "low_solar"
                 elif not q_int_quiet:
                     self.solar_adapt_status[z.id] = "q_int_burst"
+                elif not heat_spike_quiet:
+                    self.solar_adapt_status[z.id] = "heat_spike_cooldown"
                 elif q_int_list[i] > 0.25 * q_sol_raw:
                     self.solar_adapt_status[z.id] = "q_int_too_high"
                 elif (
@@ -511,7 +610,8 @@ class CoupledThermalObserver:
                             ADAPT_SOLAR_DEADBAND_W, d_bias_solar
                         )
                         scale_err_s = eff_db_s / q_sol_raw
-                        step_frac_s = step_s / ADAPT_SOLAR_TAU_S
+                        solar_conf = min(1.0, q_sol_raw / ADAPT_SOLAR_REF_W)
+                        step_frac_s = (step_s / ADAPT_SOLAR_TAU_S) * solar_conf
                         new_s = max(
                             SOLAR_MULT_MIN,
                             min(SOLAR_MULT_MAX, cur_s + step_frac_s * scale_err_s),
@@ -545,6 +645,7 @@ class CoupledThermalObserver:
             q_int_list,
             telemetry.outdoor_temp,
             q_int_rad=q_int_rad_list,
+            t_amb=t_amb,
         )
 
         # 5. Update 6h outdoor wall lag and build diagnostic zone estimates
@@ -603,8 +704,9 @@ class CoupledThermalObserver:
                 margin_c=self.config.tuning.dew_point_margin_c,
             )
             last_seen = self._last_seen_temp_ts.get(z.id, now_ts)
+            timeout_s = self.config.tuning.sensor_unavailable_timeout_minutes * 60.0
             healthy = (telemetry.zone_temps.get(z.id) is not None) or (
-                (now_ts - last_seen) <= 3600.0
+                (now_ts - last_seen) <= timeout_s
             )
             estimates.append(
                 ZoneEstimate(
@@ -707,6 +809,8 @@ class CoupledThermalObserver:
             if reset_u_out:
                 self.u_out_scale[zid] = 1.0
                 self.u_out_adapt_status[zid] = "reset"
+                self._u_out_err_ema[zid] = 0.0
+                self._u_out_abs_ema[zid] = 0.0
             if reset_solar:
                 self.solar_mult[zid] = 1.0
                 self.solar_adapt_status[zid] = "reset"
@@ -739,10 +843,12 @@ class CoupledThermalObserver:
         q_int: list[float],
         t_out: float,
         q_int_rad: list[float] | None = None,
+        t_amb: float | None = None,
     ) -> None:
         """Roll forward stored past states open-loop (no EKF updates) to measure multi-horizon MAE."""
         if self.n == 0:
             return
+        eff_t_amb = self.config.ambient_temp_c if t_amb is None else float(t_amb)
         if not self._ol_history or now_ts > float(self._ol_history[-1]["ts"]):
             self._ol_history.append(
                 {
@@ -756,6 +862,7 @@ class CoupledThermalObserver:
                     "q_int": list(q_int),
                     "q_int_rad": list(q_int_rad) if q_int_rad is not None else None,
                     "t_out": float(t_out),
+                    "t_amb": eff_t_amb,
                 }
             )
         while self._ol_history and (now_ts - float(self._ol_history[0]["ts"])) > 17100.0:
@@ -808,6 +915,7 @@ class CoupledThermalObserver:
                     hist[j]["t_out"],
                     u_out_scales=u_scales,
                     q_int_rad=hist[j].get("q_int_rad"),
+                    t_amb=float(hist[j].get("t_amb", self.config.ambient_temp_c)),
                 )
 
             errs: list[float] = []
@@ -834,9 +942,17 @@ class CoupledThermalObserver:
             "u_out_scale": dict(self.u_out_scale),
             "solar_mult": dict(self.solar_mult),
             "d_bias_base": dict(self.d_bias_base),
+            "u_out_err_ema": dict(self._u_out_err_ema),
+            "u_out_abs_ema": dict(self._u_out_abs_ema),
             "last_comp_on_ts": (
                 self._last_comp_on_ts if self._last_comp_on_ts > -1e8 else None
             ),
+            "last_zone_ufh_ts": {
+                zid: ts for zid, ts in self._last_zone_ufh_ts.items() if ts > -1e8
+            },
+            "last_heat_spike_ts": {
+                zid: ts for zid, ts in self._last_heat_spike_ts.items() if ts > -1e8
+            },
             "rolling_mae_c": self.rolling_mae_c,
             "horizon_mae_c": dict(self.horizon_mae_c),
             "zone_horizon_mae_c": {k: dict(v) for k, v in self.zone_horizon_mae_c.items()},
@@ -864,6 +980,8 @@ class CoupledThermalObserver:
             for i, z in enumerate(config.zones):
                 if z.id in ta_map:
                     obs.t_air[i] = float(ta_map[z.id])
+                else:
+                    obs._uninitialized_zone_ids.add(z.id)
                 if z.id in ts_map:
                     obs.t_slab[i] = float(ts_map[z.id])
                 if z.id in db_map:
@@ -879,11 +997,34 @@ class CoupledThermalObserver:
             )
         for zid, val in data.get("d_bias_base", {}).items():
             obs.d_bias_base[str(zid)] = max(-1500.0, min(1500.0, float(val)))
+        for zid, val in data.get("u_out_err_ema", {}).items():
+            v_err = float(val)
+            if math.isfinite(v_err):
+                obs._u_out_err_ema[str(zid)] = v_err
+        for zid, val in data.get("u_out_abs_ema", {}).items():
+            v_abs = float(val)
+            if math.isfinite(v_abs):
+                obs._u_out_abs_ema[str(zid)] = max(0.0, v_abs)
         raw_comp_ts = data.get("last_comp_on_ts")
         if raw_comp_ts is not None:
             comp_ts = float(raw_comp_ts)
             if math.isfinite(comp_ts):
                 obs._last_comp_on_ts = comp_ts
+        raw_zone_ufh_ts = data.get("last_zone_ufh_ts")
+        if isinstance(raw_zone_ufh_ts, dict):
+            for zid, val in raw_zone_ufh_ts.items():
+                z_ts = float(val)
+                if math.isfinite(z_ts):
+                    obs._last_zone_ufh_ts[str(zid)] = z_ts
+        elif obs._last_comp_on_ts > -1e8:
+            for z in config.zones:
+                obs._last_zone_ufh_ts[z.id] = obs._last_comp_on_ts
+        raw_heat_spike_ts = data.get("last_heat_spike_ts")
+        if isinstance(raw_heat_spike_ts, dict):
+            for zid, val in raw_heat_spike_ts.items():
+                hs_ts = float(val)
+                if math.isfinite(hs_ts):
+                    obs._last_heat_spike_ts[str(zid)] = hs_ts
         obs.rolling_mae_c = float(data.get("rolling_mae_c", 0.0))
         saved_hmae = data.get("horizon_mae_c", {})
         if isinstance(saved_hmae, dict):

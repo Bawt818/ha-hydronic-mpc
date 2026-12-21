@@ -16,7 +16,7 @@ Fixed-speed heat pumps connected directly to UFH manifolds (or via a series retu
 | `min_safe_flow_weight` | `0.0` | **Hard physical safety floor** on guaranteed total open flow (`always_on_weight + open_controlled_weight`). Uncontrolled zones are intentionally excluded for safety. Leave at `0.0` when always-open loops or a parallel buffer already guarantee safe flow. |
 | `min_safe_flow_mode` | `always` | Enforcement policy when `min_safe_flow_weight > always_on_weight`: `always` maintains guaranteed flow `>= min_safe_flow_weight` even while idle (for direct-to-manifold HPs with autonomous pump kicks); `when_active` allows all valves closed while idle and enforces the floor whenever any controlled valve opens or the HP is running. |
 | `min_active_flow_weight` | `2.5` | **Soft small-zone batching threshold** on active non-AOZ flow (`open_controlled_weight + open_uncontrolled_weight`). Discourages a single small room (e.g., weight `1.0`) from calling for heat alone on minor dips; instead, the MPC pairs it with a `flow_buddy`, piggybacks on an open uncontrolled zone, or waits (`min_flow_blocked`) until it falls significantly below setpoint. |
-| `min_dwell_minutes` | `25` | Minimum time a valve must stay open or closed after switching (persisted across HA restarts), preventing relay chatter and slow thermal-actuator thrashing. |
+| `min_dwell_minutes` | `25` | Minimum time a valve must stay open or closed after switching (persisted across HA restarts), preventing relay chatter and slow thermal-actuator thrashing. Bypassed for closing when an active, sustained high internal heat gain is predicted to overheat the room over the next 6 hours (while still applying `switch_penalty` and hard `min_safe_flow_weight`). |
 | `mid_cycle_close_penalty` | `0.0` | Discourages closing a valve while a heating cycle is actively running (released automatically if the room reaches its upper deadband / overheat ceiling). |
 | `mid_cycle_open_penalty` | `0.5` | Discourages opening new valves into an already-mature heating cycle unless needed. |
 | `cold_keep_open_bonus` | `0.22` | Gentle incentive to keep valves open in cold/cloudy weather (`T_out < 8 °C`, low solar) so the heat pump runs long, steady cycles. |
@@ -111,10 +111,16 @@ All weights under **Optimizer & Safety Tuning → Expert / Cost Weights** are di
 Hydronic Coupled MPC combines two complementary layers of model learning:
 
 1. **Offline Historical Auto-Calibration (`Configure → Auto-Calibrate Model` / `hydronic_mpc.calibrate_model`):**
-   - Pulls 3–30 days of Home Assistant Recorder history (excluding cooling intervals, treating DHW cycles strictly as `0 W`, and by default excluding high-wattage `state_step` gain events ≥ 1500 W such as fireplaces/wood stoves plus a 6-hour thermal cooldown tail via `exclude_high_watt_gains`), splits it 70% train / 30% strictly held-out validation, and fits hydraulic weights, `u_out_wk`, non-negative `base_gain_w`, solar gain (`solar_mult` for windowed zones or `fallback_solar_area_m2` for windowless zones), prior-bounded configured couplings, source-capped pass-through links, and optional ±25% thermal mass fine-tuning (`c_slab_mj_k`, `c_air_mj_k`, `g_sa_wk`, off by default to avoid scale degeneracy).
+   - Pulls 3–30 days of Home Assistant Recorder history (excluding cooling intervals, treating DHW cycles strictly as `0 W`, and by default excluding high-wattage `state_step` gain events ≥ 1500 W such as fireplaces/wood stoves plus an 18-hour per-zone thermal cooldown tail via `exclude_high_watt_gains`), splits it 70% train / 30% strictly held-out validation, and fits hydraulic weights, `u_out_wk`, non-negative `base_gain_w`, solar gain (`solar_mult` for windowed zones or `fallback_solar_area_m2` for windowless zones), prior-bounded configured couplings, source-capped pass-through links, and ±25% thermal mass fine-tuning (`c_slab_mj_k`, `c_air_mj_k`, `g_sa_wk`, recommended and enabled by default).
    - Uses a pure-Python reverse-mode adjoint Adam optimizer with Huber loss ($\delta = 0.5\text{ °C}$) and flags any fitted parameter that pins against an optimizer bound (a strong signal of an unmodeled heat source or tight prior).
    - When `always_on_weight == 0`, hydraulic weights are normalized to preserve their prior sum (keeping `min_active_flow_weight` and `min_safe_flow_weight` properly scaled).
    - Applying calibration resets the live EKF's `u_out_scale` to `1.0` (for non-frozen zones), seeds `solar_mult`, and stores a 1-click rollback snapshot (`hydronic_mpc.revert_calibration`).
+   - **Golden Episodes Library & Drift Detection (`Calibration Library` sensor):** Clean 24h pockets (with a 24h pre-episode quiet margin after any fireplace/high-wattage gain or unmodeled spike) are automatically harvested daily into a persistent `.storage` library (up to 12 episodes across `cold_night`, `active_heating`, `high_solar`, and `general_clean` buckets) that outlives HA's 10-day Recorder purge and is fingerprinted to your zone/sensor topology. By default (`data_source: "auto"`), `calibrate_model` merges compatible Golden Episodes with recent Recorder history. A daily read-only drift check sets `recalibration_recommended: true` on the `Calibration Library` diagnostic sensor if 4h MAE stays `>= 0.50 °C` or `u_out_scale` pins near bounds (`<= 0.55` / `>= 1.85`) for 3+ consecutive days.
+   - **Onboarding a New Room Without Disturbing Existing Zones:**
+     1. If you moved a temperature sensor from another room, set that zone's **Calibration History Cutoff** (`history_start`) in **Configure → Manage Zones** to the relocation timestamp so older readings are ignored.
+     2. Run `hydronic_mpc.start_zone_probe` on the new zone (default 72 h Bounded Hysteresis between `18.5 °C` and `21.5 °C`, capped at 6 h heat / 10 h cool; optionally `piggyback_only: true` to avoid extra heat-pump starts). While probing, online `u_out_scale`/`solar_mult` adaptation is automatically paused for that zone.
+     3. For whole-house hydraulic identification (when rotameters are unreadable), run `hydronic_mpc.start_guided_probe` instead—it rotates linearly independent valve subsets within `±0.5 °C` comfort bounds (`piggyback_only: true` by default) to break loop collinearity.
+     4. Once the probe completes (or after ~3 days), run `hydronic_mpc.calibrate_model` with `zones: ["<new_zone_id>"]` (and optionally `start_time` / `end_time`). Existing rooms stay frozen while the new zone and any couplings touching it are fitted.
 
 2. **Continuous Online EKF Adaptation (`u_out_scale`, `solar_mult`):**
    - Between calibrations, the 3N EKF continuously tracks unmeasured disturbances (`d_bias`) and gently shifts steady quiet-period envelope errors into `u_out_scale` (`[0.65, 1.45]`, `100 h` night / `200 h` low-sun day time constant, `20 W` deadband) and clear-sky solar errors into `solar_mult` (`[0.55, 1.45]`, `40 h` time constant, `25 W` deadband).
@@ -154,9 +160,21 @@ Hydronic Coupled MPC combines two complementary layers of model learning:
   - Wrong `always_on_weight` or `hydraulic_weight` proportions, or `hp_status_entity` not excluding DHW cycles.
   - Missing `pass_through_weight` on a hallway/bedroom where transit pipes run under the floor.
 
-### What happens if a room temperature sensor goes `unavailable`?
-- The EKF marks `sensor_healthy = false` for that zone and continues predicting from the physics model.
-- The optimizer freezes the valve in a safe hold (`sensor_unhealthy_hold`), or forces the valve closed (`sensor_unhealthy_overheat`) if estimated air temperature exceeds `target + hard_overheat_c` (`+0.8 °C`).
+### What happens if a room temperature sensor goes `unavailable` or the solver throws an error?
+- **Active room sensor unavailable past `sensor_unavailable_timeout_minutes` (default `60 min`):**
+  - The EKF marks `sensor_healthy = false` and continues predicting open-loop operative temperature from the physics model.
+  - Affected active zones (heating or cooling; `hvac_mode == off` zones and hub `season_mode == off` are ignored) switch to bang-bang hysteresis fallback (`±fallback_hysteresis_c`, default `0.3 °C`) respecting `min_dwell_minutes`, `min_safe_flow_weight`, cooling `dew_point_guard_enabled`, and immediate `hard_overheat_c` (`+0.8 °C`) shutoff bypassing dwell. Healthy zones continue normal MPC.
+  - Reason codes report `sensor_unhealthy_hysteresis_open`, `sensor_unhealthy_hysteresis_closed`, or `sensor_unhealthy_overheat`.
+- **Observer or MPC solver exception:**
+  - The coordinator catches the exception so updates stay online, switches all active zones to pure hysteresis fallback (`engine/fallback.py`) using live sensor temperature → persisted last-known temperature → neutral hold, preserves `min_safe_flow_weight`, and leaves heat-source curve/offset untouched (`None`).
+- **Alerting:** Both conditions turn on `binary_sensor.<hub>_fallback_mode` (`device_class: problem`) and create a deduplicated `persistent_notification` that auto-dismisses once normal operation resumes.
+
+## Anti-Seize Valve Exercise (Summer Protection)
+
+During summer or long idle periods when the MPC keeps manifold loops at 0% for weeks, thermal actuators and valve pins can seize. When enabled (**Tuning → Anti-Seize Valve Exercise**, on by default), any controlled zone valve that has remained continuously closed for `valve_exercise_interval_days` (default `7` days) receives a brief open pulse for `valve_exercise_duration_minutes` (default `5` minutes).
+
+- **Active Cooling & Safety Guard:** Valve exercise never opens zones while the heat pump is actively cooling (`cooling_active`, `hp_status == "cooling"`, compressor running in cooling mode, or any zone actively open for cooling), during defrost, or in Shadow Mode. If active cooling starts mid-pulse, the exercise is aborted immediately.
+- **No Dwell Lock or False HVAC Action:** Exercise pulses do not update `last_valve_change_ts` (so `min_dwell_minutes` cannot hold an exercised valve open afterward), and the zone `climate` entity continues reporting `idle`.
 
 ---
 

@@ -11,6 +11,7 @@ from ..comfort import (
     operative_temperature,
 )
 from ..gain_persistence import GainPersistenceProfile, forecast_gain_watts
+from ..heat_source import is_defrost_active, is_heating_active
 from ..models import (
     ForecastStep,
     SystemConfig,
@@ -50,13 +51,46 @@ def schedule_phase(
 def compute_pv_surplus_now(
     telemetry: TelemetrySnapshot, tuning: TuningConfig
 ) -> float:
-    """Estimate current available PV surplus for the heat pump (W)."""
+    """Estimate current available PV surplus for the heat pump (W).
+
+    Only adds back estimated HP electrical draw when space heating is actively
+    running (never during DHW, defrost, or cooling). When both grid export and
+    PV generation are measured, caps any add-back at ``max(measured_export,
+    pv_power_w - pv_baseload_w)`` so zero-export battery setups do not
+    fabricate PV surplus when the compressor turns on.
+    """
     if telemetry.grid_export_w is not None:
-        raw = telemetry.grid_export_w + (
-            tuning.pv_hp_elec_power_w if telemetry.compressor_on else 0.0
+        profile = tuning.heat_source_profile
+        defrost_now = is_defrost_active(
+            profile, defrost_on=telemetry.hp_defrost_on, hp_status=telemetry.hp_status
         )
+        heating_now = is_heating_active(
+            profile,
+            active_on=telemetry.compressor_on,
+            hp_status=telemetry.hp_status,
+            has_active_entity=telemetry.has_active_entity,
+            has_status_entity=telemetry.has_status_entity,
+            cooling_active=telemetry.cooling_active,
+            defrost_active=defrost_now,
+            flow_in_temp=telemetry.flow_in_temp,
+            flow_out_temp=telemetry.flow_out_temp,
+        )
+        hp_draw_w = 0.0
+        if heating_now:
+            if (
+                telemetry.hp_elec_power_w is not None
+                and math.isfinite(telemetry.hp_elec_power_w)
+                and telemetry.hp_elec_power_w > 0.0
+            ):
+                hp_draw_w = float(telemetry.hp_elec_power_w)
+            else:
+                hp_draw_w = float(tuning.pv_hp_elec_power_w)
+        raw = telemetry.grid_export_w + hp_draw_w
         if telemetry.pv_power_w is not None:
-            raw = min(raw, max(0.0, telemetry.pv_power_w))
+            pv_pos = max(0.0, telemetry.pv_power_w)
+            pv_net = max(0.0, pv_pos - tuning.pv_baseload_w)
+            measured_export = min(max(0.0, telemetry.grid_export_w), pv_pos)
+            raw = min(raw, max(measured_export, pv_net))
         return max(0.0, raw)
     if telemetry.pv_power_w is not None:
         return max(0.0, telemetry.pv_power_w - tuning.pv_baseload_w)

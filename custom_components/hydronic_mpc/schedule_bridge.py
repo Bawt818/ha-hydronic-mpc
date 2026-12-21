@@ -49,7 +49,7 @@ def resolve_zone_climate_entity_ids(
             eid = ent_reg.async_get_entity_id(
                 "climate", DOMAIN, f"{entry_id}_{z.id}_climate"
             )
-        resolved[z.id] = eid or f"climate.hydronic_coupled_mpc_{z.id}"
+        resolved[z.id] = eid or f"climate.mpc_{z.id}"
     return resolved
 
 

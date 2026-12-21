@@ -403,8 +403,27 @@ def test_mid_cycle_open_blocked_after_startup_allowed_when_idle_or_dhw():
     last_chg = {"living": 0.0, "office": 0.0, "pola": 0.0}
     fc = [ForecastStep(t0 + timedelta(hours=h), 8.0, 50.0, "partlycloudy") for h in range(1, 9)]
 
-    # 7 minutes into an active heating cycle -> Pola (just shy of target) waits for next cycle
+    # 12 minutes into an active heating cycle -> Pola (just shy of target) waits for next cycle
     tel_mid = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.6, "office": 22.0, "pola": 21.45},
+        zone_humidities={},
+        valve_open=cur_valves,
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=10500.0,
+        flow_in_temp=28.0,
+        flow_out_temp=24.0,
+        outdoor_temp=8.0,
+        cloud_coverage_pct=50.0,
+        weather_condition="partlycloudy",
+        heating_cycle_age_s=720.0,
+    )
+    dec_mid = opt.decide(cfg, obs, tel_mid, fc, cur_valves, last_chg, now_ts, season_mode="heating")
+    assert dec_mid.recommended_valves["pola"] is False
+
+    # 7 minutes into a cycle (< 10 min maturity) -> Pola CAN still join before cycle matures
+    tel_early = TelemetrySnapshot(
         timestamp_utc=t0,
         zone_temps={"living": 21.6, "office": 22.0, "pola": 21.45},
         zone_humidities={},
@@ -419,8 +438,8 @@ def test_mid_cycle_open_blocked_after_startup_allowed_when_idle_or_dhw():
         weather_condition="partlycloudy",
         heating_cycle_age_s=420.0,
     )
-    dec_mid = opt.decide(cfg, obs, tel_mid, fc, cur_valves, last_chg, now_ts, season_mode="heating")
-    assert dec_mid.recommended_valves["pola"] is False
+    dec_early = opt.decide(cfg, obs, tel_early, fc, cur_valves, last_chg, now_ts, season_mode="heating")
+    assert dec_early.recommended_valves["pola"] is True
 
     # When compressor is idle OR running DHW (hot_water), Pola CAN stage open normally
     tel_idle = TelemetrySnapshot(
@@ -5560,6 +5579,770 @@ def test_morning_eco_co_open_kuba_with_living_room_keeps_overnight_bedrooms_cool
             adaptive_cold_setback=False,
         )
         assert dec_night.effective_upper_target_c["kuba"] <= 19.86
+
+
+def test_probe_actions_heat_piggyback_and_cool_overrides():
+    from engine.probe import ZoneProbeAction
+
+    zones = [
+        ZoneConfig(
+            id="living",
+            name="Living",
+            temp_entity="sensor.living_t",
+            valve_entities=["switch.living_v"],
+            hydraulic_weight=3.0,
+            target_heat_c=21.5,
+        ),
+        ZoneConfig(
+            id="gym",
+            name="Gym",
+            temp_entity="sensor.gym_t",
+            valve_entities=["switch.gym_v"],
+            hydraulic_weight=2.0,
+            target_heat_c=20.0,
+        ),
+    ]
+    cfg = SystemConfig(
+        latitude=52.2,
+        longitude=21.0,
+        zones=zones,
+        tuning=TuningConfig(
+            always_on_weight=0.0,
+            min_safe_flow_weight=3.5,
+            min_safe_flow_mode="when_active",
+        ),
+    )
+    opt = HydronicMPCOptimizer()
+    t0 = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+    fcast = [ForecastStep(t0 + timedelta(hours=h), 2.0, 80.0, "cloudy") for h in range(1, 9)]
+
+    # 1) Non-piggyback probe_heat when living is already warm -> opens gym, demands HP, pads living for min_safe_flow
+    obs1 = CoupledThermalObserver(cfg, {"living": 24.0, "gym": 19.0})
+    tel1 = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 24.0, "gym": 19.0},
+        zone_humidities={},
+        valve_open={"living": False, "gym": False},
+        compressor_on=False,
+        hp_status="idle",
+        hp_heat_output_w=0.0,
+        flow_in_temp=22.0,
+        flow_out_temp=22.0,
+        outdoor_temp=2.0,
+        cloud_coverage_pct=80.0,
+        weather_condition="cloudy",
+    )
+    dec1 = opt.decide(
+        cfg,
+        obs1,
+        tel1,
+        fcast,
+        {"living": False, "gym": False},
+        {},
+        t0.timestamp(),
+        season_mode="heating",
+        probe_actions={
+            "gym": ZoneProbeAction("gym", "heat", force_valve=True, piggyback_only=False, exclude_from_safe_flow_padding=False)
+        },
+    )
+    assert dec1.recommended_valves["gym"] is True
+    assert dec1.zone_reasons["gym"] == "probe_heat"
+    assert dec1.thermal_demand is True
+    assert dec1.recommended_valves["living"] is True
+    assert dec1.zone_reasons["living"] == "min_safe_flow_hold"
+
+    # 2) Piggyback probe_heat when no other zone calls for heat -> waits closed
+    dec2 = opt.decide(
+        cfg,
+        obs1,
+        tel1,
+        fcast,
+        {"living": False, "gym": False},
+        {},
+        t0.timestamp(),
+        season_mode="heating",
+        probe_actions={
+            "gym": ZoneProbeAction("gym", "heat", force_valve=True, piggyback_only=True, exclude_from_safe_flow_padding=False)
+        },
+    )
+    assert dec2.recommended_valves["gym"] is False
+    assert dec2.zone_reasons["gym"] == "probe_heat_waiting_hp"
+    assert dec2.thermal_demand is False
+
+    # 3) Piggyback probe_heat when living IS cold and demanding heat -> opens gym as piggyback
+    obs3 = CoupledThermalObserver(cfg, {"living": 19.0, "gym": 19.0})
+    tel3 = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 19.0, "gym": 19.0},
+        zone_humidities={},
+        valve_open={"living": False, "gym": False},
+        compressor_on=False,
+        hp_status="idle",
+        hp_heat_output_w=0.0,
+        flow_in_temp=22.0,
+        flow_out_temp=22.0,
+        outdoor_temp=2.0,
+        cloud_coverage_pct=80.0,
+        weather_condition="cloudy",
+    )
+    dec3 = opt.decide(
+        cfg,
+        obs3,
+        tel3,
+        fcast,
+        {"living": False, "gym": False},
+        {},
+        t0.timestamp(),
+        season_mode="heating",
+        probe_actions={
+            "gym": ZoneProbeAction("gym", "heat", force_valve=True, piggyback_only=True, exclude_from_safe_flow_padding=False)
+        },
+    )
+    assert dec3.recommended_valves["living"] is True
+    assert dec3.recommended_valves["gym"] is True
+    assert dec3.zone_reasons["gym"] == "probe_heat_piggyback"
+
+    # 4) probe_cool -> forced closed and NOT padded by min_safe_flow_hold even when living is open (< 3.5)
+    dec4 = opt.decide(
+        cfg,
+        obs3,
+        tel3,
+        fcast,
+        {"living": True, "gym": False},
+        {},
+        t0.timestamp(),
+        season_mode="heating",
+        probe_actions={
+            "gym": ZoneProbeAction("gym", "cool", force_valve=False, piggyback_only=False, exclude_from_safe_flow_padding=True)
+        },
+    )
+    assert dec4.recommended_valves["gym"] is False
+    assert dec4.zone_reasons["gym"] == "probe_cool"
+
+
+def test_guided_probe_all_zones_end_to_end_no_deadlock():
+    from engine.probe import create_guided_probe, step_guided_probe
+
+    zones = [
+        ZoneConfig("living", "Living", "s.t_l", ["v.l"], hydraulic_weight=2.0, target_heat_c=21.0),
+        ZoneConfig("kitchen", "Kitchen", "s.t_k", ["v.k"], hydraulic_weight=2.0, target_heat_c=21.0),
+        ZoneConfig("bedroom", "Bedroom", "s.t_b", ["v.b"], hydraulic_weight=2.0, target_heat_c=21.0),
+    ]
+    cfg = SystemConfig(
+        latitude=52.0,
+        longitude=21.0,
+        zones=zones,
+        uncontrolled_zones=[],
+        windows=[],
+        gains=[],
+        couplings=[],
+        tuning=TuningConfig(always_on_weight=0.0, min_safe_flow_weight=3.5, min_active_flow_weight=3.5),
+    )
+    opt = HydronicMPCOptimizer()
+    t0 = datetime(2026, 12, 14, 23, 0, tzinfo=timezone.utc)
+    fcast = [ForecastStep(t0 + timedelta(hours=h), 2.0, 80.0, "cloudy") for h in range(1, 9)]
+    temps = {"living": 20.8, "kitchen": 20.8, "bedroom": 20.8}
+    targets = {"living": 21.0, "kitchen": 21.0, "bedroom": 21.0}
+    obs = CoupledThermalObserver(cfg, temps)
+
+    # 1) piggyback_only=True while HP is idle -> step_guided_probe returns {}, normal MPC opens cold zones (no deadlock)
+    gp_pb = create_guided_probe(
+        ["living", "kitchen", "bedroom"],
+        {"living": 2.0, "kitchen": 2.0, "bedroom": 2.0},
+        t0.timestamp(),
+        always_on_weight=0.0,
+        min_flow_weight=3.5,
+        piggyback_only=True,
+    )
+    _, acts_idle = step_guided_probe(gp_pb, t0.timestamp() + 300.0, temps, targets, piggyback_heating_active=False)
+    assert acts_idle == {}
+    tel_idle = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps=temps,
+        zone_humidities={},
+        valve_open={"living": False, "kitchen": False, "bedroom": False},
+        compressor_on=False,
+        hp_status="idle",
+        hp_heat_output_w=0.0,
+        flow_in_temp=22.0,
+        flow_out_temp=22.0,
+        outdoor_temp=2.0,
+    )
+    dec_idle = opt.decide(cfg, obs, tel_idle, fcast, {"living": False, "kitchen": False, "bedroom": False}, {}, t0.timestamp(), season_mode="heating", probe_actions=acts_idle)
+    assert any(dec_idle.recommended_valves.values())
+    assert dec_idle.thermal_demand is True
+
+    # 2) piggyback_only=True while HP is heating -> active subset opens (weight >= 3.5), inactive closes
+    _, acts_active = step_guided_probe(gp_pb, t0.timestamp() + 600.0, temps, targets, piggyback_heating_active=True)
+    dec_active = opt.decide(cfg, obs, tel_idle, fcast, {"living": True, "kitchen": True, "bedroom": False}, {}, t0.timestamp(), season_mode="heating", probe_actions=acts_active)
+    assert dec_active.recommended_valves["living"] is True
+    assert dec_active.recommended_valves["kitchen"] is True
+    assert dec_active.recommended_valves["bedroom"] is False
+    open_w = sum(z.hydraulic_weight for z in zones if dec_active.recommended_valves[z.id])
+    assert open_w >= 3.5
+
+    # 3) piggyback_only=False -> opens active subset directly even when HP is idle
+    gp_direct = create_guided_probe(
+        ["living", "kitchen", "bedroom"],
+        {"living": 2.0, "kitchen": 2.0, "bedroom": 2.0},
+        t0.timestamp(),
+        always_on_weight=0.0,
+        min_flow_weight=3.5,
+        piggyback_only=False,
+    )
+    _, acts_direct = step_guided_probe(gp_direct, t0.timestamp() + 300.0, temps, targets, piggyback_heating_active=False)
+    dec_direct = opt.decide(cfg, obs, tel_idle, fcast, {"living": False, "kitchen": False, "bedroom": False}, {}, t0.timestamp(), season_mode="heating", probe_actions=acts_direct)
+    assert dec_direct.recommended_valves["living"] is True
+    assert dec_direct.recommended_valves["kitchen"] is True
+    assert dec_direct.recommended_valves["bedroom"] is False
+
+
+def test_fixed_speed_cycle_start_co_opening_with_mild_weather_headroom():
+    """Fixed-speed HP co-opens ready comfort zones even if 1 commit step pushes peak slightly past high_h."""
+    cfg = _build_test_cfg()
+    # Set pola just below comfort (21.50 - 0.08 = 21.42) with warm slab so 1 commit step nudges peak ~0.04C > high_h (21.65),
+    # while living is calling below lower bound (21.25 < 21.45).
+    obs = CoupledThermalObserver(cfg, {"living": 21.25, "office": 22.2, "pola": 21.42})
+    obs.t_slab = [21.6, 22.3, 21.85]
+    opt = HydronicMPCOptimizer()
+    t0 = datetime(2026, 12, 17, 17, 0, tzinfo=timezone.utc)
+    cur_valves = {"living": False, "office": False, "pola": False}
+    last_chg = {"living": 0.0, "office": 0.0, "pola": 0.0}
+    fc = [ForecastStep(t0 + timedelta(hours=h), 5.0, 80.0, "cloudy") for h in range(1, 9)]
+
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.25, "office": 22.2, "pola": 21.42},
+        zone_humidities={},
+        valve_open=cur_valves,
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=22.0,
+        flow_out_temp=22.0,
+        outdoor_temp=5.0,
+        cloud_coverage_pct=80.0,
+        weather_condition="cloudy",
+    )
+    dec = opt.decide(cfg, obs, tel, fc, cur_valves, last_chg, t0.timestamp(), season_mode="heating")
+    assert dec.recommended_valves["living"] is True
+    assert dec.recommended_valves["pola"] is True
+    assert dec.recommended_valves["office"] is False
+
+
+def _make_dwell_bypass_setup(
+    *,
+    zones: list[ZoneConfig],
+    temps: dict[str, float],
+    slabs: list[float],
+    cur_valves: dict[str, bool],
+    last_change_ago_s: float = 300.0,
+    outdoor_temp: float = 5.0,
+    gains=None,
+    min_safe_flow_weight: float = 0.0,
+    min_safe_flow_mode: str = "always",
+    mid_cycle_close_penalty: float = 0.0,
+    switch_penalty: float = 0.015,
+    always_on_weight: float = 6.0,
+):
+    from engine.models import GainConfig
+
+    cfg = SystemConfig(
+        latitude=51.82,
+        longitude=19.57,
+        zones=zones,
+        gains=gains or [],
+        tuning=TuningConfig(
+            always_on_weight=always_on_weight,
+            min_active_flow_weight=0.0,
+            min_safe_flow_weight=min_safe_flow_weight,
+            min_safe_flow_mode=min_safe_flow_mode,
+            min_dwell_minutes=25,
+            switch_penalty=switch_penalty,
+            mid_cycle_close_penalty=mid_cycle_close_penalty,
+            cold_keep_open_bonus=0.0,
+        ),
+    )
+    t0 = datetime(2026, 12, 20, 18, 0, tzinfo=timezone.utc)
+    obs = CoupledThermalObserver(cfg, temps)
+    obs.t_slab = slabs[:]
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps=temps,
+        zone_humidities={},
+        valve_open=cur_valves,
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=6000.0,
+        flow_in_temp=30.0,
+        flow_out_temp=26.0,
+        outdoor_temp=outdoor_temp,
+        cloud_coverage_pct=90.0,
+        weather_condition="cloudy",
+        heating_cycle_age_s=last_change_ago_s,
+    )
+    fc = [ForecastStep(t0 + timedelta(hours=h), outdoor_temp, 90.0, "cloudy") for h in range(1, 9)]
+    last_chg = {z.id: t0.timestamp() - last_change_ago_s for z in zones}
+    return cfg, obs, tel, fc, last_chg, t0, GainConfig
+
+
+def test_gain_dwell_bypass_fireplace_spike_closes_during_dwell():
+    """Sustained radiant fireplace spike shortly after opening bypasses dwell and reports overheat_guard."""
+    zones = [
+        ZoneConfig(
+            id="living",
+            name="Living",
+            temp_entity="sensor.t_liv",
+            valve_entities=["switch.v_liv"],
+            hydraulic_weight=4.0,
+            c_slab_mj_k=12.0,
+            c_air_mj_k=2.5,
+            g_sa_wk=280.0,
+            u_out_wk=20.0,
+            target_heat_c=21.5,
+        ),
+        ZoneConfig(
+            id="bed",
+            name="Bedroom",
+            temp_entity="sensor.t_bed",
+            valve_entities=["switch.v_bed"],
+            hydraulic_weight=2.0,
+            c_slab_mj_k=7.5,
+            c_air_mj_k=1.2,
+            g_sa_wk=190.0,
+            u_out_wk=12.0,
+            target_heat_c=21.0,
+        ),
+    ]
+    from engine.models import GainConfig
+
+    fireplace = GainConfig(
+        id="fireplace",
+        name="Fireplace",
+        zone_id="living",
+        entity_id="binary_sensor.fireplace",
+        gain_type="state_step",
+        fixed_watts=3500.0,
+        is_radiant=True,
+    )
+    cfg, obs, tel, fc, last_chg, t0, _ = _make_dwell_bypass_setup(
+        zones=zones,
+        temps={"living": 21.45, "bed": 20.9},
+        slabs=[21.9, 21.2],
+        cur_valves={"living": True, "bed": False},
+        gains=[fireplace],
+        mid_cycle_close_penalty=0.5,
+    )
+    opt = HydronicMPCOptimizer()
+    dec = opt.decide(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {"living": True, "bed": False},
+        last_chg,
+        t0.timestamp(),
+        season_mode="heating",
+        gain_watts_now={"fireplace": 3500.0},
+    )
+    assert dec.recommended_valves["living"] is False
+    assert dec.zone_reasons["living"] == "overheat_guard"
+
+
+def test_gain_dwell_bypass_pc_spike_small_office_preventable_overheat():
+    """Sustained 400 W PC load in a small office bypasses dwell when keeping open overheats."""
+    from engine.models import GainConfig
+    from engine.mpc.bounds import build_comfort_bounds, build_heating_context
+    from engine.mpc.rollout import _compute_gain_dwell_bypass
+
+    zones = [
+        ZoneConfig(
+            id="office",
+            name="Office",
+            temp_entity="sensor.t_off",
+            valve_entities=["switch.v_off"],
+            hydraulic_weight=1.5,
+            c_slab_mj_k=4.0,
+            c_air_mj_k=0.8,
+            g_sa_wk=120.0,
+            u_out_wk=8.0,
+            target_heat_c=21.5,
+        ),
+        ZoneConfig(
+            id="living",
+            name="Living",
+            temp_entity="sensor.t_liv",
+            valve_entities=["switch.v_liv"],
+            hydraulic_weight=6.0,
+            c_slab_mj_k=15.0,
+            c_air_mj_k=3.0,
+            g_sa_wk=350.0,
+            u_out_wk=24.0,
+            target_heat_c=21.5,
+        ),
+    ]
+    pc = GainConfig(
+        id="pc",
+        name="Office PC",
+        zone_id="office",
+        entity_id="sensor.pc_power",
+        gain_type="power_sensor",
+        thermal_lag_min=60.0,
+    )
+    cfg, obs, tel, fc, last_chg, t0, _ = _make_dwell_bypass_setup(
+        zones=zones,
+        temps={"office": 21.55, "living": 21.0},
+        slabs=[21.95, 22.0],
+        cur_valves={"office": True, "living": True},
+        gains=[pc],
+    )
+    opt = HydronicMPCOptimizer()
+    t_out_h, q_sol_h, q_int_h, mean_ghi, hrs, pv_h = opt._build_horizon_inputs(
+        cfg, obs, tel, fc, {}, gain_watts_now={"pc": 400.0}
+    )
+    ctx = build_heating_context(
+        cfg,
+        obs,
+        tel,
+        t_out_h,
+        q_sol_h,
+        q_int_h,
+        mean_ghi,
+        hrs,
+        pv_h,
+        False,
+        {"office": True, "living": True},
+        last_chg,
+        t0.timestamp(),
+    )
+    bounds = build_comfort_bounds(ctx)
+    bypass = _compute_gain_dwell_bypass(ctx, bounds)
+    assert bypass[0] is True
+    assert bypass[1] is False
+
+    dec = opt.decide(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {"office": True, "living": True},
+        last_chg,
+        t0.timestamp(),
+        season_mode="heating",
+        gain_watts_now={"pc": 400.0},
+    )
+    assert dec.recommended_valves["office"] is False
+    assert dec.zone_reasons["office"] == "overheat_guard"
+
+
+def test_gain_dwell_bypass_ignores_short_kettle_burst():
+    """High instantaneous power with short learned persistence must NOT bypass dwell."""
+    from engine.gain_persistence import GainPersistenceProfile, SURVIVAL_LAGS_H
+    from engine.models import GainConfig
+    from engine.mpc.bounds import build_comfort_bounds, build_heating_context
+    from engine.mpc.rollout import _compute_gain_dwell_bypass
+
+    zones = [
+        ZoneConfig(
+            id="kitchen",
+            name="Kitchen",
+            temp_entity="sensor.t_kit",
+            valve_entities=["switch.v_kit"],
+            hydraulic_weight=2.0,
+            c_slab_mj_k=6.0,
+            c_air_mj_k=1.2,
+            g_sa_wk=180.0,
+            u_out_wk=10.0,
+            target_heat_c=21.5,
+        ),
+    ]
+    kettle = GainConfig(
+        id="kettle",
+        name="Kettle",
+        zone_id="kitchen",
+        entity_id="sensor.kettle_power",
+        gain_type="power_sensor",
+        thermal_lag_min=5.0,
+    )
+    profile = GainPersistenceProfile(
+        gain_id="kettle",
+        entity_id="sensor.kettle_power",
+        days_observed=14.0,
+        duty_cycle=0.05,
+        p_active_w=2000.0,
+        active_threshold_w=50.0,
+        n_eff=20.0,
+        survival_lags_h=list(SURVIVAL_LAGS_H),
+        survival_probs=[0.01] * len(SURVIVAL_LAGS_H),
+    )
+    cfg, obs, tel, fc, last_chg, t0, _ = _make_dwell_bypass_setup(
+        zones=zones,
+        temps={"kitchen": 21.55},
+        slabs=[22.0],
+        cur_valves={"kitchen": True},
+        gains=[kettle],
+    )
+    opt = HydronicMPCOptimizer()
+    t_out_h, q_sol_h, q_int_h, mean_ghi, hrs, pv_h = opt._build_horizon_inputs(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {},
+        gain_watts_now={"kettle": 2000.0},
+        gain_profiles={"kettle": profile},
+    )
+    ctx = build_heating_context(
+        cfg,
+        obs,
+        tel,
+        t_out_h,
+        q_sol_h,
+        q_int_h,
+        mean_ghi,
+        hrs,
+        pv_h,
+        False,
+        {"kitchen": True},
+        last_chg,
+        t0.timestamp(),
+    )
+    bounds = build_comfort_bounds(ctx)
+    bypass = _compute_gain_dwell_bypass(ctx, bounds)
+    assert bypass == [False]
+
+
+def test_gain_dwell_bypass_ignores_low_background_gain():
+    """A 150 W TV in a large 2.5 MJ/K living room is below the zone-scaled threshold."""
+    from engine.models import GainConfig
+    from engine.mpc.bounds import build_comfort_bounds, build_heating_context
+    from engine.mpc.rollout import _compute_gain_dwell_bypass
+
+    zones = [
+        ZoneConfig(
+            id="living",
+            name="Living",
+            temp_entity="sensor.t_liv",
+            valve_entities=["switch.v_liv"],
+            hydraulic_weight=4.0,
+            c_slab_mj_k=12.0,
+            c_air_mj_k=2.5,
+            g_sa_wk=280.0,
+            u_out_wk=15.0,
+            target_heat_c=21.5,
+        ),
+    ]
+    tv = GainConfig(
+        id="tv",
+        name="TV",
+        zone_id="living",
+        entity_id="sensor.tv_power",
+        gain_type="power_sensor",
+        thermal_lag_min=60.0,
+    )
+    cfg, obs, tel, fc, last_chg, t0, _ = _make_dwell_bypass_setup(
+        zones=zones,
+        temps={"living": 21.6},
+        slabs=[22.2],
+        cur_valves={"living": True},
+        gains=[tv],
+    )
+    opt = HydronicMPCOptimizer()
+    t_out_h, q_sol_h, q_int_h, mean_ghi, hrs, pv_h = opt._build_horizon_inputs(
+        cfg, obs, tel, fc, {}, gain_watts_now={"tv": 150.0}
+    )
+    ctx = build_heating_context(
+        cfg,
+        obs,
+        tel,
+        t_out_h,
+        q_sol_h,
+        q_int_h,
+        mean_ghi,
+        hrs,
+        pv_h,
+        False,
+        {"living": True},
+        last_chg,
+        t0.timestamp(),
+    )
+    bounds = build_comfort_bounds(ctx)
+    assert _compute_gain_dwell_bypass(ctx, bounds) == [False]
+
+
+def test_gain_dwell_bypass_ignores_cold_room_without_overheat():
+    """High sustained gain in a cold room with no predicted overheat does NOT bypass dwell."""
+    from engine.models import GainConfig
+    from engine.mpc.bounds import build_comfort_bounds, build_heating_context
+    from engine.mpc.rollout import _compute_gain_dwell_bypass
+
+    zones = [
+        ZoneConfig(
+            id="living",
+            name="Living",
+            temp_entity="sensor.t_liv",
+            valve_entities=["switch.v_liv"],
+            hydraulic_weight=4.0,
+            c_slab_mj_k=20.0,
+            c_air_mj_k=3.0,
+            g_sa_wk=400.0,
+            u_out_wk=30.0,
+            target_heat_c=22.0,
+        ),
+    ]
+    pc = GainConfig(
+        id="pc",
+        name="Heater",
+        zone_id="living",
+        entity_id="sensor.heater_power",
+        gain_type="state_step",
+        fixed_watts=500.0,
+        thermal_lag_min=60.0,
+    )
+    cfg, obs, tel, fc, last_chg, t0, _ = _make_dwell_bypass_setup(
+        zones=zones,
+        temps={"living": 18.0},
+        slabs=[18.2],
+        cur_valves={"living": True},
+        outdoor_temp=-5.0,
+        gains=[pc],
+    )
+    opt = HydronicMPCOptimizer()
+    t_out_h, q_sol_h, q_int_h, mean_ghi, hrs, pv_h = opt._build_horizon_inputs(
+        cfg, obs, tel, fc, {}, gain_watts_now={"pc": 500.0}
+    )
+    ctx = build_heating_context(
+        cfg,
+        obs,
+        tel,
+        t_out_h,
+        q_sol_h,
+        q_int_h,
+        mean_ghi,
+        hrs,
+        pv_h,
+        False,
+        {"living": True},
+        last_chg,
+        t0.timestamp(),
+    )
+    bounds = build_comfort_bounds(ctx)
+    assert _compute_gain_dwell_bypass(ctx, bounds) == [False]
+
+
+def test_gain_dwell_bypass_keeps_switch_penalty_and_skips_mid_cycle_close_penalty():
+    """_score_candidate_terminal still applies switch_penalty while skipping dwell and mid_cycle_close."""
+    from engine.models import GainConfig
+    from engine.mpc.bounds import build_comfort_bounds, build_heating_context
+    from engine.mpc.rollout import _score_candidate_terminal
+
+    zones = [
+        ZoneConfig(
+            id="office",
+            name="Office",
+            temp_entity="sensor.t_off",
+            valve_entities=["switch.v_off"],
+            hydraulic_weight=2.0,
+            c_slab_mj_k=4.0,
+            c_air_mj_k=0.8,
+            g_sa_wk=120.0,
+            u_out_wk=8.0,
+            target_heat_c=21.5,
+        ),
+    ]
+    cfg, obs, tel, fc, last_chg, t0, _ = _make_dwell_bypass_setup(
+        zones=zones,
+        temps={"office": 21.4},
+        slabs=[21.7],
+        cur_valves={"office": True},
+        switch_penalty=0.05,
+        mid_cycle_close_penalty=0.4,
+    )
+    opt = HydronicMPCOptimizer()
+    t_out_h, q_sol_h, q_int_h, mean_ghi, hrs, pv_h = opt._build_horizon_inputs(
+        cfg, obs, tel, fc, {}, gain_watts_now={}
+    )
+    ctx = build_heating_context(
+        cfg,
+        obs,
+        tel,
+        t_out_h,
+        q_sol_h,
+        q_int_h,
+        mean_ghi,
+        hrs,
+        pv_h,
+        False,
+        {"office": True},
+        last_chg,
+        t0.timestamp(),
+    )
+    bounds = build_comfort_bounds(ctx)
+    close_cost_no_bypass = _score_candidate_terminal(
+        ctx, bounds, [False], [21.5], False, [False], gain_dwell_bypass=[False]
+    )
+    close_cost_bypass = _score_candidate_terminal(
+        ctx, bounds, [False], [21.5], False, [False], gain_dwell_bypass=[True]
+    )
+    # Without bypass: switch_penalty (0.05) + dwell (0.35) + mid_cycle_close (0.40) = 0.80
+    assert abs(close_cost_no_bypass - 0.80) < 1e-9
+    # With bypass: only switch_penalty (0.05)
+    assert abs(close_cost_bypass - 0.05) < 1e-9
+
+
+def test_gain_dwell_bypass_respects_safe_flow_and_avoids_dwell_hold_open_label():
+    """Hard min_safe_flow_weight keeps the valve open and does not mislabel it dwell_hold_open."""
+    from engine.models import GainConfig
+
+    zones = [
+        ZoneConfig(
+            id="living",
+            name="Living",
+            temp_entity="sensor.t_liv",
+            valve_entities=["switch.v_liv"],
+            hydraulic_weight=4.0,
+            c_slab_mj_k=12.0,
+            c_air_mj_k=2.5,
+            g_sa_wk=280.0,
+            u_out_wk=20.0,
+            target_heat_c=21.5,
+        ),
+    ]
+    fireplace = GainConfig(
+        id="fireplace",
+        name="Fireplace",
+        zone_id="living",
+        entity_id="binary_sensor.fireplace",
+        gain_type="state_step",
+        fixed_watts=3500.0,
+        is_radiant=True,
+    )
+    cfg, obs, tel, fc, last_chg, t0, _ = _make_dwell_bypass_setup(
+        zones=zones,
+        temps={"living": 21.55},
+        slabs=[21.9],
+        cur_valves={"living": True},
+        gains=[fireplace],
+        always_on_weight=0.0,
+        min_safe_flow_weight=4.0,
+        min_safe_flow_mode="always",
+    )
+    opt = HydronicMPCOptimizer()
+    dec = opt.decide(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {"living": True},
+        last_chg,
+        t0.timestamp(),
+        season_mode="heating",
+        gain_watts_now={"fireplace": 3500.0},
+    )
+    assert dec.recommended_valves["living"] is True
+    assert dec.zone_reasons["living"] == "min_safe_flow_hold"
+
+
 
 
 

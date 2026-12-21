@@ -1,11 +1,11 @@
 # Hydronic Coupled MPC
 
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-41BDF5.svg)](https://github.com/hacs/integration)
-[![Version](https://img.shields.io/badge/version-v0.1.0-blue.svg)](https://github.com/Bawt818/ha-hydronic-mpc)
+[![Version](https://img.shields.io/badge/version-v0.2.0-blue.svg)](https://github.com/Bawt818/ha-hydronic-mpc)
 [![License](https://img.shields.io/badge/License-Apache_2.0-green.svg)](LICENSE)
 
 > [!WARNING]
-> **Early Development (`v0.1.0`):** This integration is under active development and has not yet been thoroughly field-tested across diverse installations. It has primarily been developed and validated on a single fixed-speed ground-source heat pump (Luxtronik) with hydronic underfloor heating and always-open bathroom/hallway loops. Configuration options, entity schemas, and controller behavior may still change. Always start in **Shadow Mode** (enabled by default) before allowing live valve or heat-pump control.
+> **Early Development (`v0.2.0`):** This integration is under active development and has not yet been thoroughly field-tested across diverse installations. It has primarily been developed and validated on a single fixed-speed ground-source heat pump (Luxtronik) with hydronic underfloor heating and always-open bathroom/hallway loops. Configuration options, entity schemas, and controller behavior may still change. Always start in **Shadow Mode** (enabled by default) before allowing live valve or heat-pump control.
 
 Centralized **Model Predictive Control (MPC)** custom integration for Home Assistant, designed for hydronic underfloor heating (UFH) and optional passive and active cooling.
 
@@ -45,9 +45,10 @@ flowchart LR
 - **Shadow Mode First:** Starts in read-only Shadow Mode, publishing recommended valves (`binary_sensor`), zone climates (`climate`), and full diagnostics without toggling any physical relays or heat-pump settings.
 - **Unified Scheduling & Presets:** Auto-discovers enabled **HACS Scheduler Card** schedules targeting zone climates, supports native Home Assistant `schedule.*` helpers, and exposes per-zone `Comfort` / `Eco` temperature `number` entities.
 - **Adaptive Cold-Weather Setback & Morning Solar Forgiveness:** Scales night/Eco setbacks in freezing weather (configurable per zone) and avoids unnecessary morning heating when solar gain is about to warm the room.
-- **Daytime PV Pre-Charging:** Stores surplus PV energy in the concrete slab within configurable per-zone temperature caps.
+- **Daytime PV Pre-Charging & Dynamic Pricing:** Stores surplus PV energy or cheap off-peak/spot electricity in the concrete slab within configurable temperature caps, and coasts through expensive price peaks.
 - **Optional Heat-Pump Curve Nudging:** Bounded adjustment of the heat pump's target curve offset for mild-weather overheat suppression, PV pre-charge boost, and brine-drop long-cycle trimming—protected by daily write budgets, cooldowns, and hysteresis.
 - **Passive & Active Cooling + Dew-Point Guard:** Supports passive brine cooling and active ASHP cooling with optional per-zone dew-point condensation lockout and PV pre-cool bias.
+- **Anti-Seize Valve Exercise:** Automatically pulses idle zone valves weekly during summer (5 min default) to prevent stuck manifold pins, while strictly skipping active cooling and defrost.
 - **Radiant Heat Sources (Fireplace / Stove):** Optional radiant internal gains with slab/air split, 45-minute thermal-tail EMA, and operative-temperature MRT boost.
 - **Built-In Diagnostics Export:** Native Home Assistant *Download diagnostics* JSON snapshot (with coordinates redacted) for fast troubleshooting.
 
@@ -55,13 +56,13 @@ flowchart LR
 
 ## Current Status, Limitations & Roadmap
 
-### What Works Today (`v0.1.0`)
+### What Works Today (`v0.2.0`)
 
-- **Fixed-speed (On/Off) and inverter (modulating) heat pumps** (GSHP and ASHP—including inverter modulation-floor hydraulic relaxation, 4-tier live thermal-output estimation, ASHP defrost handling, hourly outdoor COP shifting, and active/passive cooling with dew-point guard) in **no-buffer (direct)** or **series return-buffer** hydraulic layouts.
+- **Fixed-speed (On/Off) and inverter (modulating) heat pumps** (GSHP and ASHP—including two-regime inverter control with low-load batching fallback, Regime A hydraulic slew-rate smoothing & emitter-area COP penalty, temperature-scaled ASHP `P_min`, 4-tier live thermal-output estimation, ASHP defrost flow floor & frosting-aware boost capping, unified COP × dynamic-price thermal-cost shifting, optional direct target water-temp control, and active/passive cooling with dew-point guard) in **no-buffer (direct)** or **series return-buffer** hydraulic layouts.
 - **Systems with Always-Open Zones (AOZ)** (recommended) as well as **0-AOZ installations** using software minimum-flow protection (`min_safe_flow_weight`, `always` / `when_active` modes), a Hub **`Thermal Demand`** binary sensor, and bounded bidirectional curve-offset tracking when `always_on_weight = 0`.
 - **Mixed-control installations** via **Uncontrolled Zones**—externally managed rooms (wall thermostat / TRV with a `switch`, `binary_sensor`, or `climate` entity) whose live open/closed hydraulic weights are tracked for accurate EKF power sharing and soft small-zone batching without MPC actuating them.
 - Initial thermal parameter estimation from floor area and finish, combined with **built-in historical Auto-Calibration** (`Configure → Auto-Calibrate Model from History` / `hydronic_mpc.calibrate_model`) and bounded online EKF adaptation (`u_out_scale`, `solar_mult`).
-- Full UI config & options flows, Shadow Mode, scheduling, PV pre-charging, optional curve nudging, brine-drop trim, post-DHW alignment, and passive cooling + dew-point guard.
+- Full UI config & options flows, Shadow Mode, scheduling, PV pre-charging, dynamic electricity pricing (forecast & binary tariffs), optional curve nudging, brine-drop trim, post-DHW alignment, and passive cooling + dew-point guard.
 
 ### Known Limitations & Planned Before Stable Release
 
@@ -96,6 +97,93 @@ flowchart LR
 
 > [!NOTE]
 > Requires **Home Assistant 2024.10.0** or newer. After installation, follow the [Getting Started & Shadow Mode Checklist](docs/getting-started.md) before disabling Shadow Mode.
+
+---
+
+## Dashboard Example (ApexCharts Card)
+
+If you have the [ApexCharts Card](https://github.com/RomRider/apexcharts-card) installed via HACS, paste this card into a dashboard to plot **Operative Temp**, **Effective Lower/Upper Target**, **Simulated Slab Temp**, the 8-hour **MPC Forecast** (populated in heating mode), and **Valve State** on one timeline. Replace `living_room` with your zone slug.
+
+```yaml
+type: custom:apexcharts-card
+header:
+  show: true
+  title: Living Room — Hydronic MPC
+graph_span: 24h
+span:
+  end: hour
+  offset: +8h
+now:
+  show: true
+  label: Now
+yaxis:
+  - id: temp
+    decimals: 1
+    apex_config:
+      title:
+        text: °C
+  - id: valve
+    show: false
+    min: 0
+    max: 1
+series:
+  - entity: sensor.mpc_living_room_operative_temperature
+    name: Operative Temp
+    yaxis_id: temp
+    extend_to: now
+    stroke_width: 2
+    color: "#3b82f6"
+  - entity: climate.mpc_living_room
+    name: Effective Upper Target
+    attribute: effective_upper_target_c
+    yaxis_id: temp
+    curve: stepline
+    extend_to: now
+    stroke_width: 1.5
+    stroke_dash: 3
+    color: "#10b981"
+  - entity: climate.mpc_living_room
+    name: Effective Lower Target
+    attribute: effective_lower_target_c
+    yaxis_id: temp
+    curve: stepline
+    extend_to: now
+    stroke_width: 1.5
+    stroke_dash: 3
+    color: "#14b8a6"
+  - entity: sensor.mpc_living_room_slab_temperature
+    name: Simulated Slab Temp
+    yaxis_id: temp
+    extend_to: now
+    stroke_width: 2
+    color: "#f59e0b"
+  - entity: sensor.mpc_living_room_mpc_forecast
+    name: MPC Forecast
+    yaxis_id: temp
+    extend_to: false
+    stroke_width: 2
+    stroke_dash: 5
+    color: "#8b5cf6"
+    show:
+      in_header: false
+      legend_value: false
+    data_generator: |
+      const fc = entity.attributes.forecast || [];
+      return fc.map((p) => [new Date(p.datetime).getTime(), p.temperature]);
+  - entity: binary_sensor.mpc_living_room_recommended_valve
+    name: Valve State
+    yaxis_id: valve
+    type: area
+    curve: stepline
+    extend_to: now
+    stroke_width: 0
+    opacity: 0.18
+    color: "#ef4444"
+    show:
+      in_header: false
+      legend_value: false
+    transform: "return x === 'on' ? 1 : 0;"
+```
 
 ---
 

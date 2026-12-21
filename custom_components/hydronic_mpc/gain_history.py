@@ -1,7 +1,7 @@
 """Home Assistant Recorder loader for per-source internal heat gain persistence."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 import logging
 import math
@@ -18,6 +18,7 @@ from .calibration import (
 from .engine.gain_persistence import (
     GainPersistenceProfile,
     learn_gain_persistence_profile,
+    learn_gain_release_tau_s,
 )
 from .engine.models import GainConfig
 from .engine.mpc.horizon import resolve_local_tz
@@ -25,6 +26,7 @@ from .telemetry import UNAVAILABLE_STATES
 
 _LOGGER = logging.getLogger(__name__)
 _BIN_S = 1800.0
+_TAU_BIN_S = 300.0
 _RAW_LOOKBACK_DAYS = 14
 
 
@@ -34,8 +36,10 @@ def _bin_power_points(
     *,
     convert_kw: bool,
     assume_kw: bool,
+    bin_s: float = _BIN_S,
+    clamp_nonneg: bool = True,
 ) -> list[float | None]:
-    """Compute time-weighted 30-min bin averages (W) from raw state transitions."""
+    """Compute time-weighted bin averages from raw numeric state transitions."""
     n_bins = len(grid_ts)
     out: list[float | None] = [None] * n_bins
     if not pts or n_bins == 0:
@@ -58,8 +62,9 @@ def _bin_power_points(
             str(attrs.get("unit_of_measurement", "")),
             convert_kw=convert_kw,
             assume_kw=assume_kw,
+            guess_kw=False,
         )
-        events.append((ts, max(0.0, w)))
+        events.append((ts, max(0.0, w) if clamp_nonneg else w))
 
     if not events:
         return out
@@ -70,7 +75,7 @@ def _bin_power_points(
     cur_val: float | None = None
 
     for bi, bin_start in enumerate(grid_ts):
-        bin_end = bin_start + _BIN_S
+        bin_end = bin_start + bin_s
         while ev_idx < n_ev and events[ev_idx][0] <= bin_start:
             cur_val = events[ev_idx][1]
             ev_idx += 1
@@ -111,8 +116,10 @@ def _bin_state_step_points(
     grid_ts: list[float],
     active_states: Sequence[str],
     active_watts: float,
+    *,
+    bin_s: float = _BIN_S,
 ) -> list[float | None]:
-    """Compute 30-min binned Watts from state_step entity state transitions."""
+    """Compute binned Watts from state_step entity state transitions."""
     n_bins = len(grid_ts)
     out: list[float | None] = [None] * n_bins
     if not pts or n_bins == 0:
@@ -136,7 +143,7 @@ def _bin_state_step_points(
     cur_on: bool | None = None
 
     for bi, bin_start in enumerate(grid_ts):
-        bin_end = bin_start + _BIN_S
+        bin_end = bin_start + bin_s
         while ev_idx < n_ev and events[ev_idx][0] <= bin_start:
             cur_on = events[ev_idx][1]
             ev_idx += 1
@@ -204,6 +211,7 @@ def _overlay_hourly_statistics(
                 str(row.get("unit_of_measurement") or ""),
                 convert_kw=convert_kw,
                 assume_kw=assume_kw,
+                guess_kw=False,
             ),
         )
         base_idx = int(round((t_stat - start_ts) / _BIN_S))
@@ -229,6 +237,8 @@ async def async_refresh_gain_profiles(
     local_tz_name: str | None = None,
     lookback_days: int = 21,
     now_utc: datetime | None = None,
+    zone_dbias_eids: Mapping[str, str] | None = None,
+    existing_profiles: Mapping[str, GainPersistenceProfile] | None = None,
 ) -> dict[str, GainPersistenceProfile]:
     """Query HA Recorder and learn per-gain persistence profiles."""
     if not gains:
@@ -258,9 +268,11 @@ async def async_refresh_gain_profiles(
     raw_start_dt = datetime.fromtimestamp(end_ts - raw_days * 86400.0, tz=timezone.utc)
     end_snap_dt = datetime.fromtimestamp(end_ts, tz=timezone.utc)
 
-    all_eids = sorted({g.entity_id for g in gains if g.entity_id})
-    if not all_eids:
+    gain_eids = sorted({g.entity_id for g in gains if g.entity_id})
+    if not gain_eids:
         return {}
+    dbias_eids = sorted({eid for eid in (zone_dbias_eids or {}).values() if eid})
+    all_eids = sorted(set(gain_eids) | set(dbias_eids))
     power_eids = sorted(
         {g.entity_id for g in gains if g.gain_type == "power_sensor" and g.entity_id}
     )
@@ -347,5 +359,89 @@ async def async_refresh_gain_profiles(
             local_tz=local_tz,
             updated_ts=updated_ts,
         )
+
+    if zone_dbias_eids and profiles:
+        raw_start_ts = end_ts - raw_days * 86400.0
+        n_tau_bins = int(round((end_ts - raw_start_ts) / _TAU_BIN_S))
+        tau_grid_ts = [raw_start_ts + i * _TAU_BIN_S for i in range(n_tau_bins)]
+        raw_watts_5m: dict[str, list[float | None]] = {}
+        for g in gains:
+            if not g.entity_id:
+                continue
+            pts = points_by_entity.get(g.entity_id, [])
+            if not pts:
+                continue
+            if g.gain_type == "power_sensor":
+                is_kw = _entity_is_kw(hass, g.entity_id, pts)
+                b5 = _bin_power_points(
+                    pts, tau_grid_ts, convert_kw=True, assume_kw=is_kw, bin_s=_TAU_BIN_S
+                )
+                eff = max(0.0, float(g.efficiency))
+                raw_watts_5m[g.id] = [(v * eff) if v is not None else None for v in b5]
+            else:
+                active_w = max(0.0, float(g.fixed_watts) * float(g.efficiency))
+                raw_watts_5m[g.id] = _bin_state_step_points(
+                    pts, tau_grid_ts, g.active_states, active_w, bin_s=_TAU_BIN_S
+                )
+
+        dbias_5m: dict[str, list[float | None]] = {}
+        for zid, db_eid in zone_dbias_eids.items():
+            db_pts = points_by_entity.get(db_eid, [])
+            if db_pts:
+                dbias_5m[zid] = _bin_power_points(
+                    db_pts,
+                    tau_grid_ts,
+                    convert_kw=False,
+                    assume_kw=False,
+                    bin_s=_TAU_BIN_S,
+                    clamp_nonneg=False,
+                )
+
+        for gain in gains:
+            prof = profiles.get(gain.id)
+            if prof is None or gain.thermal_lag_min is not None:
+                continue
+            db_series = dbias_5m.get(gain.zone_id)
+            g_series = raw_watts_5m.get(gain.id)
+            if db_series is None or g_series is None:
+                continue
+            other_series = [0.0] * n_tau_bins
+            for og in gains:
+                if og.id == gain.id:
+                    continue
+                if og.zone_id != gain.zone_id and og.secondary_zone_id != gain.zone_id:
+                    continue
+                o_vals = raw_watts_5m.get(og.id)
+                if o_vals is None:
+                    continue
+                o_frac = max(0.0, min(1.0, og.secondary_fraction))
+                o_share = (
+                    o_frac
+                    if og.secondary_zone_id == gain.zone_id
+                    else ((1.0 - o_frac) if og.secondary_zone_id else 1.0)
+                )
+                for k in range(n_tau_bins):
+                    val = o_vals[k]
+                    if val is not None:
+                        other_series[k] += val * o_share
+            g_share = (
+                (1.0 - max(0.0, min(1.0, gain.secondary_fraction)))
+                if gain.secondary_zone_id
+                else 1.0
+            )
+            prev_prof = existing_profiles.get(gain.id) if existing_profiles else None
+            learned_tau, n_ev = learn_gain_release_tau_s(
+                gain,
+                tau_grid_ts,
+                g_series,
+                db_series,
+                other_zone_watts_series=other_series,
+                step_s=_TAU_BIN_S,
+                active_threshold_w=prof.active_threshold_w,
+                share=g_share,
+                prev_tau_s=prev_prof.learned_tau_release_s if prev_prof else None,
+            )
+            prof.learned_tau_release_s = learned_tau
+            prof.tau_release_n_events = n_ev
 
     return profiles

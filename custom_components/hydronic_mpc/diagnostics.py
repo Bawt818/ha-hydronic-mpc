@@ -78,6 +78,30 @@ async def async_get_config_entry_diagnostics(
             "zone_hvac_modes": coordinator.zone_hvac_modes,
             "zone_schedule_sources": coordinator.zone_schedule_sources,
             "zone_next_schedule_change": coordinator.zone_next_schedule_change,
+            "zone_probes": {
+                zid: st.to_dict()
+                for zid, st in getattr(coordinator, "zone_probes", {}).items()
+            },
+            "guided_probe": (
+                coordinator.guided_probe.to_dict()
+                if getattr(coordinator, "guided_probe", None) is not None
+                else None
+            ),
+            "fallback": {
+                "consecutive_solver_errors": getattr(
+                    coordinator, "_consecutive_solver_errors", 0
+                ),
+                "last_solver_error": getattr(coordinator, "_last_solver_error", None),
+                "last_solver_error_utc": getattr(
+                    coordinator, "_last_solver_error_utc", None
+                ),
+                "active_notification_key": getattr(
+                    coordinator, "_active_fallback_notification_key", None
+                ),
+                "last_known_zone_temps": getattr(
+                    coordinator, "_last_known_zone_temps", {}
+                ),
+            },
         }
     )
     payload["heat_source_profile"] = _json_safe(
@@ -92,6 +116,8 @@ async def async_get_config_entry_diagnostics(
     payload["calibration"] = {
         "has_backup": coordinator.calibration_backup is not None,
         "last_calibration_meta": _json_safe(coordinator.last_calibration_meta),
+        "golden_episodes": _json_safe(coordinator.episode_library_summary()),
+        "drift": _json_safe(coordinator.drift_summary()),
     }
 
     data = getattr(coordinator, "data", None)

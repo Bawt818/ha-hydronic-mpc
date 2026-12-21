@@ -10,6 +10,9 @@ from typing import Any
 from .comfort import clamp
 from .models import GainConfig
 
+# v2 invalidates pre-fix profiles potentially scaled by the legacy kW-guessing heuristic.
+GAIN_PROFILE_SCHEMA_VERSION = 2
+
 PRIOR_TAU_MIN_H = 0.35
 PRIOR_TAU_MAX_H = 4.0
 PRIOR_P_REF_W = 150.0
@@ -30,6 +33,27 @@ _MAX_EPISODE_CAP_H = 4.0
 _ALWAYS_ON_DUTY_THRESH = 0.60
 _POWER_ACTIVE_FLOOR_MIN_W = 15.0
 _POWER_ACTIVE_FLOOR_MAX_W = 50.0
+
+DEFAULT_POWER_GAIN_TAU_S = 1200.0
+DEFAULT_RADIANT_GAIN_TAU_S = 2700.0
+TAU_RELEASE_MIN_S = 300.0
+TAU_RELEASE_MAX_S = 14400.0
+TAU_RELEASE_GRID_S: tuple[float, ...] = (
+    300.0,
+    600.0,
+    900.0,
+    1200.0,
+    1800.0,
+    2700.0,
+    3600.0,
+    5400.0,
+    7200.0,
+    10800.0,
+    14400.0,
+)
+TAU_RELEASE_MIN_EVENTS = 4
+TAU_RELEASE_MIN_IMPROVEMENT = 0.10
+TAU_RELEASE_MIN_PEAK_W = 100.0
 
 
 @dataclass
@@ -54,6 +78,9 @@ class GainPersistenceProfile:
     weekday_days: float = 0.0
     weekend_days: float = 0.0
     updated_ts: float = 0.0
+    learned_tau_release_s: float | None = None
+    tau_release_n_events: int = 0
+    schema_version: int = GAIN_PROFILE_SCHEMA_VERSION
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -75,6 +102,13 @@ class GainPersistenceProfile:
             "weekday_days": round(self.weekday_days, 3),
             "weekend_days": round(self.weekend_days, 3),
             "updated_ts": float(self.updated_ts),
+            "learned_tau_release_s": (
+                round(self.learned_tau_release_s, 1)
+                if self.learned_tau_release_s is not None
+                else None
+            ),
+            "tau_release_n_events": int(self.tau_release_n_events),
+            "schema_version": int(self.schema_version),
         }
 
     @classmethod
@@ -89,6 +123,15 @@ class GainPersistenceProfile:
         probs = [float(x) for x in (data.get("survival_probs") or [])]
         if len(probs) != len(lags):
             probs = []
+        raw_tau = data.get("learned_tau_release_s")
+        learned_tau: float | None = None
+        if raw_tau is not None:
+            try:
+                tau_f = float(raw_tau)
+                if math.isfinite(tau_f) and tau_f > 0.0:
+                    learned_tau = clamp(tau_f, TAU_RELEASE_MIN_S, TAU_RELEASE_MAX_S)
+            except (TypeError, ValueError):
+                pass
         return cls(
             gain_id=str(data["gain_id"]),
             entity_id=str(data.get("entity_id", "")),
@@ -108,7 +151,199 @@ class GainPersistenceProfile:
             weekday_days=max(0.0, float(data.get("weekday_days", 0.0))),
             weekend_days=max(0.0, float(data.get("weekend_days", 0.0))),
             updated_ts=float(data.get("updated_ts", 0.0)),
+            learned_tau_release_s=learned_tau,
+            tau_release_n_events=max(0, int(data.get("tau_release_n_events", 0))),
+            schema_version=int(data.get("schema_version", 1)),
         )
+
+
+def default_release_tau_s(gain: GainConfig) -> float:
+    """Return default thermal release time constant (seconds) for an internal gain."""
+    if gain.thermal_lag_min is not None:
+        return max(0.0, float(gain.thermal_lag_min) * 60.0)
+    if gain.is_radiant:
+        return DEFAULT_RADIANT_GAIN_TAU_S
+    if gain.gain_type == "power_sensor":
+        return DEFAULT_POWER_GAIN_TAU_S
+    return 0.0
+
+
+def effective_release_tau_s(
+    gain: GainConfig, profile: GainPersistenceProfile | None
+) -> float:
+    """Return effective thermal release time constant (seconds): manual > learned > default."""
+    if gain.thermal_lag_min is not None:
+        return max(0.0, float(gain.thermal_lag_min) * 60.0)
+    if profile is not None and profile.learned_tau_release_s is not None:
+        return clamp(
+            float(profile.learned_tau_release_s), TAU_RELEASE_MIN_S, TAU_RELEASE_MAX_S
+        )
+    return default_release_tau_s(gain)
+
+
+def _ema_series(
+    raw_watts_series: list[float | None], tau_s: float, step_s: float
+) -> list[float]:
+    """Compute energy-conserving first-order thermal reservoir output series (W)."""
+    if not raw_watts_series:
+        return []
+    alpha = 1.0 - math.exp(-max(1.0, step_s) / tau_s) if tau_s >= 60.0 else 1.0
+    out: list[float] = []
+    state: float | None = None
+    for val in raw_watts_series:
+        p = max(0.0, float(val)) if (val is not None and math.isfinite(val)) else 0.0
+        if state is None:
+            state = p
+        else:
+            state = state + alpha * (p - state)
+        out.append(state)
+    return out
+
+
+def learn_gain_release_tau_s(
+    gain: GainConfig,
+    timestamps_utc: list[float],
+    raw_watts_series: list[float | None],
+    zone_dbias_series: list[float | None],
+    *,
+    other_zone_watts_series: list[float] | None = None,
+    step_s: float = 300.0,
+    active_threshold_w: float = 15.0,
+    share: float = 1.0,
+    prev_tau_s: float | None = None,
+) -> tuple[float | None, int]:
+    """Learn per-source thermal release lag (seconds) from isolated d_bias residuals."""
+    n = min(len(timestamps_utc), len(raw_watts_series), len(zone_dbias_series))
+    if n < 16 or share <= 1e-6:
+        return prev_tau_s, 0
+
+    tau_ref = (
+        float(prev_tau_s)
+        if (prev_tau_s is not None and math.isfinite(prev_tau_s) and prev_tau_s > 0.0)
+        else default_release_tau_s(gain)
+    )
+    pre_bins = max(4, int(round(1800.0 / step_s)))
+    post_bins = max(6, int(round(10800.0 / step_s)))
+    bridge_bins = max(1, int(round(900.0 / step_s)))
+
+    raw_clean = [
+        max(0.0, float(v)) if (v is not None and math.isfinite(v)) else 0.0
+        for v in raw_watts_series[:n]
+    ]
+    active = [w >= active_threshold_w for w in raw_clean]
+    # Bridge short gaps (<= 15 min) within an active appliance episode
+    bridged = active[:]
+    idx = 0
+    while idx < n:
+        if bridged[idx]:
+            idx += 1
+            continue
+        if idx > 0 and bridged[idx - 1]:
+            end_gap = idx
+            while end_gap < n and not bridged[end_gap] and (end_gap - idx) <= bridge_bins:
+                end_gap += 1
+            if end_gap < n and bridged[end_gap] and (end_gap - idx) <= bridge_bins:
+                for k in range(idx, end_gap):
+                    bridged[k] = True
+                idx = end_gap
+                continue
+        idx += 1
+
+    # Extract raw (start, end) spans
+    spans: list[tuple[int, int]] = []
+    i = 0
+    while i < n:
+        if bridged[i]:
+            s = i
+            while i < n and bridged[i]:
+                i += 1
+            spans.append((s, i))
+        else:
+            i += 1
+
+    events: list[tuple[int, int, float]] = []
+    for s_idx, (t_start, t_end) in enumerate(spans):
+        if t_start < pre_bins:
+            continue
+        if any(active[k] for k in range(t_start - pre_bins, t_start)):
+            continue
+        peak_w = max(raw_clean[t_start:t_end], default=0.0) * share
+        if peak_w < TAU_RELEASE_MIN_PEAK_W:
+            continue
+        next_start = spans[s_idx + 1][0] if (s_idx + 1) < len(spans) else n
+        eval_end = min(n, t_end + post_bins, next_start)
+        if eval_end <= t_start:
+            continue
+        if other_zone_watts_series is not None:
+            if any(
+                other_zone_watts_series[k] > 50.0
+                for k in range(t_start, min(eval_end, len(other_zone_watts_series)))
+            ):
+                continue
+        pre_db = [
+            float(zone_dbias_series[k])
+            for k in range(t_start - pre_bins, t_start)
+            if zone_dbias_series[k] is not None and math.isfinite(zone_dbias_series[k])
+        ]
+        if len(pre_db) < 3:
+            continue
+        eval_valid = sum(
+            1
+            for k in range(t_start, eval_end)
+            if zone_dbias_series[k] is not None and math.isfinite(zone_dbias_series[k])
+        )
+        if eval_valid < 4:
+            continue
+        base_db = statistics.median(pre_db)
+        events.append((t_start, eval_end, base_db))
+
+    if len(events) < TAU_RELEASE_MIN_EVENTS:
+        return prev_tau_s, len(events)
+
+    ref_ema = _ema_series(raw_watts_series[:n], tau_ref, step_s)
+    sse_ref = 0.0
+    for t_start, eval_end, base_db in events:
+        for k in range(t_start, eval_end):
+            db = zone_dbias_series[k]
+            if db is None or not math.isfinite(db):
+                continue
+            diff = float(db) - base_db
+            sse_ref += diff * diff
+
+    if sse_ref <= 1e-6:
+        return prev_tau_s, len(events)
+
+    best_tau = tau_ref
+    best_sse = sse_ref
+    for cand_tau in TAU_RELEASE_GRID_S:
+        cand_ema = _ema_series(raw_watts_series[:n], cand_tau, step_s)
+        sse = 0.0
+        for t_start, eval_end, base_db in events:
+            for k in range(t_start, eval_end):
+                db = zone_dbias_series[k]
+                if db is None or not math.isfinite(db):
+                    continue
+                err = (float(db) - base_db) - share * (cand_ema[k] - ref_ema[k])
+                sse += err * err
+        if sse < best_sse:
+            best_sse = sse
+            best_tau = cand_tau
+
+    if best_sse > (1.0 - TAU_RELEASE_MIN_IMPROVEMENT) * sse_ref:
+        return prev_tau_s, len(events)
+
+    anchor = (
+        clamp(tau_ref, TAU_RELEASE_MIN_S, TAU_RELEASE_MAX_S)
+        if tau_ref >= TAU_RELEASE_MIN_S
+        else DEFAULT_POWER_GAIN_TAU_S
+    )
+    w = min(0.5, len(events) / (len(events) + 6.0))
+    new_tau = clamp(
+        math.exp((1.0 - w) * math.log(anchor) + w * math.log(best_tau)),
+        TAU_RELEASE_MIN_S,
+        TAU_RELEASE_MAX_S,
+    )
+    return round(new_tau, 1), len(events)
 
 
 def power_prior_tau_h(p_rep_w: float) -> float:
@@ -469,6 +704,10 @@ def forecast_gain_watts(
             )
         else:
             w_live = live_w * surv
+        tau_rel_h = effective_release_tau_s(gain, profile) / 3600.0
+        if tau_rel_h > 1e-3:
+            w_tail = live_w * math.exp(-max(0.0, float(lag_h)) / tau_rel_h)
+            w_live = max(w_live, w_tail)
 
     w_hab = (
         habitual_expected_watts(profile, step_local_dt, lag_h, currently_active)
