@@ -54,7 +54,7 @@ calibrate_model:
         boolean:
     fit_thermal_mass:
       name: Fit Slab & Air Thermal Mass
-      description: Recommended (on by default): fine-tunes C_slab, C_air, and G_sa within ±25% of floor-area priors.
+      description: "Recommended (on by default): fine-tunes C_slab, C_air, and G_sa within ±25% of floor-area priors."
       default: true
       selector:
         boolean:
