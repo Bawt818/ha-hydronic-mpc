@@ -87,7 +87,7 @@ Hydronic Coupled MPC creates **one central Hub device** and **one Device per con
 | `mid_cycle_hold` | Open | Kept open while the heat pump is mid-cycle (`mid_cycle_close_penalty`) to avoid sudden hydraulic pressure jumps before reaching the upper deadband. |
 | `dwell_hold_open` | Open | Recently opened and held open until `min_dwell_minutes` elapses. |
 | `at_target` | Closed | Operative temperature is comfortably at or above target. |
-| `overheat_guard` | Closed | Predicted 6-hour coasting peak (e.g., incoming sun or warm slab) exceeds the upper comfort bound; closed proactively to prevent overheating. |
+| `overheat_guard` | Closed | Predicted 6-hour peak (e.g., incoming sun, warm slab, or a sustained high internal heat gain) exceeds the upper comfort bound; closed proactively to prevent overheating (bypassing `min_dwell_minutes` and `mid_cycle_close_penalty` for sustained internal-gain spikes). |
 | `night_coast_down` | Closed | Coasting smoothly into or holding an Eco/night setback period while operative temperature is above the effective Eco floor. |
 | `day_deferral` | Closed | Legacy 3-phase daytime schedule holding at or above the Eco floor until PV surplus or the synchronized afternoon ramp-up. |
 | `peak_price_coast` | Closed | Electricity is currently expensive and the room is coasting within its comfort band above the lower bound. |
