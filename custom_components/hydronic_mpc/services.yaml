@@ -53,9 +53,9 @@ calibrate_model:
       selector:
         boolean:
     fit_thermal_mass:
-      name: Fit Slab & Air Thermal Mass (Advanced)
-      description: Optional fine-tuning (±25%) of C_slab, C_air, and G_sa around floor-area priors; off by default to avoid scale degeneracy with hydraulic weights.
-      default: false
+      name: Fit Slab & Air Thermal Mass
+      description: Recommended (on by default): fine-tunes C_slab, C_air, and G_sa within ±25% of floor-area priors.
+      default: true
       selector:
         boolean:
     fit_couplings:
@@ -77,10 +77,10 @@ calibrate_model:
       selector:
         boolean:
     exclude_high_watt_gains:
-      name: Exclude High-Wattage State-Step Gains (+6h Cooldown)
+      name: Exclude High-Wattage State-Step Gains (+18h Cooldown)
       description: >-
         Mask periods where high-wattage fixed-step gains (>= 1500 W, e.g. fireplace or wood stove)
-        are active plus a 6-hour thermal cooldown tail so unmodeled burn variance does not distort UFH parameters.
+        are active plus an 18-hour per-zone thermal cooldown tail so unmodeled burn variance does not distort UFH parameters.
       default: true
       selector:
         boolean:

@@ -377,7 +377,11 @@ def test_aoz_zero_normalizes_weights_and_improves_fit():
     guess_cfg.zones[1].hydraulic_weight = 3.75
     guess_cfg.zones[0].u_out_wk = 40.0
 
-    res = fit_thermal_model(guess_cfg, ds, CalibrationOptions(n_iters=140, learning_rate=0.06))
+    res = fit_thermal_model(
+        guess_cfg,
+        ds,
+        CalibrationOptions(n_iters=140, learning_rate=0.06, fit_thermal_mass=False),
+    )
     assert res.success is True
     assert res.improved is True
     total_w = sum(z.hydraulic_weight for z in res.fitted_zones)
@@ -483,7 +487,7 @@ def test_nonnegative_base_gain_relative_coupling_bounds_and_bound_warnings():
     res = fit_thermal_model(
         guess_cfg,
         ds,
-        CalibrationOptions(n_iters=100, learning_rate=0.08),
+        CalibrationOptions(n_iters=100, learning_rate=0.08, fit_thermal_mass=False),
     )
     assert res.success is True
     # base_gain_w must never go negative
@@ -498,7 +502,8 @@ def test_nonnegative_base_gain_relative_coupling_bounds_and_bound_warnings():
     # param_diffs includes c_air_mj_k and g_sa_wk
     zd0 = res.param_diffs["zones"][0]
     assert "c_air_mj_k" in zd0 and "g_sa_wk" in zd0
-    # fit_thermal_mass defaults to False so C_slab/C_air/G_sa stay unchanged
+    # fit_thermal_mass defaults to True; when explicitly False, C_slab/C_air/G_sa stay unchanged
+    assert CalibrationOptions().fit_thermal_mass is True
     assert res.fitted_zones[0].c_slab_mj_k == guess_cfg.zones[0].c_slab_mj_k
     # Pass-through link is capped physically relative to prior & source loop
     for lnk in res.fitted_zones[1].pass_through_links:

@@ -57,7 +57,7 @@ class CalibrationOptions:
     """User-configurable calibration settings and optimizer hyperparameters."""
 
     fit_hydraulic_weights: bool = True
-    fit_thermal_mass: bool = False
+    fit_thermal_mass: bool = True
     fit_couplings: bool = True
     fit_pass_through: bool = True
     fit_solar: bool = True
