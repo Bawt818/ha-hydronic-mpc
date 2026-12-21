@@ -41,7 +41,7 @@ Hydronic Coupled MPC creates **one central Hub device** and **one Device per con
 
 | Platform | Entity Name | Details |
 | :--- | :--- | :--- |
-| `climate` | *(Zone Name)* | Current temp = **Operative Temperature** (`°C`). Modes: `heat`, `cool`, `off`. Presets: `comfort`, `eco`. Attributes include `operative_temperature`, `air_temperature`, `estimated_slab_temperature`, `envelope_radiant_offset_c`, `disturbance_bias_w`, `solar_gain_w`, `ufh_power_w`, `internal_gain_w`, `predicted_6h_peak_c`, `coast_6h_peak_c`, `decision_reason`, `recommended_valve`, `shadow_mode`, `dew_point_c`, `dew_point_guard_active`, `sensor_healthy`, `schedule_source`, `next_schedule_change`, `effective_lower_target_c`, `effective_upper_target_c`. |
+| `climate` | *(Zone Name)* | Current temp = **Operative Temperature** (`°C`). Modes: `heat`, `cool`, `off`. Presets: `comfort`, `eco`. Attributes: `effective_lower_target_c`, `effective_upper_target_c`, `schedule_source`, `next_schedule_change`, `sensor_healthy`. |
 | `number` | **Comfort** | Heating Comfort preset target (`15.0–26.0 °C`, step `0.1`). |
 | `number` | **Eco** | Heating Eco preset target (`15.0–26.0 °C`, step `0.1`). |
 | `number` | **Comfort Cooling** *(if cooling configured)* | Cooling Comfort preset target (`18.0–28.0 °C`, step `0.1`). |
@@ -52,7 +52,7 @@ Hydronic Coupled MPC creates **one central Hub device** and **one Device per con
 | Entity Name | Device Class | Meaning |
 | :--- | :---: | :--- |
 | **Recommended Valve** | `opening` | `ON` = MPC recommends opening this zone's valve(s), `OFF` = closed. Compare against your physical relay in Shadow Mode. |
-| **Dew Point Guard Active** | `problem` | `ON` = emergency cooling valve shutoff active because supply water temperature is within `dew_point_margin_c` of the room's dew point. |
+| **Dew Point Guard Active** | `problem` | `ON` = emergency cooling valve shutoff active because supply water temperature is within `dew_point_margin_c` of the room's dew point. Attribute: `dew_point_c`. |
 | **Fallback Mode** *(hub)* | `problem` | `ON` = automatic hysteresis fallback is active because an active zone's temperature sensor has been unavailable longer than `sensor_unavailable_timeout_minutes` (zones in `off` mode are ignored) or the observer/MPC solver raised an error. Also triggers an auto-dismissing `persistent_notification`. Attributes include `fallback_reason`, `degraded_zones`, `degraded_zone_names`, `solver_error`, `consecutive_solver_errors`, `last_solver_error_utc`, and `zone_reasons`. |
 
 ### Per-Zone Diagnostic Sensors (`sensor`)
@@ -60,7 +60,8 @@ Hydronic Coupled MPC creates **one central Hub device** and **one Device per con
 | Entity Name | Unit | What It Shows |
 | :--- | :---: | :--- |
 | **Slab Temperature** | `°C` | EKF-estimated concrete slab temperature ($T_{\text{slab}}$). |
-| **Operative Temperature** | `°C` | Feels-like comfort temperature combining air, slab, cold wall/window radiant chill, and optional humidity. |
+| **Operative Temperature** | `°C` | Feels-like comfort temperature combining air, slab, cold wall/window radiant chill, and optional humidity. Attributes: `air_temperature`, `envelope_radiant_offset_c`. |
+| **MPC Forecast** *(diagnostic)* | `°C` | Predicted 6-hour peak operative temperature (`predicted_6h_peak_c`). Attributes: `forecast` (excluded from Recorder to avoid bloat; list of `{"datetime", "temperature"}` trajectory points) and `coast_6h_peak_c`. |
 | **Solar Gain** | `W` | Estimated instantaneous solar heat entering this zone's windows (after shading & shutter attenuation). |
 | **UFH Power** | `W` | Estimated hydronic heat power currently entering this zone's slab (0 W during DHW or idle). |
 | **Internal Gain** | `W` | Total heat from mapped internal gain entities (plus any secondary bleed into this zone). Per-source `sources` attributes include `live_w`, `p_active_w`, `survival_2h`, `survival_4h`, `effective_tau_h`, `release_tau_min`, `release_tau_source` (`manual` / `learned` / `default`), and `n_eff`. |
@@ -187,7 +188,7 @@ cards:
 
 ### 3. ApexCharts Timeline (History + MPC Forecast)
 
-Each zone `climate.mpc_<zone>` entity exposes a `forecast` attribute containing the MPC's predicted operative temperature trajectory as a list of `{"datetime": "<ISO-8601>", "temperature": <°C>}` objects spaced by `trajectory_step_minutes` (default 30 min; empty list when not in heating mode). See the copy-pasteable `custom:apexcharts-card` YAML snippet in the [README](../README.md#dashboard-example-apexcharts-card) to plot Operative Temp, Effective Lower/Upper Target, Simulated Slab Temp, MPC Forecast, and Valve State on one timeline.
+Each zone `sensor.mpc_<zone>_mpc_forecast` entity exposes the predicted 6-hour peak temperature as its state and a `forecast` attribute (excluded from Recorder) containing the MPC's predicted operative temperature trajectory as a list of `{"datetime": "<ISO-8601>", "temperature": <°C>}` objects spaced by `trajectory_step_minutes` (default 30 min; empty list when not in heating mode), plus `coast_6h_peak_c`. See the copy-pasteable `custom:apexcharts-card` YAML snippet in the [README](../README.md#dashboard-example-apexcharts-card) to plot Operative Temp, Effective Lower/Upper Target, Simulated Slab Temp, MPC Forecast, and Valve State on one timeline.
 
 ### 4. Optional: HACS Scheduler Card Snippet
 

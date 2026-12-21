@@ -7,7 +7,7 @@ body:
     attributes:
       label: Home Assistant & Hydronic MPC Version
       description: Please include both your Home Assistant Core version and Hydronic Coupled MPC version.
-      placeholder: "HA 2026.x.x / Hydronic MPC v0.1.0"
+      placeholder: "HA 2026.x.x / Hydronic MPC v0.2.0"
     validations:
       required: true
 
