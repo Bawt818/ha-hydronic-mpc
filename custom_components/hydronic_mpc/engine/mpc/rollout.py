@@ -1,7 +1,7 @@
 """Heating MPC step power model, horizon candidate rollout, and diagnostic coast rollout."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from ..comfort import clamp
 from ..heat_source import estimate_cop
@@ -12,6 +12,10 @@ from ..thermal import (
 )
 from .bounds import ComfortBounds, HeatingContext, is_cold_keep_open_eligible
 from .horizon import pad_to_safe_flow
+
+
+GAIN_DWELL_BYPASS_MIN_W = 150.0
+GAIN_DWELL_BYPASS_AIR_RATE_K_H = 0.5  # 0.5 K/h air-node heating rate
 
 
 @dataclass
@@ -25,6 +29,7 @@ class RolloutResult:
     coast_peaks: list[float] | None
     coast_overheats: list[bool] | None
     best_trajectory: list[list[float]] | None = None
+    gain_dwell_bypass: list[bool] = field(default_factory=list)
 
 
 def compute_future_valves(
@@ -258,6 +263,100 @@ def compute_step_ufh_power(
     )
 
 
+def _compute_gain_dwell_bypass(
+    ctx: HeatingContext,
+    bounds: ComfortBounds,
+) -> list[bool]:
+    """Identify open heating zones in dwell where a sustained high internal gain risks overheating."""
+    config = ctx.config
+    n = len(config.zones)
+    if n == 0 or ctx.dwell_s <= 0.0 or not ctx.q_int_h:
+        return [False] * n
+
+    steps_1h = max(
+        1, min(ctx.n_steps, len(ctx.q_int_h), int(round(3600.0 / max(1.0, ctx.step_s))))
+    )
+    candidates = [False] * n
+    for i, z in enumerate(config.zones):
+        if (
+            not ctx.is_heat_zone[i]
+            or not ctx.cur_vec[i]
+            or (ctx.now_ts - ctx.last_change_ts.get(z.id, 0.0)) >= ctx.dwell_s
+        ):
+            continue
+        gain_thresh_w = max(
+            GAIN_DWELL_BYPASS_MIN_W,
+            (GAIN_DWELL_BYPASS_AIR_RATE_K_H * max(0.2, z.c_air_mj_k) * 1e6) / 3600.0,
+        )
+        q_int_0 = ctx.q_int_h[0][i]
+        q_int_1h_mean = sum(ctx.q_int_h[k][i] for k in range(steps_1h)) / steps_1h
+        q_int_tail = ctx.q_int_h[steps_1h - 1][i]
+        if (
+            q_int_0 >= gain_thresh_w
+            and q_int_1h_mean >= gain_thresh_w
+            and (steps_1h < 2 or q_int_tail >= 0.5 * gain_thresh_w)
+        ):
+            candidates[i] = True
+
+    if not any(candidates):
+        return candidates
+
+    # Run a single 6h keep-open rollout (holding current valves for commit_steps)
+    # so preventable overheats (where closing stays within band) are still caught.
+    cand = ctx.cur_vec[:]
+    ta = ctx.observer.t_air[:]
+    ts = ctx.observer.t_slab[:]
+    db = ctx.observer.d_bias[:]
+    prev_ops = ctx.cur_ops
+    overheats = [ctx.cur_ops[i] > bounds.high_h[0][i] for i in range(n)]
+    thermal_params = ctx.thermal_params
+    op_coeffs = ctx.op_temp_coeffs
+    is_heat = ctx.is_heat_zone
+    t_out_0 = ctx.telemetry.outdoor_temp
+    t_wall_0 = ctx.t_out_wall_0
+
+    for k in range(ctx.steps_6h):
+        t_win_pre = t_out_0 if k == 0 else ctx.t_out_h[k - 1]
+        t_wall_pre = t_wall_0 if k == 0 else ctx.t_out_wall_h[k - 1]
+        u_k = compute_future_valves(
+            ctx, bounds, cand, ta, ts, k, t_win_pre, t_wall_pre, pre_ops=prev_ops
+        )
+        q_ufh = compute_step_ufh_power(ctx, u_k, ts, k, include_active_floor=(k == 0))
+        t_out_k = ctx.t_out_h[k]
+        t_wall_k = ctx.t_out_wall_h[k]
+        q_rad_k = ctx.q_int_rad_h[k] if ctx.q_int_rad_h is not None else None
+        ta, ts, db = step_thermal_model_prepared(
+            thermal_params,
+            ta,
+            ts,
+            db,
+            q_ufh,
+            ctx.q_sol_h[k],
+            ctx.q_int_h[k],
+            t_out_k,
+            q_int_rad=q_rad_k,
+            t_amb=ctx.t_amb,
+        )
+        high_k = bounds.high_h[k]
+        step_ops = [0.0] * n
+        for i in range(n):
+            if not is_heat[i]:
+                continue
+            t_op = op_coeffs[i].compute(
+                ta[i],
+                ts[i],
+                t_out_k,
+                t_wall_k,
+                q_rad_w=(q_rad_k[i] if q_rad_k is not None else 0.0),
+            )
+            step_ops[i] = t_op
+            if t_op > high_k[i]:
+                overheats[i] = True
+        prev_ops = step_ops
+
+    return [candidates[i] and overheats[i] for i in range(n)]
+
+
 def _score_candidate_terminal(
     ctx: HeatingContext,
     bounds: ComfortBounds,
@@ -265,6 +364,7 @@ def _score_candidate_terminal(
     peaks: list[float],
     any_open: bool,
     overheats_6h: list[bool] | None = None,
+    gain_dwell_bypass: list[bool] | None = None,
 ) -> float:
     """Compute candidate-level bonuses and hydraulic/dwell/mid-cycle penalties."""
     config = ctx.config
@@ -514,7 +614,13 @@ def _score_candidate_terminal(
                 and ctx.cur_ops[i] < bounds.low_h[0][i]
                 and peaks[i] <= bounds.high_h[0][i]
             )
-            if not (cand[i] and fast_reopen):
+            gain_bypass_close = (
+                (not cand[i])
+                and gain_dwell_bypass is not None
+                and i < len(gain_dwell_bypass)
+                and gain_dwell_bypass[i]
+            )
+            if not (cand[i] and fast_reopen) and not gain_bypass_close:
                 if (ctx.now_ts - ctx.last_change_ts.get(z.id, 0.0)) < ctx.dwell_s:
                     cost += 0.35
             if ctx.is_heating_now and ctx.cur_vec[i] and not cand[i]:
@@ -545,6 +651,7 @@ def _score_candidate_terminal(
                 )
                 if (
                     not allow_night_close
+                    and not gain_bypass_close
                     and ctx.cur_ops[i] < mid_close_ceil
                     and peaks[i] <= mid_close_peak_ceil
                 ):
@@ -640,6 +747,7 @@ def evaluate_candidates(
     init_db = ctx.observer.d_bias
     cur_ops = ctx.cur_ops
     init_overheats = [cur_ops[i] > high_h[0][i] for i in range(n)]
+    gain_dwell_bypass = _compute_gain_dwell_bypass(ctx, bounds)
 
     for cand in cands:
         ta = init_ta[:]
@@ -797,7 +905,15 @@ def evaluate_candidates(
             prev_ops = step_ops
             cand_traj.append(step_ops)
 
-        cost += _score_candidate_terminal(ctx, bounds, cand, peaks, any_open, overheats_6h)
+        cost += _score_candidate_terminal(
+            ctx,
+            bounds,
+            cand,
+            peaks,
+            any_open,
+            overheats_6h,
+            gain_dwell_bypass=gain_dwell_bypass,
+        )
 
         if not any_open:
             coast_peaks = peaks[:]
@@ -817,6 +933,7 @@ def evaluate_candidates(
         coast_peaks=coast_peaks,
         coast_overheats=coast_overheats,
         best_trajectory=best_trajectory,
+        gain_dwell_bypass=gain_dwell_bypass,
     )
 
 

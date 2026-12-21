@@ -63,6 +63,7 @@ def classify_zone_reasons(
     final_valves: dict[str, bool],
     coast_map: dict[str, float],
     coast_oh: list[bool],
+    gain_dwell_bypass: list[bool] | None = None,
 ) -> dict[str, str]:
     """Classify the human-readable diagnostic reason for each controlled zone's valve state."""
     config = ctx.config
@@ -100,6 +101,11 @@ def classify_zone_reasons(
         held_by_dwell = (
             is_open == ctx.cur_vec[i]
             and (ctx.now_ts - ctx.last_change_ts.get(z.id, 0.0)) < ctx.dwell_s
+        )
+        gain_bypass_i = bool(
+            gain_dwell_bypass is not None
+            and i < len(gain_dwell_bypass)
+            and gain_dwell_bypass[i]
         )
         if is_open:
             rem_heat_w = open_heat_w - z.hydraulic_weight
@@ -167,8 +173,11 @@ def classify_zone_reasons(
                 )
             ):
                 zone_reasons[z.id] = "min_safe_flow_hold"
-            elif held_by_dwell and ctx.cur_ops[i] >= bounds.low_h[0][i] and (
-                not ctx.schedule_enabled or ctx.cur_ops[i] >= bounds.comfort_h[0][i] - tuning.deadband_c
+            elif (
+                held_by_dwell
+                and not gain_bypass_i
+                and ctx.cur_ops[i] >= bounds.low_h[0][i]
+                and (not ctx.schedule_enabled or ctx.cur_ops[i] >= bounds.comfort_h[0][i] - tuning.deadband_c)
             ):
                 zone_reasons[z.id] = "dwell_hold_open"
             elif (
@@ -234,7 +243,7 @@ def classify_zone_reasons(
                 )
             ):
                 zone_reasons[z.id] = "min_flow_blocked"
-            elif coast_oh[i]:
+            elif coast_oh[i] or (ctx.cur_vec[i] and gain_bypass_i):
                 zone_reasons[z.id] = "overheat_guard"
             elif ctx.cur_ops[i] < bounds.low_h[0][i]:
                 zone_reasons[z.id] = (

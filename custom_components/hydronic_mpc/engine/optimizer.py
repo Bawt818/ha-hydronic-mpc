@@ -448,7 +448,14 @@ class HydronicMPCOptimizer:
             z.id: coast_peaks[i] for i, z in enumerate(config.zones)
         }
         coast_oh = coast_overheats if coast_overheats is not None else rollout.best_overheats
-        zone_reasons = classify_zone_reasons(ctx, bounds, final_valves, coast_map, coast_oh)
+        zone_reasons = classify_zone_reasons(
+            ctx,
+            bounds,
+            final_valves,
+            coast_map,
+            coast_oh,
+            gain_dwell_bypass=rollout.gain_dwell_bypass,
+        )
 
         unhealthy_heat_zones = [
             z.id
