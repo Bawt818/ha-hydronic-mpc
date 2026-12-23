@@ -333,7 +333,7 @@
   "options": {
     "error": {
       "invalid_dhw_window": "Post-DHW start delay must be strictly less than window end time.",
-      "invalid_cycle_trim": "Soft trim trigger must be <= hard trim trigger, and hard trim offset must be <= soft trim offset.",
+      "invalid_cycle_trim": "Mild-load trim trigger must be less than or equal to heavy-load fatigue ceiling.",
       "invalid_water_temp_bounds": "Minimum target water temperature must be strictly less than maximum target water temperature.",
       "invalid_azimuth_range": "Unobstructed azimuth min must be strictly less than azimuth max.",
       "invalid_history_start": "History cutoff must be a valid ISO date or datetime (e.g., 2026-12-14 or 2026-12-14T18:00:00).",
@@ -1002,11 +1002,15 @@
             "data": {
               "cycle_trim_enabled": "Enable Rolling-Fatigue Cycle Shaper",
               "cycle_fatigue_half_life_minutes": "Compressor Fatigue Half-Life (minutes)",
-              "cycle_soft_trim_minutes": "Soft Mild-Day Split Trigger (minutes)",
-              "cycle_soft_trim_offset_k": "Soft Split Curve Offset (K)",
-              "cycle_hard_trim_minutes": "Hard Fatigue Trim Trigger (minutes)",
-              "cycle_hard_trim_offset_k": "Hard Fatigue Trim Offset (K)",
+              "cycle_trim_mild_minutes": "Mild-Load Trim Trigger (minutes)",
+              "cycle_trim_heavy_minutes": "Heavy-Load Fatigue Ceiling (minutes)",
+              "cycle_trim_drop_k": "Relative Trim Drop (K)",
               "cycle_trim_hold_minutes": "Post-Stop Hold Duration (minutes)"
+            },
+            "data_description": {
+              "cycle_trim_mild_minutes": "Earlier trigger duration used when heating load is light (high weather-curve excess or coasting mild day).",
+              "cycle_trim_heavy_minutes": "Longer fatigue ceiling used when heating load is heavy (cold weather or cold-slab recovery).",
+              "cycle_trim_drop_k": "Temporary relative offset drop applied below the current curve offset (clamped at -5.0 K) to cleanly end a cycle."
             }
           },
           "post_dhw": {

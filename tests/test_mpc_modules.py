@@ -400,13 +400,29 @@ def test_tuning_config_legacy_migration():
     assert t.hp_suppress_offset_k == -2.5
     assert t.hp_boost_offset_k == 1.5
     assert t.cycle_trim_enabled is True
-    assert t.cycle_hard_trim_minutes == 80
-    assert t.cycle_hard_trim_offset_k == -3.0
+    assert t.cycle_trim_heavy_minutes == 80
+    assert t.cycle_trim_drop_k == -3.0
     assert t.cycle_trim_hold_minutes == 45
 
+    # Also migrates v2 two-tier keys into the simplified load-aware fields
+    v2 = TuningConfig.from_dict(
+        {
+            "cycle_trim_enabled": True,
+            "cycle_soft_trim_minutes": 50,
+            "cycle_soft_trim_offset_k": -2.0,
+            "cycle_hard_trim_minutes": 95,
+            "cycle_hard_trim_offset_k": -3.0,
+            "cycle_trim_hold_minutes": 30,
+        }
+    )
+    assert v2.cycle_trim_mild_minutes == 50
+    assert v2.cycle_trim_heavy_minutes == 95
+    assert v2.cycle_trim_drop_k == -3.0
+    assert v2.cycle_trim_hold_minutes == 30
 
-def test_two_tier_cycle_shaper_soft_escalation_and_hold():
-    """Soft mild-day split (-2.0 K) escalates to hard fatigue trim (-3.0 K) and holds."""
+
+def test_load_aware_cycle_shaper_interpolation_and_relative_drop():
+    """Single load-aware pulse scales trigger time mild->heavy and applies a relative drop without staircasing."""
     from datetime import datetime, timezone
     from engine.models import SystemConfig, TelemetrySnapshot, TuningConfig, ZoneConfig
     from engine.mpc.hp_control import compute_hp_offset_control
@@ -417,18 +433,17 @@ def test_two_tier_cycle_shaper_soft_escalation_and_hold():
         zones=[ZoneConfig(id="living", name="Living", temp_entity="sensor.t", valve_entities=["switch.v"], target_heat_c=22.0)],
         tuning=TuningConfig(
             cycle_trim_enabled=True,
-            cycle_soft_trim_minutes=60,
-            cycle_soft_trim_offset_k=-2.0,
-            cycle_hard_trim_minutes=75,
-            cycle_hard_trim_offset_k=-3.0,
+            cycle_trim_mild_minutes=45,
+            cycle_trim_heavy_minutes=90,
+            cycle_trim_drop_k=-2.5,
             cycle_trim_hold_minutes=60,
         ),
     )
     t0 = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
     now_ts = t0.timestamp()
 
-    # Soft trigger at 62 min when required_water_temp < base_curve_temp - 0.5
-    tel_soft = TelemetrySnapshot(
+    # 1) Mild day (curve_excess_k = 3.0 -> load_frac = 0.0 -> trigger at 45 min)
+    tel_mild = TelemetrySnapshot(
         timestamp_utc=t0,
         zone_temps={"living": 22.0},
         zone_humidities={},
@@ -440,13 +455,13 @@ def test_two_tier_cycle_shaper_soft_escalation_and_hold():
         flow_out_temp=26.0,
         outdoor_temp=6.0,
         hp_offset_k=0.0,
-        hp_target_temp=27.0,
-        compressor_cycle_age_s=62 * 60.0,
-        cycle_fatigue_min=62.0,
+        hp_target_temp=28.0,
+        compressor_cycle_age_s=46 * 60.0,
+        cycle_fatigue_min=46.0,
     )
-    res_soft = compute_hp_offset_control(
+    res_mild = compute_hp_offset_control(
         cfg,
-        tel_soft,
+        tel_mild,
         [22.3],
         [21.85],
         [22.15],
@@ -458,12 +473,113 @@ def test_two_tier_cycle_shaper_soft_escalation_and_hold():
         demand_open_w=2.0,
         is_heating_now=True,
     )
-    assert res_soft.cycle_trim_active is True
-    assert res_soft.recommended_offset_k == -2.0
-    assert res_soft.reason == "cycle_split_mild"
+    assert res_mild.cycle_trim_active is True
+    assert res_mild.recommended_offset_k == -2.5
+    assert res_mild.reason == "cycle_split_mild"
 
-    # Escalates to hard trim (-3.0 K) once fatigue crosses 75 min
-    tel_hard = TelemetrySnapshot(
+    # 2) Shoulder day (curve_excess_k = 1.5 -> load_frac = 0.5 -> trigger at 67.5 min)
+    tel_shoulder_early = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 22.0},
+        zone_humidities={},
+        valve_open={"living": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=9000.0,
+        flow_in_temp=30.0,
+        flow_out_temp=26.0,
+        outdoor_temp=2.0,
+        hp_offset_k=0.0,
+        hp_target_temp=26.5,
+        compressor_cycle_age_s=65 * 60.0,
+        cycle_fatigue_min=65.0,
+    )
+    res_shoulder_early = compute_hp_offset_control(
+        cfg,
+        tel_shoulder_early,
+        [22.1],
+        [21.85],
+        [22.15],
+        now_ts,
+        [],
+        all_open_valves={"living": True},
+        demand_open_valves={"living": True},
+        required_water_temp_c=25.0,
+        demand_open_w=2.0,
+        is_heating_now=True,
+    )
+    assert res_shoulder_early.cycle_trim_active is False
+
+    tel_shoulder_fire = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 22.0},
+        zone_humidities={},
+        valve_open={"living": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=9000.0,
+        flow_in_temp=30.0,
+        flow_out_temp=26.0,
+        outdoor_temp=2.0,
+        hp_offset_k=0.0,
+        hp_target_temp=26.5,
+        compressor_cycle_age_s=68 * 60.0,
+        cycle_fatigue_min=68.0,
+    )
+    res_shoulder_fire = compute_hp_offset_control(
+        cfg,
+        tel_shoulder_fire,
+        [22.1],
+        [21.85],
+        [22.15],
+        now_ts,
+        [],
+        all_open_valves={"living": True},
+        demand_open_valves={"living": True},
+        required_water_temp_c=25.0,
+        demand_open_w=2.0,
+        is_heating_now=True,
+    )
+    assert res_shoulder_fire.cycle_trim_active is True
+    assert res_shoulder_fire.recommended_offset_k == -2.5
+    assert res_shoulder_fire.reason == "cycle_fatigue_trim"
+
+    # 3) Heavy / cold-slab day (curve_excess_k <= 0.0 -> load_frac = 1.0 -> waits until 90 min)
+    tel_heavy_early = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 21.65},
+        zone_humidities={},
+        valve_open={"living": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=9000.0,
+        flow_in_temp=30.0,
+        flow_out_temp=26.0,
+        outdoor_temp=-2.0,
+        hp_offset_k=0.0,
+        hp_target_temp=26.0,
+        compressor_cycle_age_s=85 * 60.0,
+        cycle_fatigue_min=85.0,
+    )
+    res_heavy_early = compute_hp_offset_control(
+        cfg,
+        tel_heavy_early,
+        [22.0],
+        [21.85],
+        [22.15],
+        now_ts,
+        [],
+        all_open_valves={"living": True},
+        demand_open_valves={"living": True},
+        cur_ops=[21.65],
+        required_water_temp_c=26.5,
+        demand_open_w=2.0,
+        is_heating_now=True,
+    )
+    assert res_heavy_early.cycle_trim_active is False
+
+    # 4) Once active/latched, subsequent ticks hold latched offset without staircasing
+    tel_latched = TelemetrySnapshot(
         timestamp_utc=t0,
         zone_temps={"living": 22.0},
         zone_humidities={},
@@ -474,14 +590,14 @@ def test_two_tier_cycle_shaper_soft_escalation_and_hold():
         flow_in_temp=30.0,
         flow_out_temp=26.0,
         outdoor_temp=6.0,
-        hp_offset_k=-2.0,
-        hp_target_temp=25.0,
-        compressor_cycle_age_s=78 * 60.0,
-        cycle_fatigue_min=78.0,
+        hp_offset_k=-2.5,
+        hp_target_temp=25.5,
+        compressor_cycle_age_s=95 * 60.0,
+        cycle_fatigue_min=95.0,
     )
-    res_hard = compute_hp_offset_control(
+    res_latched = compute_hp_offset_control(
         cfg,
-        tel_hard,
+        tel_latched,
         [22.3],
         [21.85],
         [22.15],
@@ -493,11 +609,80 @@ def test_two_tier_cycle_shaper_soft_escalation_and_hold():
         demand_open_w=2.0,
         is_heating_now=True,
         cycle_trim_active=True,
-        cycle_trim_offset_k=-2.0,
+        cycle_trim_offset_k=-2.5,
     )
-    assert res_hard.cycle_trim_active is True
-    assert res_hard.recommended_offset_k == -3.0
-    assert res_hard.reason == "cycle_fatigue_trim"
+    assert res_latched.cycle_trim_active is True
+    assert res_latched.recommended_offset_k is None
+    assert res_latched.cycle_trim_offset_k == -2.5
+
+    # 5) Relative drop when Layer 1 already suppressed (-2.0 + -2.5 -> -4.5 K; -3.0 + -2.5 -> clamped -5.0 K)
+    tel_sup2 = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 22.0},
+        zone_humidities={},
+        valve_open={"living": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=9000.0,
+        flow_in_temp=29.0,
+        flow_out_temp=25.0,
+        outdoor_temp=8.0,
+        hp_offset_k=-2.0,
+        hp_target_temp=26.0,
+        compressor_cycle_age_s=50 * 60.0,
+        cycle_fatigue_min=50.0,
+    )
+    res_sup2 = compute_hp_offset_control(
+        cfg,
+        tel_sup2,
+        [22.3],
+        [21.85],
+        [22.15],
+        now_ts,
+        [],
+        all_open_valves={"living": True},
+        demand_open_valves={"living": True},
+        required_water_temp_c=24.0,
+        demand_open_w=2.0,
+        is_heating_now=True,
+    )
+    assert res_sup2.cycle_trim_active is True
+    assert res_sup2.recommended_offset_k == -4.5
+    assert res_sup2.cycle_trim_offset_k == -4.5
+
+    tel_sup3 = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 22.0},
+        zone_humidities={},
+        valve_open={"living": True},
+        compressor_on=True,
+        hp_status="heating",
+        hp_heat_output_w=9000.0,
+        flow_in_temp=29.0,
+        flow_out_temp=25.0,
+        outdoor_temp=8.0,
+        hp_offset_k=-3.0,
+        hp_target_temp=25.0,
+        compressor_cycle_age_s=50 * 60.0,
+        cycle_fatigue_min=50.0,
+    )
+    res_sup3 = compute_hp_offset_control(
+        cfg,
+        tel_sup3,
+        [22.3],
+        [21.85],
+        [22.15],
+        now_ts,
+        [],
+        all_open_valves={"living": True},
+        demand_open_valves={"living": True},
+        required_water_temp_c=24.0,
+        demand_open_w=2.0,
+        is_heating_now=True,
+    )
+    assert res_sup3.cycle_trim_active is True
+    assert res_sup3.recommended_offset_k == -5.0
+    assert res_sup3.cycle_trim_offset_k == -5.0
 
 
 def test_inverter_mode_flow_ref_and_decoupled_pv_boost():
@@ -650,10 +835,9 @@ def test_cycle_trim_never_raises_offset_when_already_suppressed():
         tuning=TuningConfig(
             hp_suppress_offset_k=-4.0,
             cycle_trim_enabled=True,
-            cycle_soft_trim_minutes=60,
-            cycle_soft_trim_offset_k=-2.0,
-            cycle_hard_trim_minutes=75,
-            cycle_hard_trim_offset_k=-3.0,
+            cycle_trim_mild_minutes=45,
+            cycle_trim_heavy_minutes=90,
+            cycle_trim_drop_k=-2.0,
         ),
     )
     t0 = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
@@ -688,10 +872,10 @@ def test_cycle_trim_never_raises_offset_when_already_suppressed():
         is_heating_now=True,
     )
     assert res_enter.cycle_trim_active is True
-    assert res_enter.recommended_offset_k is None
-    assert res_enter.cycle_trim_offset_k == -3.0
+    assert res_enter.recommended_offset_k == -5.0
+    assert res_enter.cycle_trim_offset_k == -5.0
 
-    # Active hold with a warmer stored trim (-2.0 K) also must never raise cur_offset (-3.0 K)
+    # Active hold with a warmer stored trim (-2.0 K) must never raise cur_offset (-3.0 K)
     res_hold = compute_hp_offset_control(
         cfg,
         tel,
@@ -723,8 +907,8 @@ def test_tuning_config_normalizes_inverted_legacy_trim_thresholds():
             "brine_trim_max_offset_k": -1.5,
         }
     )
-    assert t.cycle_soft_trim_minutes <= t.cycle_hard_trim_minutes
-    assert t.cycle_hard_trim_offset_k <= t.cycle_soft_trim_offset_k
+    assert t.cycle_trim_mild_minutes <= t.cycle_trim_heavy_minutes
+    assert -4.0 <= t.cycle_trim_drop_k <= -0.5
 
 
 def test_negative_hp_water_temp_margin_k_shifts_required_temp_down():
@@ -1319,8 +1503,8 @@ def test_cycle_trim_comfort_deficit_guard_and_default_hold():
         ],
         tuning=TuningConfig(
             cycle_trim_enabled=True,
-            cycle_soft_trim_minutes=60,
-            cycle_hard_trim_minutes=75,
+            cycle_trim_mild_minutes=45,
+            cycle_trim_heavy_minutes=90,
         ),
     )
     t0 = datetime(2026, 12, 10, 8, 0, tzinfo=timezone.utc)

@@ -891,8 +891,9 @@ def test_brine_baseline_stagnant_guard_shadow_safety_and_new_sensors():
                 ],
                 "tuning": {
                     "cycle_trim_enabled": True,
-                    "cycle_hard_trim_minutes": 75,
-                    "cycle_hard_trim_offset_k": -2.0,
+                    "cycle_trim_mild_minutes": 45,
+                    "cycle_trim_heavy_minutes": 75,
+                    "cycle_trim_drop_k": -2.0,
                     "cycle_trim_hold_minutes": 60,
                 },
             },
@@ -1406,8 +1407,9 @@ def test_unavailable_entities_preserve_dwell_timers_brine_trim_and_luxtronik():
                 ],
                 "tuning": {
                     "cycle_trim_enabled": True,
-                    "cycle_hard_trim_minutes": 75,
-                    "cycle_hard_trim_offset_k": -2.0,
+                    "cycle_trim_mild_minutes": 45,
+                    "cycle_trim_heavy_minutes": 75,
+                    "cycle_trim_drop_k": -2.0,
                     "cycle_trim_hold_minutes": 60,
                 },
             },
@@ -2054,7 +2056,7 @@ def test_climate_operative_current_temp_and_brine_trim_persistence():
         coord2.shadow_mode = False
         coord2.hp_curve_control_enabled = True
         coord2.system_config.tuning.cycle_trim_enabled = True
-        coord2.system_config.tuning.cycle_hard_trim_minutes = 75
+        coord2.system_config.tuning.cycle_trim_heavy_minutes = 75
         coord2._comp_started_ts -= 5000.0
         coord2._heating_started_ts -= 5000.0
         coord2._fatigue_last_ts -= 1500.0
@@ -5891,15 +5893,28 @@ def test_direct_target_water_temp_config_actuation_and_sensor_attrs():
                 {
                     "post_dhw_delay_minutes": 10,
                     "post_dhw_window_end_minutes": 40,
-                    "cycle_soft_trim_minutes": 60,
-                    "cycle_hard_trim_minutes": 75,
-                    "cycle_soft_trim_offset_k": -2.0,
-                    "cycle_hard_trim_offset_k": -3.0,
+                    "cycle_trim_mild_minutes": 45,
+                    "cycle_trim_heavy_minutes": 90,
+                    "cycle_trim_drop_k": -2.5,
                     "hp_min_water_temp_c": 35.0,
                     "hp_max_water_temp_c": 30.0,
                 }
             )
             == "invalid_water_temp_bounds"
+        )
+        assert (
+            cs_mod.validate_tuning_input(
+                {
+                    "post_dhw_delay_minutes": 10,
+                    "post_dhw_window_end_minutes": 40,
+                    "cycle_trim_mild_minutes": 95,
+                    "cycle_trim_heavy_minutes": 90,
+                    "cycle_trim_drop_k": -2.5,
+                    "hp_min_water_temp_c": 22.0,
+                    "hp_max_water_temp_c": 40.0,
+                }
+            )
+            == "invalid_cycle_trim"
         )
 
         # 2) Direct target write entity actuates clamped to entity max (33.5) and beats hp_offset_entity

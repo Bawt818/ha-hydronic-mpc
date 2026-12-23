@@ -58,8 +58,8 @@ For fixed-speed heat pumps (`hp_modulation_type == "fixed_speed"`), very long he
 
 When `cycle_trim_enabled` is **ON**:
 1. **Rolling Compressor Fatigue (`cycle_fatigue_min`):** Accumulates `+1 min/min` while the compressor runs (both heating and DHW, floored at the elapsed compressor cycle duration across HA reloads) and decays exponentially with `cycle_fatigue_half_life_minutes` (default `45 min`) while off, catching back-to-back cycles without relying on a brine sensor.
-2. **Soft Mild-Day Split (`cycle_soft_trim_minutes`, default `60 min`):** When `required_water_temp_c` is below the HP curve target (or open zones are coasting above setpoint), applies `cycle_soft_trim_offset_k` (default `-2.0 K`, never raising `cur_offset`) to split a long mild-day run into two cooler cycles.
-3. **Hard Fatigue Trim (`cycle_hard_trim_minutes`, default `75 min`):** Once rolling fatigue reaches the hard limit, applies `cycle_hard_trim_offset_k` (default `-3.0 K`) and holds for `cycle_trim_hold_minutes` (default `25 min`) after compressor stop (persisted atomically across restarts).
+2. **Load-Aware Trigger Interpolation (`cycle_trim_mild_minutes` → `cycle_trim_heavy_minutes`):** Interpolates the effective fatigue trigger continuously between `45 min` on mild/high-curve-excess days (`cycle_split_mild`) and `90 min` during heavy load or cold-slab recovery (`cycle_fatigue_trim`).
+3. **Relative Trim Drop & Latch (`cycle_trim_drop_k`, default `-2.5 K`):** Once triggered, applies a single relative drop below the current curve offset (clamped at `min(-5.0, hp_suppress_offset_k)`) without staircasing on subsequent ticks, then holds for `cycle_trim_hold_minutes` (default `25 min`) after compressor stop (persisted atomically across restarts).
 4. **Cold-Weather Comfort-Deficit Guard:** Skips initiating trim when open calling zones have a weighted comfort deficit `>= 0.30 °C` (or predicted 6h underheat `>= 0.15 °C`), holds an already active trim without deepening it (`cycle_trim_deficit_hold`), and releases post-stop hold early after `20 min` on severe deficits (`>= 0.50 °C` weighted or `>= 0.30 °C` predicted underheat).
 
 ---

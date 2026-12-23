@@ -219,10 +219,9 @@ See [Scheduling & PV Pre-Charging](scheduling-and-pv.md) for full behavioral det
 | **HP Curve Control** | Direct Target Max Water Temperature (°C) | `hp_max_water_temp_c` | `40.0` |
 | **Fixed-Speed Cycle Shaper** | Enable Rolling-Fatigue Cycle Shaper | `cycle_trim_enabled` | `false` |
 | **Fixed-Speed Cycle Shaper** | Compressor Fatigue Half-Life (minutes) | `cycle_fatigue_half_life_minutes` | `45` |
-| **Fixed-Speed Cycle Shaper** | Soft Mild-Day Split Trigger (minutes) | `cycle_soft_trim_minutes` | `60` |
-| **Fixed-Speed Cycle Shaper** | Soft Split Curve Offset (K) | `cycle_soft_trim_offset_k` | `-2.0` |
-| **Fixed-Speed Cycle Shaper** | Hard Fatigue Trim Trigger (minutes) | `cycle_hard_trim_minutes` | `75` |
-| **Fixed-Speed Cycle Shaper** | Hard Fatigue Trim Offset (K) | `cycle_hard_trim_offset_k` | `-3.0` |
+| **Fixed-Speed Cycle Shaper** | Mild-Load Trim Trigger (minutes) | `cycle_trim_mild_minutes` | `45` |
+| **Fixed-Speed Cycle Shaper** | Heavy-Load Fatigue Ceiling (minutes) | `cycle_trim_heavy_minutes` | `90` |
+| **Fixed-Speed Cycle Shaper** | Relative Trim Drop (K) | `cycle_trim_drop_k` | `-2.5` |
 | **Fixed-Speed Cycle Shaper** | Post-Stop Hold Duration (minutes) | `cycle_trim_hold_minutes` | `25` |
 | **Post-DHW Alignment** | Enable Post-DHW Alignment Bonus | `post_dhw_bonus_enabled` | `true` |
 | **Post-DHW Alignment** | Alignment Window Start Delay (minutes) | `post_dhw_delay_minutes` | `10` |

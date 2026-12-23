@@ -319,10 +319,9 @@ class TuningConfig:
     envelope_radiant_coeff: float = 1.0
     cycle_trim_enabled: bool = False
     cycle_fatigue_half_life_minutes: int = 45
-    cycle_soft_trim_minutes: int = 60
-    cycle_soft_trim_offset_k: float = -2.0
-    cycle_hard_trim_minutes: int = 75
-    cycle_hard_trim_offset_k: float = -3.0
+    cycle_trim_mild_minutes: int = 45
+    cycle_trim_heavy_minutes: int = 90
+    cycle_trim_drop_k: float = -2.5
     cycle_trim_hold_minutes: int = 25
     post_dhw_bonus_enabled: bool = True
     post_dhw_delay_minutes: int = 10
@@ -382,9 +381,13 @@ class TuningConfig:
             ("luxtronik_suppress_offset_k", "hp_suppress_offset_k"),
             ("luxtronik_boost_offset_k", "hp_boost_offset_k"),
             ("brine_cycle_trim_enabled", "cycle_trim_enabled"),
-            ("brine_trim_min_minutes", "cycle_hard_trim_minutes"),
-            ("brine_trim_max_offset_k", "cycle_hard_trim_offset_k"),
             ("brine_trim_hold_minutes", "cycle_trim_hold_minutes"),
+            ("cycle_soft_trim_minutes", "cycle_trim_mild_minutes"),
+            ("cycle_hard_trim_minutes", "cycle_trim_heavy_minutes"),
+            ("brine_trim_min_minutes", "cycle_trim_heavy_minutes"),
+            ("cycle_hard_trim_offset_k", "cycle_trim_drop_k"),
+            ("cycle_soft_trim_offset_k", "cycle_trim_drop_k"),
+            ("brine_trim_max_offset_k", "cycle_trim_drop_k"),
         )
         for old_k, new_k in legacy_map:
             if new_k not in migrated and old_k in migrated:
@@ -431,13 +434,19 @@ class TuningConfig:
         kwargs["cycle_fatigue_half_life_minutes"] = max(
             5, int(kwargs["cycle_fatigue_half_life_minutes"])
         )
-        kwargs["cycle_soft_trim_minutes"] = min(
-            int(kwargs["cycle_soft_trim_minutes"]),
-            int(kwargs["cycle_hard_trim_minutes"]),
+        kwargs["cycle_trim_mild_minutes"] = max(
+            15,
+            min(
+                int(kwargs["cycle_trim_mild_minutes"]),
+                int(kwargs["cycle_trim_heavy_minutes"]),
+            ),
         )
-        kwargs["cycle_hard_trim_offset_k"] = min(
-            float(kwargs["cycle_hard_trim_offset_k"]),
-            float(kwargs["cycle_soft_trim_offset_k"]),
+        kwargs["cycle_trim_heavy_minutes"] = max(
+            kwargs["cycle_trim_mild_minutes"],
+            int(kwargs["cycle_trim_heavy_minutes"]),
+        )
+        kwargs["cycle_trim_drop_k"] = max(
+            -4.0, min(-0.5, float(kwargs["cycle_trim_drop_k"]))
         )
         kwargs["price_weight"] = max(0.0, min(0.5, float(kwargs["price_weight"])))
         kwargs["price_precharge_max_c"] = max(

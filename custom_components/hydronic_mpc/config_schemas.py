@@ -167,10 +167,9 @@ _HP_CURVE_NUMERIC_SPECS: tuple[tuple[str, float, float, float], ...] = (
 
 _CYCLE_TRIM_NUMERIC_SPECS: tuple[tuple[str, float, float, float], ...] = (
     ("cycle_fatigue_half_life_minutes", 15, 180, 5),
-    ("cycle_soft_trim_minutes", 20, 150, 5),
-    ("cycle_soft_trim_offset_k", -4.0, -0.5, 0.5),
-    ("cycle_hard_trim_minutes", 30, 180, 5),
-    ("cycle_hard_trim_offset_k", -5.0, -0.5, 0.5),
+    ("cycle_trim_mild_minutes", 20, 150, 5),
+    ("cycle_trim_heavy_minutes", 30, 180, 5),
+    ("cycle_trim_drop_k", -4.0, -0.5, 0.5),
     ("cycle_trim_hold_minutes", 15, 180, 5),
 )
 
@@ -1168,10 +1167,7 @@ def validate_tuning_input(t: dict[str, Any]) -> str | None:
     """Return an error translation key if tuning parameters are inconsistent, else None."""
     if float(t["post_dhw_delay_minutes"]) >= float(t["post_dhw_window_end_minutes"]):
         return "invalid_dhw_window"
-    if (
-        int(t["cycle_soft_trim_minutes"]) > int(t["cycle_hard_trim_minutes"])
-        or float(t["cycle_hard_trim_offset_k"]) > float(t["cycle_soft_trim_offset_k"])
-    ):
+    if int(t["cycle_trim_mild_minutes"]) > int(t["cycle_trim_heavy_minutes"]):
         return "invalid_cycle_trim"
     if float(t.get("hp_min_water_temp_c", 22.0)) >= float(t.get("hp_max_water_temp_c", 40.0)):
         return "invalid_water_temp_bounds"

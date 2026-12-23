@@ -641,8 +641,8 @@ def _evaluate_cycle_trim(
             return None, True, True
         return None, False, False
 
-    hard_k = round(clamp(tuning.cycle_hard_trim_offset_k, -5.0, -0.5) * 2.0) / 2.0
-    soft_k = round(clamp(tuning.cycle_soft_trim_offset_k, -4.0, -0.5) * 2.0) / 2.0
+    drop_k = round(clamp(tuning.cycle_trim_drop_k, -4.0, -0.5) * 2.0) / 2.0
+    pulse_floor_k = min(-5.0, min(0.0, tuning.hp_suppress_offset_k))
 
     demand_indices = [
         i
@@ -668,7 +668,7 @@ def _evaluate_cycle_trim(
             if not cycle_trim_active:
                 return None, False, False
             held = min(
-                cycle_trim_offset_k if cycle_trim_offset_k is not None else soft_k,
+                cycle_trim_offset_k if cycle_trim_offset_k is not None else cur_offset,
                 cur_offset,
             )
             return (
@@ -695,32 +695,36 @@ def _evaluate_cycle_trim(
             else cycle_age_min
         )
 
-        hard_triggered = fatigue_min >= float(tuning.cycle_hard_trim_minutes)
-
+        deficit_load = clamp(weighted_deficit / 0.25, 0.0, 1.0)
         open_indices = [
             i
             for i, z in enumerate(config.zones)
             if z.hvac_mode == "heat" and all_open_valves and all_open_valves.get(z.id, False)
         ]
-        curve_excess = (
-            telemetry.hp_target_temp is not None
-            and required_water_temp_c is not None
-            and required_water_temp_c < (telemetry.hp_target_temp - cur_offset) - 0.5
-        )
         mild_overshoot = bool(open_indices) and (
             min(peaks_6h[i] - config.zones[i].target_heat_c for i in open_indices) > 0.15
         )
-        soft_triggered = (
-            max(cycle_age_min, fatigue_min) >= float(tuning.cycle_soft_trim_minutes)
-            and (curve_excess or mild_overshoot)
-        )
+        if telemetry.hp_target_temp is not None and required_water_temp_c is not None:
+            base_curve_temp = telemetry.hp_target_temp - cur_offset
+            curve_excess_k = base_curve_temp - required_water_temp_c
+            curve_load = clamp(1.0 - (curve_excess_k / 3.0), 0.0, 1.0)
+            load_frac = max(curve_load, deficit_load)
+        elif deficit_load > 0.0:
+            load_frac = deficit_load
+        elif mild_overshoot:
+            load_frac = 0.0
+        else:
+            load_frac = 0.5
+
+        mild_min = float(tuning.cycle_trim_mild_minutes)
+        heavy_min = max(mild_min, float(tuning.cycle_trim_heavy_minutes))
+        effective_trigger_min = mild_min + load_frac * (heavy_min - mild_min)
+        reason = "cycle_split_mild" if load_frac < 0.5 else "cycle_fatigue_trim"
 
         if cycle_trim_active:
-            held = cycle_trim_offset_k if cycle_trim_offset_k is not None else soft_k
-            if hard_triggered:
-                held = min(held, hard_k)
+            fallback_target = round(clamp(cur_offset + drop_k, pulse_floor_k, -0.5) * 2.0) / 2.0
+            held = cycle_trim_offset_k if cycle_trim_offset_k is not None else fallback_target
             held = min(held, cur_offset)
-            reason = "cycle_fatigue_trim" if held <= hard_k + 0.05 else "cycle_split_mild"
             write_k = held if (budget_ok and (cur_offset - held) >= 0.4) else None
             return (
                 HpControlResult(
@@ -734,9 +738,9 @@ def _evaluate_cycle_trim(
                 False,
             )
 
-        if hard_triggered or soft_triggered:
-            trim_k = min(hard_k if hard_triggered else soft_k, cur_offset)
-            reason = "cycle_fatigue_trim" if hard_triggered else "cycle_split_mild"
+        if max(cycle_age_min, fatigue_min) >= effective_trigger_min:
+            trim_k = round(clamp(cur_offset + drop_k, pulse_floor_k, -0.5) * 2.0) / 2.0
+            trim_k = min(trim_k, cur_offset)
             enter_ok = can_enter_offset if abs(cur_offset) < 0.25 else budget_ok
             if enter_ok:
                 write_k = trim_k if (cur_offset - trim_k) >= 0.4 else None

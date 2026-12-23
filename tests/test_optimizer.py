@@ -1474,7 +1474,7 @@ def test_brine_drop_trim_trigger_hold_and_release_modes():
         flow_out_temp=27.0,
         outdoor_temp=2.0,
         hp_offset_k=0.0,
-        heating_cycle_age_s=45 * 60.0,
+        heating_cycle_age_s=40 * 60.0,
         brine_in_temp=3.5,
         cycle_fatigue_min=30.0,
     )
@@ -1503,8 +1503,8 @@ def test_brine_drop_trim_trigger_hold_and_release_modes():
         hp_write_history=[t0.timestamp() - 7200.0],
     )
     assert dec_trig.cycle_trim_active is True
-    assert dec_trig.recommended_hp_offset_k == -3.0
-    assert dec_trig.cycle_trim_offset_k == -3.0
+    assert dec_trig.recommended_hp_offset_k == -2.5
+    assert dec_trig.cycle_trim_offset_k == -2.5
 
     # Post-stop hold (30 min rest, flow unchanged at 11.0 -> holds -2.0)
     tel_hold = TelemetrySnapshot(
@@ -2342,7 +2342,7 @@ def test_brine_trim_persists_and_triggers_across_heating_dhw_heating():
         season_mode="heating",
     )
     assert dec_heat.cycle_trim_active is True
-    assert dec_heat.recommended_hp_offset_k == -3.0
+    assert dec_heat.recommended_hp_offset_k == -2.5
 
     # 2) While DHW is still running (compressor_on=True), brine trim holds/triggers and never starts rest release
     tel_during_dhw = TelemetrySnapshot(
