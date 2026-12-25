@@ -1068,3 +1068,33 @@ def is_cold_keep_open_eligible(
     ):
         return True
     return ctx.is_heating_now and not bounds.has_setback_i[i]
+
+
+def is_post_dhw_zone_eligible(
+    ctx: HeatingContext,
+    bounds: ComfortBounds,
+    i: int,
+    peak_i: float,
+    deadband_c: float,
+) -> bool:
+    """Return True if zone i is eligible for post-DHW heating alignment."""
+    if ctx.post_dhw_frac <= 0.0:
+        return False
+    if max(ctx.cur_ops[i], peak_i) > bounds.high_h[0][i]:
+        return False
+    call_floor_i = (
+        bounds.comfort_h[0][i] - deadband_c
+        if (ctx.schedule_enabled and bounds.is_ramp_h[0][i])
+        else bounds.low_h[0][i]
+    )
+    if ctx.schedule_enabled and bounds.has_setback_i[i]:
+        if bounds.is_down_1h_h[0][i]:
+            return False
+        if bounds.is_eco_hold_h[0][i]:
+            if ctx.cur_ops[i] > bounds.low_h[0][i] + 0.10:
+                return False
+        elif ctx.cur_ops[i] > call_floor_i + 0.15:
+            return False
+    elif ctx.cur_ops[i] > call_floor_i + 0.15:
+        return False
+    return True

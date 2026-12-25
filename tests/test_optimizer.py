@@ -6343,6 +6343,122 @@ def test_gain_dwell_bypass_respects_safe_flow_and_avoids_dwell_hold_open_label()
     assert dec.zone_reasons["living"] == "min_safe_flow_hold"
 
 
+def test_solo_small_zone_closes_instead_of_flow_buddy_when_idle():
+    """Already-open solo sub-min_active_flow zone at target closes instead of staying stranded."""
+    cfg = _build_test_cfg()
+    # office weight=0.8 < min_active_flow_weight=2.5; cur_op=21.65 >= low(21.45), dwell elapsed
+    obs = CoupledThermalObserver(cfg, {"living": 22.8, "office": 21.65, "pola": 22.6})
+    obs.t_slab = [23.0, 21.8, 22.8]
+    opt = HydronicMPCOptimizer()
+    t0 = datetime(2026, 11, 18, 12, 0, tzinfo=timezone.utc)
+    now_ts = t0.timestamp()
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 22.8, "office": 21.65, "pola": 22.6},
+        zone_humidities={},
+        valve_open={"living": False, "office": True, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=22.0,
+        flow_out_temp=22.0,
+        outdoor_temp=10.0,
+        cloud_coverage_pct=85.0,
+        weather_condition="cloudy",
+    )
+    fc = [ForecastStep(t0 + timedelta(hours=h), 10.0, 85.0, "cloudy") for h in range(1, 9)]
+    dec = opt.decide(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {"living": False, "office": True, "pola": False},
+        {"living": now_ts - 7200.0, "office": now_ts - 7200.0, "pola": now_ts - 7200.0},
+        now_ts,
+        season_mode="heating",
+    )
+    assert dec.recommended_valves["office"] is False
+
+
+def test_post_dhw_align_blocked_during_down_1h_and_solo_large_zone_labeled_deadband_hold():
+    """post_dhw_align must not fire within 1h of eco setback; solo open deadband zone gets deadband_hold."""
+    cfg = _build_test_cfg()
+    cfg.tuning.post_dhw_bonus_enabled = True
+    cfg.zones[0].night_setback_c = 1.0  # living has setback -> down_1h at 22:30 local (21:30 UTC)
+    cfg.zones[1].night_setback_c = 1.0
+    t_pre_eco = datetime(2026, 11, 24, 21, 35, tzinfo=timezone.utc)  # 22:35 CET, 55m before 23:30
+    obs = CoupledThermalObserver(cfg, {"living": 22.00, "office": 21.80, "pola": 22.60})
+    obs.t_slab = [22.1, 21.9, 22.8]
+    fc = [ForecastStep(t_pre_eco + timedelta(hours=h), 12.0, 90.0, "cloudy") for h in range(1, 9)]
+    tel = TelemetrySnapshot(
+        timestamp_utc=t_pre_eco,
+        zone_temps={"living": 22.00, "office": 21.80, "pola": 22.60},
+        zone_humidities={},
+        valve_open={"living": False, "office": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=12.0,
+        cloud_coverage_pct=90.0,
+        weather_condition="cloudy",
+        seconds_since_dhw_end=720.0,
+    )
+    opt = HydronicMPCOptimizer()
+    dec = opt.decide(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {"living": False, "office": False, "pola": False},
+        {},
+        t_pre_eco.timestamp(),
+        season_mode="heating",
+        schedule_enabled=True,
+        local_tz_name="Europe/Warsaw",
+    )
+    assert dec.recommended_valves["living"] is False
+    assert dec.zone_reasons["living"] != "post_dhw_align"
+
+    # Solo large zone (weight=4.0 >= min_active_flow_weight=2.5) held open in deadband
+    # by switch_penalty with no other zones open -> labeled deadband_hold, not flow_buddy.
+    cfg2 = _build_test_cfg()
+    cfg2.tuning.mid_cycle_close_penalty = 0.0
+    obs2 = CoupledThermalObserver(cfg2, {"living": 22.02, "office": 22.50, "pola": 22.50})
+    obs2.t_slab = [22.10, 22.60, 22.60]
+    t_day = datetime(2026, 11, 24, 17, 0, tzinfo=timezone.utc)
+    fc2 = [ForecastStep(t_day + timedelta(hours=h), 12.0, 90.0, "cloudy") for h in range(1, 9)]
+    tel2 = TelemetrySnapshot(
+        timestamp_utc=t_day,
+        zone_temps={"living": 22.02, "office": 22.50, "pola": 22.50},
+        zone_humidities={},
+        valve_open={"living": True, "office": False, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=24.0,
+        flow_out_temp=23.5,
+        outdoor_temp=12.0,
+        cloud_coverage_pct=90.0,
+        weather_condition="cloudy",
+    )
+    dec2 = opt.decide(
+        cfg2,
+        obs2,
+        tel2,
+        fc2,
+        {"living": True, "office": False, "pola": False},
+        {"living": t_day.timestamp() - 7200.0},
+        t_day.timestamp(),
+        season_mode="heating",
+        schedule_enabled=False,
+    )
+    assert dec2.recommended_valves["living"] is True
+    assert dec2.zone_reasons["living"] == "deadband_hold"
+
+
+
 
 
 

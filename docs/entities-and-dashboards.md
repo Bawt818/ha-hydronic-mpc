@@ -81,6 +81,7 @@ Hydronic Coupled MPC creates **one central Hub device** and **one Device per con
 | `price_precharge` | Open | Electricity is currently cheap ahead of a price spike and this zone is pre-charging within `price_precharge_max_c`. |
 | `ramp_co_open` | Open | Synchronized pre-heat ramp-up ahead of an upcoming Eco → Comfort transition. |
 | `flow_buddy` | Open | Opened alongside another demanding room to satisfy soft `min_active_flow_weight` without overheating. |
+| `deadband_hold` | Open | Kept open alone inside the deadband (e.g., to avoid `switch_penalty` churn when no other zone is open). |
 | `min_safe_flow_hold` | Open | Held open purely as a lowest-cost hydraulic fallback to satisfy the hard `min_safe_flow_weight` floor when `always_on_weight` alone is insufficient (does not turn Hub `Thermal Demand` on). |
 | `defrost_flow_hold` | Open | Held open during an active ASHP defrost cycle (`hp_defrost_entity` or `hp_status == "defrost"`) to maintain safe heat-exchanger water flow. |
 | `cold_keep_open` | Open | Held open during cold/cloudy conditions (`cold_keep_open_bonus`) to maintain steady hydraulic flow and avoid cycling. |

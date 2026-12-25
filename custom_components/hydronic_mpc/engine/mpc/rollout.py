@@ -10,7 +10,12 @@ from ..thermal import (
     eval_pass_through_weight,
     step_thermal_model_prepared,
 )
-from .bounds import ComfortBounds, HeatingContext, is_cold_keep_open_eligible
+from .bounds import (
+    ComfortBounds,
+    HeatingContext,
+    is_cold_keep_open_eligible,
+    is_post_dhw_zone_eligible,
+)
 from .horizon import pad_to_safe_flow
 
 
@@ -408,28 +413,13 @@ def _score_candidate_terminal(
 
     # Post-DHW heating alignment bonus (gentle decay over post-DHW window)
     if ctx.post_dhw_frac > 0.0:
-        post_dhw_open_w = 0.0
-        for i, (z, u) in enumerate(zip(config.zones, cand)):
-            if not u or z.hvac_mode != "heat":
-                continue
-            if max(ctx.cur_ops[i], peaks[i]) > bounds.high_h[0][i]:
-                continue
-            call_floor_i = (
-                bounds.comfort_h[0][i] - tuning.deadband_c
-                if (ctx.schedule_enabled and bounds.is_ramp_h[0][i])
-                else bounds.low_h[0][i]
-            )
-            if ctx.schedule_enabled and bounds.has_setback_i[i]:
-                if bounds.is_down_1h_h[0][i]:
-                    continue
-                if bounds.is_eco_hold_h[0][i]:
-                    if ctx.cur_ops[i] > bounds.low_h[0][i] + 0.10:
-                        continue
-                elif ctx.cur_ops[i] > call_floor_i + 0.15:
-                    continue
-            elif ctx.cur_ops[i] > call_floor_i + 0.15:
-                continue
-            post_dhw_open_w += z.hydraulic_weight
+        post_dhw_open_w = sum(
+            z.hydraulic_weight
+            for i, (z, u) in enumerate(zip(config.zones, cand))
+            if u
+            and z.hvac_mode == "heat"
+            and is_post_dhw_zone_eligible(ctx, bounds, i, peaks[i], tuning.deadband_c)
+        )
         cost -= tuning.post_dhw_bonus * ctx.post_dhw_frac * (post_dhw_open_w / ctx.max_ctrl_w)
 
     # Synchronized pre-heat ramp co-opening bonus: bring ready setback zones in at cycle start
@@ -556,8 +546,12 @@ def _score_candidate_terminal(
                 and config.zones[i].pv_precharge_max_c > 0.0
                 and ctx.cur_ops[i] < bounds.high_h[0][i]
             )
-            or (ctx.is_cold_cloudy and ctx.cur_ops[i] < bounds.comfort_h[0][i])
-            or (ctx.post_dhw_frac > 0.0 and ctx.cur_ops[i] < bounds.low_h[0][i] + 0.15)
+            or (
+                ctx.is_cold_cloudy
+                and is_cold_keep_open_eligible(ctx, bounds, i)
+                and ctx.cur_ops[i] < bounds.comfort_h[0][i]
+            )
+            or is_post_dhw_zone_eligible(ctx, bounds, i, peaks[i], tuning.deadband_c)
         )
         for i in range(n)
     )
@@ -593,7 +587,14 @@ def _score_candidate_terminal(
         deficit_ratio = (
             tuning.min_active_flow_weight - open_soft_w
         ) / max(0.1, tuning.min_active_flow_weight)
-        cost += min_flow_scale * tuning.min_flow_penalty * deficit_ratio
+        min_flow_cost = min_flow_scale * tuning.min_flow_penalty * deficit_ratio
+        if not any_open_wants_heat:
+            open_count_cand = sum(1 for u in cand if u)
+            min_flow_cost = max(
+                min_flow_cost,
+                min_flow_scale * (open_count_cand * tuning.switch_penalty + 0.005),
+            )
+        cost += min_flow_cost
 
     # Regime A hydraulic slew-rate penalty (active only while heating to protect internal PID)
     if ctx.is_modulating and ctx.is_heating_now and ctx.mod_regime_frac > 0.0:

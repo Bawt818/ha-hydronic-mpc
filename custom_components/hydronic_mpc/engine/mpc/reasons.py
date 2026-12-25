@@ -4,7 +4,12 @@ from __future__ import annotations
 import math
 
 from ..fallback import hysteresis_valve_step
-from .bounds import ComfortBounds, HeatingContext, is_cold_keep_open_eligible
+from .bounds import (
+    ComfortBounds,
+    HeatingContext,
+    is_cold_keep_open_eligible,
+    is_post_dhw_zone_eligible,
+)
 
 
 def _is_zone_sensor_unhealthy(ctx: HeatingContext, idx: int) -> bool:
@@ -163,7 +168,13 @@ def classify_zone_reasons(
                         and ctx.cur_ops[i] < mid_close_ceil_i
                         and coast_peak_i <= mid_close_peak_ceil_i
                     )
-                    and not (ctx.post_dhw_frac > 0.0 and not ctx.is_heating_now and not ctx.is_dhw_now)
+                    and not (
+                        not ctx.is_heating_now
+                        and not ctx.is_dhw_now
+                        and is_post_dhw_zone_eligible(
+                            ctx, bounds, i, coast_peak_i, tuning.deadband_c
+                        )
+                    )
                     and not (
                         ctx.is_cold_cloudy
                         and is_cold_keep_open_eligible(ctx, bounds, i)
@@ -190,7 +201,13 @@ def classify_zone_reasons(
                 and (not in_ramp_i or ctx.cur_ops[i] >= bounds.comfort_h[0][i] - tuning.deadband_c)
             ):
                 zone_reasons[z.id] = "mid_cycle_hold"
-            elif ctx.post_dhw_frac > 0.0 and not ctx.is_heating_now and not ctx.is_dhw_now:
+            elif (
+                not ctx.is_heating_now
+                and not ctx.is_dhw_now
+                and is_post_dhw_zone_eligible(
+                    ctx, bounds, i, coast_peak_i, tuning.deadband_c
+                )
+            ):
                 zone_reasons[z.id] = "post_dhw_align"
             elif (
                 ctx.is_cold_cloudy
@@ -201,8 +218,16 @@ def classify_zone_reasons(
                 zone_reasons[z.id] = "cold_keep_open"
             elif needed_for_safe_flow:
                 zone_reasons[z.id] = "min_safe_flow_hold"
-            else:
+            elif (
+                any(
+                    oz.id != z.id and final_valves.get(oz.id, False)
+                    for oz in config.zones
+                )
+                or ctx.open_unctrl_w > 1e-6
+            ):
                 zone_reasons[z.id] = "flow_buddy"
+            else:
+                zone_reasons[z.id] = "deadband_hold"
         else:
             closed_mc_ts = ctx.mid_cycle_closed_ts.get(z.id)
             fast_reopen_i = (
