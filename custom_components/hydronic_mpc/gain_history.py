@@ -106,6 +106,7 @@ def _bin_power_points(
 
         if valid_dur > 0.0:
             out[bi] = weighted_sum / valid_dur
+        cur_val = cur_in_bin
         ev_idx = scan
 
     return out
@@ -176,6 +177,7 @@ def _bin_state_step_points(
 
         if valid_dur > 0.0:
             out[bi] = active_watts if (on_dur / valid_dur) >= 0.5 else 0.0
+        cur_on = cur_in_bin
         ev_idx = scan
 
     return out

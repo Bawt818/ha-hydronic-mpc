@@ -6660,6 +6660,37 @@ def test_startup_guard_stop_flush_humidity_persistence_and_climate_fixes():
     asyncio.run(_run())
 
 
+def test_gain_history_binning_carries_forward_mid_bin_transitions():
+    """Mid-bin state transitions in _bin_state_step_points and _bin_power_points carry forward."""
+    _install_ha_mocks({})
+    gh_mod = importlib.import_module("custom_components.hydronic_mpc.gain_history")
+
+    t0 = 1_700_000_000.0
+    grid = [t0 + i * 1800.0 for i in range(4)]  # 4 x 30-min bins
+
+    # First event occurs mid-bin 0 (t0 + 600s -> on), no further events in bins 1..3
+    pts_step = [(t0 + 600.0, "on", {})]
+    binned_step = gh_mod._bin_state_step_points(
+        pts_step, grid, ["on"], 2800.0, bin_s=1800.0
+    )
+    # Bin 0: on for 1200/1200 valid_dur -> 2800.0; bins 1..3 must carry forward 2800.0
+    assert binned_step == [2800.0, 2800.0, 2800.0, 2800.0]
+
+    # Power sensor transitions mid-bin 1 from 0 W to 400 W
+    pts_pow = [
+        (t0, "0", {"unit_of_measurement": "W"}),
+        (t0 + 1800.0 + 900.0, "400", {"unit_of_measurement": "W"}),
+    ]
+    binned_pow = gh_mod._bin_power_points(
+        pts_pow, grid, convert_kw=True, assume_kw=False, bin_s=1800.0
+    )
+    assert binned_pow[0] == 0.0
+    assert abs(binned_pow[1] - 200.0) < 1e-6
+    assert binned_pow[2] == 400.0
+    assert binned_pow[3] == 400.0
+
+
+
 
 
 
