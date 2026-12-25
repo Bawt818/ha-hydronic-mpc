@@ -138,6 +138,7 @@ class GoldenEpisode:
     air_track_zones: list[list[bool]] | None = None
     q_int_rad: list[list[float]] | None = None
     t_amb: list[float] | None = None
+    alt_buckets: dict[str, float] = field(default_factory=dict, repr=False, compare=False)
 
     def overlaps(self, start_ts: float, end_ts: float) -> bool:
         """Return True if this episode's time span overlaps [start_ts, end_ts]."""
@@ -449,36 +450,43 @@ def extract_candidate_episodes(
         ghi_max = max(ghi_vals) if ghi_vals else 0.0
         ghi_mean = sum(ghi_vals) / max(1, len(ghi_vals))
 
-        # 5. Classify into one of the 4 stratified buckets and score.
+        # 5. Score all eligible buckets; prefer high_solar -> active_heating -> cold_night -> general_clean,
+        # and record alternate eligible buckets so admit() can balance winter buckets.
         clean_bonus = 20.0 if min_zone_unmasked >= 0.999 else 0.0
         clean_score = 30.0 * mean_zone_unmasked + 10.0 * valid_frac + clean_bonus
 
+        eligible_scores: dict[str, float] = {}
+        if ghi_max >= 250.0 and ghi_mean >= 50.0:
+            eligible_scores["high_solar"] = (
+                clean_score
+                + min(35.0, ghi_max / 20.0)
+                + min(20.0, ghi_mean / 10.0)
+            )
         if heating_hours >= 3.0 and valve_combo_count >= 3:
-            bucket = "active_heating"
-            score = (
+            eligible_scores["active_heating"] = (
                 clean_score
                 + min(30.0, heating_hours * 1.5)
                 + min(25.0, valve_combo_count * 3.0 + combo_entropy * 8.0)
                 + min(15.0, mean_dt * 0.75)
             )
-        elif (t_out_mean <= 5.0 or mean_dt >= 15.0) and ghi_max < 250.0:
-            bucket = "cold_night"
-            score = (
+        if (t_out_mean <= 5.0 or mean_dt >= 15.0) and ghi_max < 250.0:
+            eligible_scores["cold_night"] = (
                 clean_score
                 + min(40.0, mean_dt * 2.0)
                 + max(0.0, 10.0 - ghi_mean * 0.1)
                 + min(10.0, heating_hours * 0.8)
             )
-        elif ghi_max >= 250.0 and ghi_mean >= 50.0:
-            bucket = "high_solar"
-            score = (
-                clean_score
-                + min(35.0, ghi_max / 20.0)
-                + min(20.0, ghi_mean / 10.0)
+        if not eligible_scores:
+            eligible_scores["general_clean"] = (
+                clean_score + min(25.0, mean_dt * 1.2) + min(15.0, heating_hours)
             )
-        else:
-            bucket = "general_clean"
-            score = clean_score + min(25.0, mean_dt * 1.2) + min(15.0, heating_hours)
+
+        for pref in ("high_solar", "active_heating", "cold_night", "general_clean"):
+            if pref in eligible_scores:
+                bucket = pref
+                score = eligible_scores[pref]
+                break
+        alt_buckets = {b: float(sc) for b, sc in eligible_scores.items() if b != bucket}
 
         ep_start_ts = float(dataset.timestamps[s])
         ep_end_ts = float(dataset.timestamps[e - 1] + dataset.dt_s)
@@ -493,6 +501,7 @@ def extract_candidate_episodes(
                 n_steps=ep_steps,
                 bucket=bucket,
                 score=float(score),
+                alt_buckets=alt_buckets,
                 topology_hash=topo_hash,
                 zone_ids=zone_ids,
                 uncontrolled_zone_ids=unctrl_ids,
@@ -607,13 +616,65 @@ class GoldenEpisodeLibrary:
                     summary.skipped += 1
                 continue
 
+            compat_now = self.compatible_episodes(topology_hash)
+            bucket_prio = ("high_solar", "cold_night", "active_heating", "general_clean")
+            if cand.alt_buckets:
+                options = {
+                    b: sc
+                    for b, sc in {cand.bucket: cand.score, **cand.alt_buckets}.items()
+                    if b in BUCKET_CAPS
+                }
+                if not options:
+                    options = {"general_clean": cand.score}
+                under_cap = [
+                    b
+                    for b in options
+                    if sum(1 for ep in compat_now if ep.bucket == b) < BUCKET_CAPS[b]
+                ]
+                if under_cap:
+                    chosen_bucket = min(
+                        under_cap,
+                        key=lambda b: (
+                            sum(1 for ep in compat_now if ep.bucket == b) / BUCKET_CAPS[b],
+                            bucket_prio.index(b) if b in bucket_prio else 99,
+                        ),
+                    )
+                    if chosen_bucket != cand.bucket:
+                        cand.bucket = chosen_bucket
+                        cand.score = float(options[chosen_bucket])
+                        cand.episode_id = f"ep_{int(cand.start_ts)}_{chosen_bucket}"
+                    self.episodes.append(cand)
+                    summary.admitted += 1
+                else:
+                    best_replace: tuple[float, str, GoldenEpisode] | None = None
+                    for b, b_score in options.items():
+                        in_b = [ep for ep in compat_now if ep.bucket == b]
+                        worst = min(in_b, key=lambda ep: ep.score)
+                        margin = b_score - worst.score
+                        if margin > 1e-6 and (
+                            best_replace is None or margin > best_replace[0]
+                        ):
+                            best_replace = (margin, b, worst)
+                    if best_replace is not None:
+                        _, chosen_bucket, worst = best_replace
+                        self.episodes = [
+                            ep
+                            for ep in self.episodes
+                            if ep.episode_id != worst.episode_id
+                        ]
+                        if chosen_bucket != cand.bucket:
+                            cand.bucket = chosen_bucket
+                            cand.score = float(options[chosen_bucket])
+                            cand.episode_id = f"ep_{int(cand.start_ts)}_{chosen_bucket}"
+                        self.episodes.append(cand)
+                        summary.replaced += 1
+                    else:
+                        summary.skipped += 1
+                continue
+
             bucket = cand.bucket if cand.bucket in BUCKET_CAPS else "general_clean"
             cap = BUCKET_CAPS[bucket]
-            in_bucket = [
-                ep
-                for ep in self.compatible_episodes(topology_hash)
-                if ep.bucket == bucket
-            ]
+            in_bucket = [ep for ep in compat_now if ep.bucket == bucket]
             if len(in_bucket) < cap:
                 self.episodes.append(cand)
                 summary.admitted += 1

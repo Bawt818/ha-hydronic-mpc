@@ -512,5 +512,53 @@ def test_2h_stride_captures_tight_26h_clean_pocket() -> None:
     assert eps_2h[0].end_ts <= burn2_start_ts + 1.0
 
 
+def test_winter_bucketing_populates_high_solar_and_balances_cold_night() -> None:
+    """Sunny heating days go to high_solar; cold cloudy heating days balance across cold_night & active_heating."""
+    cfg = _make_config(with_gym=False)
+    topo = compute_topology_hash(cfg, True)
+
+    def _vf(step: int) -> list[bool]:
+        phase = step % 36
+        if phase < 12:
+            return [True, False]
+        if phase < 24:
+            return [False, True]
+        return [True, True]
+
+    # 1. Sunny winter heating day -> high_solar (not swallowed by active_heating)
+    ds_sun = _simulate_dataset(
+        cfg,
+        hours=24,
+        start_ts=1_700_000_000.0,
+        t_out_fn=lambda _s: 2.0,
+        ghi_fn=lambda s: 350.0 if 96 <= (s % 288) <= 180 else 0.0,
+        valve_fn=_vf,
+    )
+    cands_sun = extract_candidate_episodes(ds_sun, cfg, pre_quiet_hours=0)
+    assert len(cands_sun) == 1
+    assert cands_sun[0].bucket == "high_solar"
+
+    # 2. 6 cold cloudy winter heating days -> balanced across active_heating and cold_night
+    lib = GoldenEpisodeLibrary()
+    for idx in range(6):
+        ds_cold = _simulate_dataset(
+            cfg,
+            hours=24,
+            start_ts=1_700_500_000.0 + idx * 48 * 3600.0,
+            t_out_fn=lambda _s: -1.0,
+            ghi_fn=lambda _s: 20.0,
+            valve_fn=_vf,
+        )
+        cands = extract_candidate_episodes(ds_cold, cfg, pre_quiet_hours=0)
+        assert len(cands) == 1
+        lib.admit(cands, topo)
+
+    counts = lib.bucket_counts(topo)
+    assert counts["active_heating"] == 3
+    assert counts["cold_night"] == 3
+    assert len(lib.compatible_episodes(topo)) == 6
+
+
+
 
 
