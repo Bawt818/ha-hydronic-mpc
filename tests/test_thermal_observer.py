@@ -1639,5 +1639,60 @@ def test_u_out_scale_directional_consistency_damping_and_persistence():
     assert restored._u_out_abs_ema["living"] == 0.0
 
 
+def test_observer_negative_disturbance_and_poisoned_dbias_base_recovery():
+    from datetime import datetime, timedelta, timezone
+
+    cfg = _two_zone_cfg()
+    t0 = datetime(2026, 12, 20, 22, 0, tzinfo=timezone.utc)
+
+    def _tel(ts: datetime) -> TelemetrySnapshot:
+        return TelemetrySnapshot(
+            timestamp_utc=ts,
+            zone_temps={"living": 21.0, "bedroom": 20.0},
+            zone_humidities={},
+            valve_open={"living": False, "bedroom": False},
+            compressor_on=False,
+            hp_status="idle",
+            hp_heat_output_w=0.0,
+            flow_in_temp=22.0,
+            flow_out_temp=22.0,
+            outdoor_temp=2.0,
+        )
+
+    # 1. Large negative d_bias (-350 W) sets negative_disturbance, freezes u_out_scale,
+    #    and does not drag d_bias_base negative.
+    obs = CoupledThermalObserver(cfg, {"living": 21.0, "bedroom": 20.0})
+    obs.t_slab = [21.0, 20.0]
+    obs.d_bias = [-350.0, 0.0]
+    obs._last_zone_ufh_ts = {
+        "living": t0.timestamp() - 3600.0,
+        "bedroom": t0.timestamp() - 3600.0,
+    }
+    obs.predict_and_update(
+        300.0, _tel(t0), {"living": 0.0, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0}
+    )
+    assert obs.u_out_adapt_status["living"] == "negative_disturbance"
+    assert obs.u_out_scale["living"] == 1.0
+    assert obs.d_bias_base["living"] == 0.0
+
+    # 2. Restored poisoned negative d_bias_base (-200 W) with normal d_bias (+56 W)
+    #    must not trigger heat_spike_cooldown; d_bias_base relaxes upward and u_out_scale adapts.
+    obs2 = CoupledThermalObserver(cfg, {"living": 21.0, "bedroom": 20.0})
+    obs2.t_slab = [21.0, 20.0]
+    obs2.d_bias = [56.0, 0.0]
+    obs2.d_bias_base["living"] = -200.0
+    obs2._last_zone_ufh_ts = {
+        "living": t0.timestamp() - 3600.0,
+        "bedroom": t0.timestamp() - 3600.0,
+    }
+    obs2.predict_and_update(
+        300.0, _tel(t0 + timedelta(minutes=5)), {"living": 0.0, "bedroom": 0.0}, {"living": 0.0, "bedroom": 0.0}
+    )
+    assert obs2.u_out_adapt_status["living"] == "adapting"
+    assert obs2.d_bias_base["living"] > -200.0
+    assert obs2.u_out_scale["living"] < 1.0
+
+
+
 
 

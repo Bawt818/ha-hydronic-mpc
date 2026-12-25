@@ -507,27 +507,38 @@ class CoupledThermalObserver:
                 q_int_quiet = (
                     now_ts - self._last_q_int_burst_ts.get(z.id, -1e9)
                 ) >= ADAPT_Q_INT_COOLDOWN_S
+                base_ref = self.d_bias_base.get(z.id, 0.0)
                 if (
                     q_sol_list[i] < 40.0
-                    and (self.d_bias[i] - self.d_bias_base.get(z.id, 0.0)) >= ADAPT_DBIAS_SPIKE_W
+                    and (self.d_bias[i] - max(0.0, base_ref)) >= ADAPT_DBIAS_SPIKE_W
                 ):
                     self._last_heat_spike_ts[z.id] = now_ts
+                neg_spike = (
+                    q_sol_list[i] < 40.0
+                    and (self.d_bias[i] - min(0.0, base_ref)) <= -ADAPT_DBIAS_SPIKE_W
+                )
                 heat_spike_quiet = (
                     now_ts - self._last_heat_spike_ts.get(z.id, -1e9)
                 ) >= ADAPT_HEAT_SPIKE_COOLDOWN_S
                 delta_t = self.t_air[i] - telemetry.outdoor_temp
 
                 # 4a. Low-solar d_bias baseline & u_out_scale adaptation
-                if q_int_quiet and heat_spike_quiet and q_sol_list[i] < 40.0:
-                    prev_base = self.d_bias_base.get(z.id, 0.0)
-                    self.d_bias_base[z.id] = prev_base + alpha_base * (
-                        self.d_bias[i] - prev_base
+                if (
+                    q_int_quiet
+                    and heat_spike_quiet
+                    and not neg_spike
+                    and q_sol_list[i] < 40.0
+                ):
+                    self.d_bias_base[z.id] = base_ref + alpha_base * (
+                        self.d_bias[i] - base_ref
                     )
 
                 if not q_int_quiet:
                     self.u_out_adapt_status[z.id] = "q_int_burst"
                 elif not heat_spike_quiet:
                     self.u_out_adapt_status[z.id] = "heat_spike_cooldown"
+                elif neg_spike:
+                    self.u_out_adapt_status[z.id] = "negative_disturbance"
                 elif q_sol_list[i] >= 40.0:
                     self.u_out_adapt_status[z.id] = "solar_too_high"
                 elif delta_t <= 6.0:
