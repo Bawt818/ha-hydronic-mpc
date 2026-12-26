@@ -6458,6 +6458,48 @@ def test_post_dhw_align_blocked_during_down_1h_and_solo_large_zone_labeled_deadb
     assert dec2.zone_reasons["living"] == "deadband_hold"
 
 
+def test_modulating_idle_solo_small_zone_closes_instead_of_sticking():
+    """In modulating mode with 0 < min_flow_scale < 0.75, idle solo small zone still closes."""
+    cfg = _build_test_cfg()
+    cfg.tuning.heat_source_type = "ashp_modulating"
+    cfg.tuning.hp_modulation_type = "modulating"
+    cfg.tuning.nominal_hp_power_w = 10000.0
+    cfg.tuning.min_hp_power_w = 3500.0
+    # Give office weight=2.0 -> ~1667W vs 3500W -> cand_low_load_scale ~0.52 (< 0.75)
+    cfg.zones[1].hydraulic_weight = 2.0
+    obs = CoupledThermalObserver(cfg, {"living": 22.8, "office": 21.65, "pola": 22.6})
+    obs.t_slab = [23.0, 21.8, 22.8]
+    opt = HydronicMPCOptimizer()
+    t0 = datetime(2026, 11, 18, 12, 0, tzinfo=timezone.utc)
+    now_ts = t0.timestamp()
+    tel = TelemetrySnapshot(
+        timestamp_utc=t0,
+        zone_temps={"living": 22.8, "office": 21.65, "pola": 22.6},
+        zone_humidities={},
+        valve_open={"living": False, "office": True, "pola": False},
+        compressor_on=False,
+        hp_status="no_request",
+        hp_heat_output_w=0.0,
+        flow_in_temp=22.0,
+        flow_out_temp=22.0,
+        outdoor_temp=10.0,
+        cloud_coverage_pct=85.0,
+        weather_condition="cloudy",
+    )
+    fc = [ForecastStep(t0 + timedelta(hours=h), 10.0, 85.0, "cloudy") for h in range(1, 9)]
+    dec = opt.decide(
+        cfg,
+        obs,
+        tel,
+        fc,
+        {"living": False, "office": True, "pola": False},
+        {"living": now_ts - 7200.0, "office": now_ts - 7200.0, "pola": now_ts - 7200.0},
+        now_ts,
+        season_mode="heating",
+    )
+    assert dec.recommended_valves["office"] is False
+
+
 
 
 

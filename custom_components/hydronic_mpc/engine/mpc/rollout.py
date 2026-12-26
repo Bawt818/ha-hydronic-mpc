@@ -592,7 +592,7 @@ def _score_candidate_terminal(
             open_count_cand = sum(1 for u in cand if u)
             min_flow_cost = max(
                 min_flow_cost,
-                min_flow_scale * (open_count_cand * tuning.switch_penalty + 0.005),
+                open_count_cand * tuning.switch_penalty + 0.005,
             )
         cost += min_flow_cost
 
