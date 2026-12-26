@@ -600,12 +600,45 @@ class GoldenEpisodeLibrary:
                 continue
 
             compat = self.compatible_episodes(topology_hash)
+            options = {
+                b: float(sc)
+                for b, sc in {cand.bucket: cand.score, **cand.alt_buckets}.items()
+                if b in BUCKET_CAPS
+            } or {"general_clean": float(cand.score)}
             overlapping = [
                 ep for ep in compat if ep.overlaps(cand.start_ts, cand.end_ts)
             ]
             if overlapping:
-                # Replace overlapping compatible episodes only if strictly better.
-                if all(cand.score > ep.score + 1e-6 for ep in overlapping):
+                # Same-bucket comparison when overlapping episodes share a single eligible bucket
+                ov_buckets = {ep.bucket for ep in overlapping}
+                if len(ov_buckets) == 1:
+                    ov_b = next(iter(ov_buckets))
+                    if ov_b in options:
+                        if all(options[ov_b] > ep.score + 1e-6 for ep in overlapping):
+                            overlap_ids = {ep.episode_id for ep in overlapping}
+                            self.episodes = [
+                                ep for ep in self.episodes if ep.episode_id not in overlap_ids
+                            ]
+                            if ov_b != cand.bucket:
+                                cand.bucket = ov_b
+                                cand.score = options[ov_b]
+                                cand.episode_id = f"ep_{int(cand.start_ts)}_{ov_b}"
+                            self.episodes.append(cand)
+                            summary.replaced += 1
+                        else:
+                            summary.skipped += 1
+                        continue
+                # Cross-bucket overlap: only replace if strictly better AND target bucket stays within cap
+                target_b = cand.bucket if cand.bucket in BUCKET_CAPS else "general_clean"
+                remaining_in_target = sum(
+                    1
+                    for ep in compat
+                    if ep.bucket == target_b and ep not in overlapping
+                )
+                if (
+                    remaining_in_target < BUCKET_CAPS[target_b]
+                    and all(cand.score > ep.score + 1e-6 for ep in overlapping)
+                ):
                     overlap_ids = {ep.episode_id for ep in overlapping}
                     self.episodes = [
                         ep for ep in self.episodes if ep.episode_id not in overlap_ids
@@ -616,16 +649,9 @@ class GoldenEpisodeLibrary:
                     summary.skipped += 1
                 continue
 
-            compat_now = self.compatible_episodes(topology_hash)
+            compat_now = compat
             bucket_prio = ("high_solar", "cold_night", "active_heating", "general_clean")
             if cand.alt_buckets:
-                options = {
-                    b: sc
-                    for b, sc in {cand.bucket: cand.score, **cand.alt_buckets}.items()
-                    if b in BUCKET_CAPS
-                }
-                if not options:
-                    options = {"general_clean": cand.score}
                 under_cap = [
                     b
                     for b in options

@@ -559,6 +559,55 @@ def test_winter_bucketing_populates_high_solar_and_balances_cold_night() -> None
     assert len(lib.compatible_episodes(topo)) == 6
 
 
+def test_reharvest_overlapping_episodes_preserves_bucket_balance_and_caps() -> None:
+    """Re-harvesting identical overlapping days must not drain cold_night or exceed BUCKET_CAPS."""
+    cfg = _make_config(with_gym=False)
+    topo = compute_topology_hash(cfg, True)
+
+    def _vf(step: int) -> list[bool]:
+        phase = step % 36
+        if phase < 12:
+            return [True, False]
+        if phase < 24:
+            return [False, True]
+        return [True, True]
+
+    datasets = [
+        _simulate_dataset(
+            cfg,
+            hours=24,
+            start_ts=1_701_000_000.0 + idx * 48 * 3600.0,
+            t_out_fn=lambda _s: -1.0,
+            ghi_fn=lambda _s: 20.0,
+            valve_fn=_vf,
+        )
+        for idx in range(8)
+    ]
+
+    lib = GoldenEpisodeLibrary()
+    for ds in datasets:
+        cands = extract_candidate_episodes(ds, cfg, pre_quiet_hours=0)
+        assert len(cands) == 1
+        lib.admit(cands, topo)
+
+    counts_1 = lib.bucket_counts(topo)
+    assert counts_1["active_heating"] == BUCKET_CAPS["active_heating"] == 4
+    assert counts_1["cold_night"] == BUCKET_CAPS["cold_night"] == 4
+
+    # Re-harvest the exact same 8 days
+    for ds in datasets:
+        cands = extract_candidate_episodes(ds, cfg, pre_quiet_hours=0)
+        assert len(cands) == 1
+        lib.admit(cands, topo)
+
+    counts_2 = lib.bucket_counts(topo)
+    assert counts_2["cold_night"] == 4
+    assert counts_2["active_heating"] == 4
+    for b, cnt in counts_2.items():
+        assert cnt <= BUCKET_CAPS[b]
+
+
+
 
 
 
